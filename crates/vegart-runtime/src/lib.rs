@@ -1,0 +1,27 @@
+#![forbid(unsafe_code)]
+
+//! Unified execution runtime: `StageExecutor`, `LpmScheduler`, `CoalescedPrefill`,
+//! unified `SpecController` (`SoloPw2` <-> `BatchPiped`), elastic vision & DPM lifecycle,
+//! and async `VegaEngine` driver.
+
+pub mod dpm;
+pub mod engine;
+pub mod executor;
+pub mod grammar_trait;
+pub mod prefill;
+pub mod scheduler;
+pub mod sequence;
+pub mod spec;
+pub mod vision_ctrl;
+
+pub use dpm::{DpmController, DpmDriver, DpmLevel, MockDpmDriver};
+pub use engine::{EngineHandle, EngineStatus, SequenceStream, VegaEngine};
+pub use executor::{ExecutorStatus, StageExecutor};
+pub use grammar_trait::{GrammarConstraint, GrammarStatus};
+pub use prefill::{CoalescedPrefillPlanner, PrefillBatchPlan};
+pub use scheduler::LpmScheduler;
+pub use sequence::{
+    FinishReason, GeneratedTokenEvent, InferenceRequest, Sequence, SequenceEvent, SequencePhase,
+};
+pub use spec::{ExecMode, SpecController, SpecStats};
+pub use vision_ctrl::ElasticVisionController;

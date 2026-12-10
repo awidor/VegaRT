@@ -1,0 +1,797 @@
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, VegaError};
+use crate::vram_budget::{GIB, MIB};
+
+/// Top-level VegaRT runtime configuration (`vegart.toml` or CLI flags).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    pub model: ModelPathsConfig,
+    pub pipeline: PipelineConfig,
+    pub cache: CacheConfig,
+    pub scheduler: SchedulerConfig,
+    pub speculative: SpeculativeConfig,
+    pub server: ServerConfig,
+    pub power: PowerConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelPathsConfig {
+    /// Logical model ID exposed in `/v1/models` and used in L3 NVMe cache keys.
+    pub model_id: String,
+    /// Optional additional model ID aliases listed in `/v1/models`.
+    pub model_aliases: Vec<String>,
+    /// Path to main model `.gguf` file.
+    pub gguf_path: Option<PathBuf>,
+    /// Path to RAM-mapped PLE binary table.
+    pub ple_path: Option<PathBuf>,
+    /// Path to DFlash2 drafter `.pack` file.
+    pub dflash2_path: Option<PathBuf>,
+    /// Path to optional indexed draft vocabulary binary (`draft_vocab.bin`, packed LE `i32` IDs).
+    pub draft_vocab_path: Option<PathBuf>,
+    /// Path to elastic BF16 vision projector file.
+    pub vision_path: Option<PathBuf>,
+    /// Path to HuggingFace `tokenizer.json`.
+    pub tokenizer_path: Option<PathBuf>,
+    /// Path to Jinja2 chat template file (`.jinja`).
+    pub chat_template_path: Option<PathBuf>,
+}
+
+/// I/O mode for the multi-GB Per-Layer Embedding (PLE) shard 2 (`per_layer_token_embd.weight`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PleIoMode {
+    /// Pre-fault the entire PLE shard into host RAM at startup (`MADV_WILLNEED` + parallel touch
+    /// + best-effort `mlock`) so decode suffers zero NVMe page faults (~0.05 ms/step vs 11-25 ms).
+    #[default]
+    Ram,
+    /// Demand-paged read-only `mmap` with per-batch `MADV_WILLNEED` hints (lower RAM footprint).
+    Mmap,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipelineConfig {
+    /// Fixed PP=2 split layer (`0..layer_split` on GPU 0, `layer_split..n_layers` on GPU 1).
+    pub layer_split: u16,
+    /// Maximum concurrent active sequences (`4..=16`).
+    pub max_active_slots: u16,
+    /// Enable elastic BF16 vision loading on GPU 0 (`~1,000 MiB` headroom).
+    pub elastic_vision: bool,
+    /// Idle timeout (seconds) before unloading the elastic vision projector from GPU 0.
+    pub vision_idle_unload_secs: u64,
+    /// Minimum merged vision tokens per image (`8` default).
+    pub vision_min_tokens: u32,
+    /// Maximum merged vision tokens per image (`1024` default, matching production serving).
+    pub vision_max_tokens: u32,
+    /// Whether to allocate FP16 dense prefill weight cache (`W16`); false uses direct INT8 prefill.
+    pub enable_w16_dense_cache: bool,
+    /// Enable monolithic per-stage HIP graph capture (`T=1..=max_verify_window`).
+    pub enable_hip_graphs: bool,
+    /// PLE shard 2 I/O strategy (`ram` default for zero NVMe page faults; `mmap` for low-RAM hosts).
+    pub ple_io: PleIoMode,
+    /// Keep the main GGUF's pages in the OS page cache after the GPU upload instead of evicting
+    /// them, so a restart reads the weights from RAM instead of disk (about 75 s per stage on a
+    /// slow virtual disk). These pages are cold after startup, so the kernel reclaims them before
+    /// the hot PLE rows when RAM runs short; `false` evicts them eagerly as before.
+    pub retain_weight_page_cache: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Fixed L1 VRAM block count. `None` sizes L1 automatically at startup: `2,048` blocks, grown
+    /// up to `l1_auto_max_blocks` while every GPU keeps `l1_auto_min_free_vram_mib` free after all
+    /// startup allocations (plus the elastic vision reserve on GPU 0).
+    pub l1_blocks_override: Option<u32>,
+    /// Upper bound for automatic L1 sizing (`4,096` blocks = `262,144` tokens = the RoPE table).
+    pub l1_auto_max_blocks: u32,
+    /// VRAM each GPU must keep free after automatic L1 sizing (HIP graphs, lazy buffers, rocBLAS).
+    pub l1_auto_min_free_vram_mib: u64,
+    /// L2 pinned host-RAM HiCache budget in bytes (`48..=64 GiB` in production).
+    pub l2_ram_budget_bytes: u64,
+    /// L2 GDN snapshot count override (if `None`, derived from `l2_ram_budget_bytes`).
+    pub l2_gdn_slots_override: Option<u32>,
+    /// L2 KV spill block count override (if `None`, derived from `l2_ram_budget_bytes`).
+    pub l2_kv_blocks_override: Option<u32>,
+    /// Optional L3 NVMe persistence directory (`None` disables L3 NVMe persistence).
+    pub l3_nvme_dir: Option<PathBuf>,
+    /// L3 NVMe disk budget in bytes (`200..=500 GiB` in production).
+    pub l3_nvme_budget_bytes: u64,
+    /// Periodic dense GDN checkpoint grid interval in tokens (`1024` or `2048`).
+    pub periodic_checkpoint_interval: usize,
+    /// Minimum spacing in tokens between non-fork checkpoints to avoid redundant captures.
+    pub min_checkpoint_spacing: usize,
+    /// Minimum new tokens past `restored_len` required before emitting a mid-prefill
+    /// `MessageBoundary` checkpoint (avoids splitting tiny prompts / cached follow-up suffixes).
+    pub min_message_boundary_tokens: usize,
+    /// Checkpoint every message boundary of a prompt, not just the last one (the next turn's resume
+    /// point) plus a cold prompt's first one (the shared system / tool block). Off by default: each
+    /// interior boundary costs a prefill micro-chunk split and a 113 MiB GDN D2H copy, and agentic
+    /// turns never resume from one.
+    pub interior_message_boundaries: bool,
+    /// Number of prefix hits before a shared prefix automatically pins a fork-point snapshot.
+    pub fork_point_min_hits: u32,
+    /// Zero-VRAM idle-slot GDN parking: a finished sequence whose cached generation tip was
+    /// snapshotted from its slot leaves that slot parked, and a follow-up turn resuming exactly
+    /// that checkpoint re-admits the slot without the `~113 MiB` GDN + tail H2D upload.
+    pub park_idle_slots: bool,
+    /// Free L1 blocks kept in reserve (capped at 1/16 of L1). Once the radix cache fills L1,
+    /// every on-demand eviction also frees this reserve and drained points top it up, so decode
+    /// block crossings and speculative reservations never spill (a spill syncs the pipeline).
+    /// `0` restores the evict-exactly-on-demand behaviour.
+    pub l1_free_reserve_blocks: u32,
+    /// Restore L3 prefixes on a background reader thread while the request waits in a
+    /// `Restoring` phase (decoders keep running). `false` restores synchronously on admission.
+    pub async_l3_restore: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchedulerConfig {
+    /// Total token budget per step while decode slots are active (`C = 512` default for Sarathi
+    /// mixed batching: decode verify windows reserve first, fair-share prefill fills the remainder).
+    /// Coalesced prefill token budget while decode slots are active (`256` = 2x128 dense micro-chunks).
+    pub prefill_chunk_budget_decoding: usize,
+    /// Number of consecutive decode steps executed after each prefill chunk when both prefillers
+    /// and decoders are active (`>= 1`; default `2` to keep decoders responsive without hurting TTFT).
+    pub decode_steps_per_prefill_chunk: usize,
+    /// Coalesced prefill token budget when no decode slots are active (`C = 2048`).
+    pub prefill_chunk_budget_idle: usize,
+    /// Hard backend token cap per single forward sweep (`decode + prefill <= max_batch_tokens`).
+    pub max_batch_tokens: usize,
+    /// Enable Sarathi-style piggybacked mixed batching (packing active decode verify windows +
+    /// prefill slices into ONE MoE sweep during mixed load). Defaults to `false` so the known-good
+    /// baseline stays selectable until live hardware parity passes.
+    pub mixed_batch_enabled: bool,
+    /// Enable fair-share / shortest-remaining-prefill-first (SRPF) prefill slicing independently
+    /// of `mixed_batch_enabled`. When `false`, coalesced prefill uses FIFO greedy filling.
+    pub srpf_prefill_enabled: bool,
+    /// Minimum prefill tokens guaranteed in a mixed sweep when `decode_tokens >= budget` (subject
+    /// to `max_batch_tokens`) so prefilling requests never starve under heavy decode concurrency.
+    pub min_mixed_prefill_tokens: usize,
+    /// Enable zero-loss L2-RAM preemption when L1 KV capacity is exhausted under concurrency.
+    pub l2_preemption_enabled: bool,
+    /// Optional latency-SLO ceiling (milliseconds) for mixed steps; when exceeded, dynamically
+    /// reduces the effective mixed prefill chunk budget toward `min_mixed_prefill_tokens`.
+    pub slo_target_mixed_step_ms: Option<u64>,
+    /// Enable verified `llguidance` `compute_ff_tokens()` jump-forward in greedy structured mode.
+    pub enable_grammar_jump_forward: bool,
+    /// Cache completed non-thinking generation tips in the radix tree at the settled KV cursor.
+    pub cache_generation_tips: bool,
+    /// Maximum number of waiting prompts coalesced into a single prefill sweep.
+    pub max_coalesced_prompts: usize,
+    /// Anti-starvation age boost (virtual prefix-match tokens granted per waiting step).
+    pub lpm_aging_tokens_per_step: usize,
+    /// Maximum queued waiting requests before returning 503 capacity error.
+    pub max_waiting_requests: usize,
+    /// PP=2 gap-filling interleave: while decoders are active, prefill a single long prompt with
+    /// the idle chunk plan (`prefill_chunk_budget_idle`, same micro-chunk cuts) and run
+    /// `interleave_decode_steps_per_chunk` split-stage decode turns between consecutive pipelined
+    /// micro-chunks instead of shrinking prefill to `prefill_chunk_budget_decoding`. Needs backend
+    /// support; ignored otherwise.
+    pub pp2_interleave_enabled: bool,
+    /// Decode turns run between two consecutive interleaved prefill micro-chunks (`>= 1`). The
+    /// first turn's Stage 0 queues right behind `S0[k]` and its Stage 1 behind `S1[k - 1]`; later
+    /// turns run back to back before `S0[k + 1]` is queued behind the last one.
+    pub interleave_decode_steps_per_chunk: usize,
+    /// M16 Lever 3B: while no decoder is active, waiting text-only prompts of
+    /// `64..=coalesce_max_member_tokens` remaining tokens share coalesced prefill sweeps (up to
+    /// `coalesce_max_batch_tokens` per batch). Each member keeps its solo micro-chunk cuts and
+    /// every batch-size dependent kernel choice of its solo sweep, so its logits are bitwise those
+    /// of prefilling it alone. Needs backend support (`StageBackend::coalesced_prefill_limits`).
+    pub coalesce_prefill_enabled: bool,
+    /// Longest remaining prompt (tokens) that joins a coalesced prefill batch; longer ones run solo.
+    pub coalesce_max_member_tokens: usize,
+    /// Token cap of one coalesced prefill batch (sum of its members' remaining tokens; also capped
+    /// by `max_batch_tokens`).
+    pub coalesce_max_batch_tokens: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeculativeConfig {
+    /// Enable DFlash2 speculative decoding.
+    pub enabled: bool,
+    /// Enable solo intra-request pipelined `pw=2` (`A/B` split-window + bonus-fork `B`).
+    pub solo_pw2: bool,
+    /// Reserved for a token-conditioned rank-2 fork-B in solo `pw=2`. Not implemented and ignored:
+    /// half B always continues the top-1 draft path (accepted so existing configs still load).
+    pub solo_rank2_fork_b: bool,
+    /// Initial solo draft window length.
+    pub solo_draft_tokens: usize,
+    /// Minimum adaptive draft window length.
+    pub min_draft_tokens: usize,
+    /// Maximum adaptive draft window length (`T = 8..=12`).
+    pub max_draft_tokens: usize,
+    /// Batch verify window width per slot (`T = 8..=12` total tokens across carrier group).
+    pub batch_draft_tokens_per_slot: usize,
+    /// Enable per-sequence acceptance EMA backoff (auto-dials draft width to `0` when a sequence's
+    /// acceptance falls below `backoff_ema_threshold`, probing every `backoff_probe_interval` steps).
+    pub adaptive_spec_backoff: bool,
+    /// Acceptance-rate EMA threshold below which speculative drafting backs off to `0`.
+    pub backoff_ema_threshold: f64,
+    /// Number of backed-off decode steps between speculative recovery probes.
+    pub backoff_probe_interval: u8,
+    /// Per-sequence adaptive solo `pw=2` window tiers (`[speculative.solo_window]`).
+    pub solo_window: SoloWindowConfig,
+    /// Collect speculative telemetry (`/v1/status` `spec.telemetry`): GPU stage timings from
+    /// timing events and per-row Leviathan verify stats. Read-only side outputs: sampled tokens,
+    /// uniforms and logprobs are bitwise identical with it on or off.
+    pub telemetry: bool,
+    /// DFlash2 proposal (`q`) temperature multiplier for every draft depth (`[0.25, 4.0]`). Lossless
+    /// at any value: verification is exact Leviathan against the stored `q`, so only the
+    /// acceptance rate changes. `VEGART_SPEC_TUNING_FILE` key `df2_temp_scale` overrides it live.
+    pub df2_temp_scale: f32,
+    /// Optional per-draft-depth multipliers on top of `df2_temp_scale` (entry `i` = draft depth
+    /// `i`, at most 8, each `[0.25, 4.0]`; missing depths use `1.0`). Tuning-file key
+    /// `df2_depth_temp_scales` (comma-separated).
+    pub df2_depth_temp_scales: Vec<f32>,
+    /// Draft-side `top_p` over the 16 DFlash2 candidates: `0` inherits the request `top_p`, a
+    /// value in `(0, 1]` replaces it for the proposal only (`1.0` keeps all 16 candidates). The
+    /// target distribution always keeps the request `top_p`. Tuning-file key `df2_draft_top_p`.
+    pub df2_draft_top_p: f32,
+}
+
+impl SpeculativeConfig {
+    /// Largest number of per-depth draft temperature multipliers (`VEGA_DF2_CAL_DEPTHS`).
+    pub const DF2_CAL_DEPTHS: usize = 8;
+
+    fn validate_draft_calibration(&self) -> Result<()> {
+        let scale_ok = |x: f32| x.is_finite() && (0.25..=4.0).contains(&x);
+        if !scale_ok(self.df2_temp_scale)
+            || self.df2_depth_temp_scales.len() > Self::DF2_CAL_DEPTHS
+            || !self.df2_depth_temp_scales.iter().all(|&x| scale_ok(x))
+        {
+            return Err(VegaError::InvalidConfig(format!(
+                "speculative.df2_temp_scale and df2_depth_temp_scales (at most {} entries) must lie in [0.25, 4.0]",
+                Self::DF2_CAL_DEPTHS
+            )));
+        }
+        if !self.df2_draft_top_p.is_finite() || !(0.0..=1.0).contains(&self.df2_draft_top_p) {
+            return Err(VegaError::InvalidConfig(
+                "speculative.df2_draft_top_p must lie in [0, 1] (0 inherits the request top_p)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Per-depth multipliers padded to [`Self::DF2_CAL_DEPTHS`] with `1.0`.
+    pub fn df2_depth_temp_scales_padded(&self) -> [f32; Self::DF2_CAL_DEPTHS] {
+        let mut out = [1.0f32; Self::DF2_CAL_DEPTHS];
+        for (o, &s) in out.iter_mut().zip(&self.df2_depth_temp_scales) {
+            *o = s;
+        }
+        out
+    }
+}
+
+/// Per-sequence solo `pw=2` window tiers driven by the sequence's acceptance EMA.
+///
+/// Off by default: every sequence runs the wide tier (`w = 7`, `split_a = 3`). With
+/// `adaptive = true`, greedy sequences still run wide; stochastic sequences start narrow, promote
+/// to wide once the EMA reaches `promote_ema` (after `warmup_steps`) or after
+/// `promote_full_accept_streak` consecutive fully accepted windows, and demote back once the EMA
+/// falls below `demote_ema` (hysteresis: `demote_ema < promote_ema`).
+///
+/// Live Path (f) (`T = 1.0`, 20-27k context) measured fixed wide `98.2` vs adaptive `94.3` tok/s
+/// (Large) and `86.4` vs `86.5` (Small): a T = 4 row costs only `~1.2 ms` more per stage than
+/// T = 3, so wide wins above a per-draft acceptance of `~0.62`, while `promote_ema = 0.48` /
+/// `demote_ema = 0.38` switch near `~0.76` (EMA of accepted / drafted per window).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoloWindowConfig {
+    /// Enable adaptive tiers for stochastic sequences (default `false`: every sequence runs the
+    /// wide tier).
+    pub adaptive: bool,
+    /// Narrow tier window length (stochastic start). Tier windows are clamped at runtime to
+    /// `[min_draft_tokens, min(max_draft_tokens, 7)]`.
+    pub narrow_window: usize,
+    /// Narrow tier half-A draft count (`split_b = narrow_window - narrow_split_a`).
+    pub narrow_split_a: usize,
+    /// Wide tier window length (greedy, promoted stochastic).
+    pub wide_window: usize,
+    /// Wide tier half-A draft count (`split_b = wide_window - wide_split_a`).
+    pub wide_split_a: usize,
+    /// Promote narrow -> wide when the acceptance EMA reaches this value.
+    pub promote_ema: f64,
+    /// Demote wide -> narrow when the acceptance EMA falls below this value.
+    pub demote_ema: f64,
+    /// Promote after this many consecutive fully accepted narrow windows (`0` disables).
+    pub promote_full_accept_streak: u32,
+    /// Speculative steps a sequence records before EMA-driven tier changes (the per-sequence EMA
+    /// starts from a `0.75` prior that would otherwise promote every sequence at once).
+    pub warmup_steps: u32,
+}
+
+impl SoloWindowConfig {
+    fn validate(&self) -> Result<()> {
+        let tier_ok = |w: usize, a: usize| (2..=7).contains(&w) && a >= 1 && a < w;
+        if !tier_ok(self.narrow_window, self.narrow_split_a)
+            || !tier_ok(self.wide_window, self.wide_split_a)
+            || self.narrow_window > self.wide_window
+        {
+            return Err(VegaError::InvalidConfig(
+                "speculative.solo_window tiers need 2 <= window <= 7, 1 <= split_a < window, and narrow_window <= wide_window".to_string(),
+            ));
+        }
+        let unit = |x: f64| x.is_finite() && (0.0..=1.0).contains(&x);
+        if !unit(self.promote_ema) || !unit(self.demote_ema) || self.demote_ema >= self.promote_ema
+        {
+            return Err(VegaError::InvalidConfig(
+                "speculative.solo_window needs 0 <= demote_ema < promote_ema <= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for SoloWindowConfig {
+    fn default() -> Self {
+        Self {
+            adaptive: false,
+            narrow_window: 5,
+            narrow_split_a: 2,
+            wide_window: 7,
+            wide_split_a: 3,
+            promote_ema: 0.48,
+            demote_ema: 0.38,
+            promote_full_accept_streak: 2,
+            warmup_steps: 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerConfig {
+    pub bind_addr: String,
+    pub api_key: Option<String>,
+    pub enable_cors: bool,
+    pub max_body_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerConfig {
+    /// Enable demand-driven ROCm DPM hold (`auto` <-> `high`).
+    pub enable_dpm_hold: bool,
+    /// Idle cooldown before releasing DPM `high` back to `auto` (`120 s` default).
+    pub dpm_idle_cooldown_secs: u64,
+}
+
+impl Default for ModelPathsConfig {
+    fn default() -> Self {
+        Self {
+            model_id: "qwen3.8-flash-next".to_string(),
+            model_aliases: Vec::new(),
+            gguf_path: None,
+            ple_path: None,
+            dflash2_path: None,
+            draft_vocab_path: None,
+            vision_path: None,
+            tokenizer_path: None,
+            chat_template_path: None,
+        }
+    }
+}
+
+impl Default for PipelineConfig {
+    fn default() -> Self {
+        Self {
+            layer_split: 25,
+            max_active_slots: 8,
+            elastic_vision: true,
+            vision_idle_unload_secs: 300,
+            vision_min_tokens: crate::vision::DEFAULT_VISION_MIN_TOKENS,
+            vision_max_tokens: crate::vision::DEFAULT_VISION_MAX_TOKENS,
+            enable_w16_dense_cache: false,
+            enable_hip_graphs: true,
+            ple_io: PleIoMode::Ram,
+            retain_weight_page_cache: true,
+        }
+    }
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            l1_blocks_override: None,
+            l1_auto_max_blocks: 4096,
+            l1_auto_min_free_vram_mib: 500,
+            l2_ram_budget_bytes: 56 * GIB,
+            l2_gdn_slots_override: None,
+            l2_kv_blocks_override: None,
+            l3_nvme_dir: None,
+            l3_nvme_budget_bytes: 300 * GIB,
+            periodic_checkpoint_interval: 2048,
+            min_checkpoint_spacing: 64,
+            min_message_boundary_tokens: 24,
+            interior_message_boundaries: false,
+            fork_point_min_hits: 2,
+            park_idle_slots: true,
+            l1_free_reserve_blocks: 64,
+            async_l3_restore: true,
+        }
+    }
+}
+
+impl CacheConfig {
+    /// Derive `(l2_gdn_slots, l2_kv_blocks)` strictly from `l2_ram_budget_bytes` (honoring explicit
+    /// overrides when configured) so host pinned RAM never exceeds the configured budget alongside
+    /// `mlock`'d PLE (`42.9 GiB` on 128 GiB hosts).
+    pub fn derived_l2_capacities(
+        &self,
+        gdn_plus_tap_bytes: usize,
+        kv_block_bytes_both_stages: usize,
+    ) -> (usize, usize) {
+        let gdn_unit = gdn_plus_tap_bytes.max(1) as u64;
+        let kv_unit = kv_block_bytes_both_stages.max(1) as u64;
+        let budget = self.l2_ram_budget_bytes.max(gdn_unit.saturating_add(kv_unit));
+
+        let gdn_slots = match self.l2_gdn_slots_override {
+            Some(v) => (v as usize).max(1),
+            None => {
+                // Allocate ~55% of L2 pinned budget to GDN+tap snapshots, capped conservatively
+                // when mock snapshots are tiny so unit tests stay fast and memory-lean.
+                let gdn_budget = (budget * 55) / 100;
+                ((gdn_budget / gdn_unit).clamp(1, 4096)) as usize
+            }
+        };
+        let kv_blocks = match self.l2_kv_blocks_override {
+            Some(v) => (v as usize).max(1),
+            None => {
+                let used_by_gdn = (gdn_slots as u64).saturating_mul(gdn_unit);
+                let rem = budget.saturating_sub(used_by_gdn);
+                ((rem / kv_unit).clamp(1, 65_536)) as usize
+            }
+        };
+        (gdn_slots, kv_blocks)
+    }
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            prefill_chunk_budget_decoding: 512,
+            decode_steps_per_prefill_chunk: 2,
+            prefill_chunk_budget_idle: 8192,
+            max_batch_tokens: 2048,
+            mixed_batch_enabled: false,
+            srpf_prefill_enabled: true,
+            min_mixed_prefill_tokens: 16,
+            l2_preemption_enabled: true,
+            slo_target_mixed_step_ms: None,
+            enable_grammar_jump_forward: true,
+            cache_generation_tips: true,
+            max_coalesced_prompts: 8,
+            lpm_aging_tokens_per_step: 64,
+            max_waiting_requests: 256,
+            pp2_interleave_enabled: true,
+            interleave_decode_steps_per_chunk: 2,
+            coalesce_prefill_enabled: true,
+            coalesce_max_member_tokens: 512,
+            coalesce_max_batch_tokens: 1024,
+        }
+    }
+}
+
+impl Default for SpeculativeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            solo_pw2: false,
+            solo_rank2_fork_b: false,
+            solo_draft_tokens: 7,
+            min_draft_tokens: 2,
+            max_draft_tokens: 12,
+            batch_draft_tokens_per_slot: 5,
+            adaptive_spec_backoff: true,
+            backoff_ema_threshold: 0.03,
+            backoff_probe_interval: 4,
+            solo_window: SoloWindowConfig::default(),
+            telemetry: true,
+            df2_temp_scale: 1.0,
+            df2_depth_temp_scales: Vec::new(),
+            df2_draft_top_p: 0.0,
+        }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: "127.0.0.1:8080".to_string(),
+            api_key: None,
+            enable_cors: true,
+            max_body_bytes: (32 * MIB) as usize,
+        }
+    }
+}
+
+impl Default for PowerConfig {
+    fn default() -> Self {
+        Self {
+            enable_dpm_hold: true,
+            dpm_idle_cooldown_secs: 120,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    /// Compute an artifact + geometry fingerprint bound into L3 NVMe keys so changing weights,
+    /// PLE, DFlash2, vision files, or `layer_split` never reuses stale NVMe checkpoints.
+    pub fn artifact_fingerprint(&self) -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(b"VEGART_ARTIFACT_FP_V1\0");
+        h.update(self.model.model_id.as_bytes());
+        h.update(&self.pipeline.layer_split.to_le_bytes());
+        for (tag, opt_path) in [
+            ("gguf", &self.model.gguf_path),
+            ("ple", &self.model.ple_path),
+            ("dflash2", &self.model.dflash2_path),
+            ("draft_vocab", &self.model.draft_vocab_path),
+            ("vision", &self.model.vision_path),
+        ] {
+            h.update(tag.as_bytes());
+            if let Some(p) = opt_path {
+                let ps = p.to_string_lossy();
+                h.update(ps.as_bytes());
+                if let Ok(meta) = std::fs::metadata(p) {
+                    h.update(&meta.len().to_le_bytes());
+                    if let Ok(mtime) = meta.modified() {
+                        if let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) {
+                            h.update(&dur.as_secs().to_le_bytes());
+                            h.update(&dur.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                h.update(b"<none>");
+            }
+        }
+        h.finalize().to_hex()[..32].to_string()
+    }
+
+    /// Parse a `RuntimeConfig` from TOML text.
+    pub fn from_toml_str(src: &str) -> Result<Self> {
+        let cfg: Self =
+            toml::from_str(src).map_err(|e| VegaError::InvalidConfig(e.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Load and validate a `RuntimeConfig` from a TOML file on disk.
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let content = std::fs::read_to_string(path)?;
+        Self::from_toml_str(&content)
+    }
+
+    /// Validate all invariants across pipeline, cache, scheduler, and speculative settings.
+    pub fn validate(&self) -> Result<()> {
+        if self.model.model_id.trim().is_empty() {
+            return Err(VegaError::InvalidConfig(
+                "model.model_id must not be empty".to_string(),
+            ));
+        }
+        if self.pipeline.max_active_slots == 0 || self.pipeline.max_active_slots > 64 {
+            return Err(VegaError::InvalidConfig(format!(
+                "pipeline.max_active_slots={} must be in 1..=64",
+                self.pipeline.max_active_slots
+            )));
+        }
+        if self.cache.periodic_checkpoint_interval < 64 {
+            return Err(VegaError::InvalidConfig(
+                "cache.periodic_checkpoint_interval must be >= 64".to_string(),
+            ));
+        }
+        if self.scheduler.prefill_chunk_budget_decoding == 0
+            || self.scheduler.prefill_chunk_budget_idle == 0
+            || self.scheduler.max_batch_tokens == 0
+            || self.scheduler.decode_steps_per_prefill_chunk == 0
+            || self.scheduler.interleave_decode_steps_per_chunk == 0
+        {
+            return Err(VegaError::InvalidConfig(
+                "scheduler prefill chunk budgets, decode_steps_per_prefill_chunk, interleave_decode_steps_per_chunk, and max_batch_tokens must be > 0".to_string(),
+            ));
+        }
+        if self.scheduler.mixed_batch_enabled && self.scheduler.min_mixed_prefill_tokens == 0 {
+            return Err(VegaError::InvalidConfig(
+                "scheduler.min_mixed_prefill_tokens must be >= 1 when mixed_batch_enabled is true"
+                    .to_string(),
+            ));
+        }
+        if !self.speculative.backoff_ema_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.speculative.backoff_ema_threshold)
+        {
+            return Err(VegaError::InvalidConfig(
+                "speculative.backoff_ema_threshold must be in [0.0, 1.0]".to_string(),
+            ));
+        }
+        if self.cache.l1_auto_max_blocks == 0 || self.cache.l1_auto_max_blocks > 16_384 {
+            return Err(VegaError::InvalidConfig(
+                "cache.l1_auto_max_blocks must be in 1..=16384".to_string(),
+            ));
+        }
+        if self.scheduler.max_coalesced_prompts == 0 {
+            return Err(VegaError::InvalidConfig(
+                "scheduler.max_coalesced_prompts must be >= 1".to_string(),
+            ));
+        }
+        if self.scheduler.coalesce_prefill_enabled
+            && (self.scheduler.coalesce_max_member_tokens < 64
+                || self.scheduler.coalesce_max_batch_tokens < self.scheduler.coalesce_max_member_tokens)
+        {
+            return Err(VegaError::InvalidConfig(
+                "scheduler.coalesce_max_member_tokens must be in 64..=coalesce_max_batch_tokens".to_string(),
+            ));
+        }
+        if self.speculative.min_draft_tokens == 0
+            || self.speculative.min_draft_tokens > self.speculative.max_draft_tokens
+        {
+            return Err(VegaError::InvalidConfig(
+                "invalid speculative draft window bounds".to_string(),
+            ));
+        }
+        if self.speculative.solo_draft_tokens < self.speculative.min_draft_tokens
+            || self.speculative.solo_draft_tokens > self.speculative.max_draft_tokens
+        {
+            return Err(VegaError::InvalidConfig(
+                "speculative.solo_draft_tokens must lie within [min_draft_tokens, max_draft_tokens]"
+                    .to_string(),
+            ));
+        }
+        self.speculative.solo_window.validate()?;
+        self.speculative.validate_draft_calibration()?;
+        if let Some(key) = &self.server.api_key {
+            if key.trim().is_empty() {
+                return Err(VegaError::InvalidConfig(
+                    "server.api_key must not be blank or whitespace-only".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Compact local testing profile with small memory footprints for mock GPU / unit tests.
+    pub fn mock_test_profile() -> Self {
+        let mut cfg = Self::default();
+        cfg.pipeline.max_active_slots = 8;
+        cfg.cache.l1_blocks_override = Some(256);
+        cfg.cache.l2_gdn_slots_override = Some(32);
+        cfg.cache.l2_kv_blocks_override = Some(512);
+        cfg.cache.l2_ram_budget_bytes = 256 * MIB;
+        cfg.cache.periodic_checkpoint_interval = 256;
+        cfg.cache.min_checkpoint_spacing = 32;
+        cfg.scheduler.prefill_chunk_budget_decoding = 256;
+        cfg.scheduler.prefill_chunk_budget_idle = 512;
+        cfg.power.enable_dpm_hold = false;
+        cfg
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_validates_and_roundtrips_toml() {
+        let cfg = RuntimeConfig::default();
+        cfg.validate().unwrap();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let parsed = RuntimeConfig::from_toml_str(&text).unwrap();
+        assert_eq!(parsed.pipeline.layer_split, 25);
+        assert_eq!(parsed.pipeline.max_active_slots, 8);
+        assert_eq!(parsed.pipeline.ple_io, PleIoMode::Ram);
+        assert_eq!(parsed.power.dpm_idle_cooldown_secs, 120);
+
+        let mmap_cfg = RuntimeConfig::from_toml_str("[pipeline]\nple_io = \"mmap\"\n").unwrap();
+        assert_eq!(mmap_cfg.pipeline.ple_io, PleIoMode::Mmap);
+    }
+
+    #[test]
+    fn invalid_config_is_rejected() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.pipeline.max_active_slots = 0;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn coalesce_prefill_defaults_parse_and_validate() {
+        let cfg = RuntimeConfig::default();
+        assert!(cfg.scheduler.coalesce_prefill_enabled);
+        assert_eq!(cfg.scheduler.coalesce_max_member_tokens, 512);
+        assert_eq!(cfg.scheduler.coalesce_max_batch_tokens, 1024);
+        let parsed = RuntimeConfig::from_toml_str(
+            "[scheduler]\ncoalesce_prefill_enabled = false\ncoalesce_max_member_tokens = 256\n",
+        )
+        .unwrap();
+        assert!(!parsed.scheduler.coalesce_prefill_enabled);
+        assert_eq!(parsed.scheduler.coalesce_max_member_tokens, 256);
+        let mut bad = RuntimeConfig::default();
+        bad.scheduler.coalesce_max_member_tokens = 32;
+        assert!(bad.validate().is_err());
+        bad.scheduler.coalesce_max_member_tokens = 2000;
+        assert!(bad.validate().is_err());
+        bad.scheduler.coalesce_prefill_enabled = false;
+        bad.validate().unwrap();
+    }
+
+    #[test]
+    fn solo_window_defaults_parse_and_validate() {
+        let cfg = RuntimeConfig::default();
+        let sw = &cfg.speculative.solo_window;
+        assert!(!sw.adaptive);
+        assert_eq!((sw.narrow_window, sw.narrow_split_a), (5, 2));
+        assert_eq!((sw.wide_window, sw.wide_split_a), (7, 3));
+        assert!(sw.demote_ema < sw.promote_ema);
+        assert!(cfg.speculative.telemetry);
+        assert!(!cfg.speculative.solo_rank2_fork_b);
+
+        let parsed = RuntimeConfig::from_toml_str(
+            "[speculative]\ntelemetry = false\n[speculative.solo_window]\npromote_ema = 0.55\nnarrow_window = 4\n",
+        )
+        .unwrap();
+        assert!(!parsed.speculative.telemetry);
+        assert_eq!(parsed.speculative.solo_window.promote_ema, 0.55);
+        assert_eq!(parsed.speculative.solo_window.narrow_window, 4);
+        assert_eq!(parsed.speculative.solo_window.wide_window, 7);
+        parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn draft_calibration_parses_pads_and_validates() {
+        let cfg = RuntimeConfig::default();
+        assert_eq!(cfg.speculative.df2_temp_scale, 1.0);
+        assert!(cfg.speculative.df2_depth_temp_scales.is_empty());
+        assert_eq!(cfg.speculative.df2_draft_top_p, 0.0);
+        assert_eq!(cfg.speculative.df2_depth_temp_scales_padded(), [1.0; 8]);
+
+        let parsed = RuntimeConfig::from_toml_str(
+            "[speculative]\ndf2_temp_scale = 0.85\ndf2_depth_temp_scales = [1.1, 0.9]\ndf2_draft_top_p = 1.0\n",
+        )
+        .unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.speculative.df2_temp_scale, 0.85);
+        assert_eq!(
+            parsed.speculative.df2_depth_temp_scales_padded(),
+            [1.1, 0.9, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(parsed.speculative.df2_draft_top_p, 1.0);
+
+        let bad: [fn(&mut SpeculativeConfig); 5] = [
+            |s| s.df2_temp_scale = 0.1,
+            |s| s.df2_temp_scale = f32::NAN,
+            |s| s.df2_depth_temp_scales = vec![1.0; 9],
+            |s| s.df2_depth_temp_scales = vec![1.0, 5.0],
+            |s| s.df2_draft_top_p = 1.5,
+        ];
+        for mutate in bad {
+            let mut cfg = RuntimeConfig::default();
+            mutate(&mut cfg.speculative);
+            assert!(cfg.validate().is_err(), "{:?}", cfg.speculative);
+        }
+    }
+
+    #[test]
+    fn invalid_solo_window_is_rejected() {
+        let bad: [fn(&mut SoloWindowConfig); 6] = [
+            |sw| sw.demote_ema = sw.promote_ema,
+            |sw| sw.promote_ema = 1.5,
+            |sw| sw.narrow_split_a = sw.narrow_window,
+            |sw| sw.wide_split_a = 0,
+            |sw| sw.wide_window = 8,
+            |sw| sw.narrow_window = sw.wide_window + 1,
+        ];
+        for mutate in bad {
+            let mut cfg = RuntimeConfig::default();
+            mutate(&mut cfg.speculative.solo_window);
+            assert!(cfg.validate().is_err(), "{:?}", cfg.speculative.solo_window);
+        }
+    }
+}

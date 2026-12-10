@@ -1,0 +1,893 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>VegaRT monitor</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #0e1115; --panel: #161a20; --border: #272d36; --fg: #e3e7ed; --muted: #87919d;
+  --c1: #6aa0ff; --c2: #ff9a57; --c3: #45c781; --c4: #d47be6;
+  --ok: #45c781; --warn: #e2b03f; --err: #ff6b70;
+  --display: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", system-ui, sans-serif;
+  --text: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 var(--text); }
+:focus-visible { outline: 2px solid var(--c1); outline-offset: 2px; }
+
+header {
+  position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 28px;
+  padding: 14px 28px; background: var(--bg); border-bottom: 1px solid var(--border);
+}
+h1 { margin: 0; font: 600 21px/1 var(--display); letter-spacing: .01em; }
+#model { color: var(--muted); }
+.status { display: inline-flex; align-items: center; gap: 8px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--ok); }
+.dot.warn { background: var(--warn); }
+.dot.err { background: var(--err); }
+.fact { color: var(--muted); }
+.fact b { margin-left: 4px; font-weight: 500; color: var(--fg); }
+.spacer { flex: 1; }
+.controls, #auth { display: inline-flex; align-items: center; gap: 10px; }
+.controls label { color: var(--muted); }
+select, button, input {
+  font: inherit; color: var(--fg); background: transparent; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px;
+}
+select, button { cursor: pointer; }
+select option { background: var(--panel); }
+button:hover, select:hover { border-color: var(--muted); }
+
+main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 48px; }
+h2 { margin: 0; font: 500 14px/1.3 var(--text); color: var(--muted); }
+.value { margin: 2px 0 0; font-family: var(--display); font-stretch: 87.5%; font-variant-numeric: tabular-nums; line-height: 1.1; white-space: nowrap; }
+.num { font-size: 32px; font-weight: 500; }
+.unit { margin-left: 6px; font-size: 15px; color: var(--muted); }
+.sub { margin: 2px 0 0; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: pre-line; }
+.value.held .num { opacity: .45; }
+canvas { display: block; width: 100%; height: 96px; }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 0 0 4px 46px; font-size: 12.5px; color: var(--muted); }
+.legend b { margin-left: 4px; font-weight: 500; color: var(--fg); font-variant-numeric: tabular-nums; }
+.sw { display: inline-block; width: 12px; height: 2px; margin-right: 6px; vertical-align: middle; }
+.s1 { background: var(--c1); } .s2 { background: var(--c2); } .s3 { background: var(--c3); } .s4 { background: var(--c4); }
+
+/* The one loud element: decode and prefill speed. */
+.speed { display: grid; grid-template-columns: 1fr 1fr; background: var(--panel); border-radius: 12px; }
+.meter { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 16px; align-items: end; padding: 22px 24px 18px; min-width: 0; }
+.meter > [data-readout] { align-self: start; }
+.meter + .meter { border-left: 1px solid var(--bg); }
+.speed h2 { font-size: 15px; color: var(--fg); }
+.speed .num { font-size: 68px; font-weight: 400; }
+.speed .unit { display: block; margin: 4px 0 0; }
+.speed .sub { margin-top: 10px; }
+.speed canvas { height: 136px; }
+
+/* Everything else: one quiet row per topic — reading | history | detail. */
+.row { display: grid; grid-template-columns: 210px minmax(0, 1fr) 330px; gap: 28px; align-items: center; padding: 14px 24px; border-top: 1px solid var(--border); }
+.speed + .row { border-top: 0; margin-top: 6px; }
+.row .wide { grid-column: 2 / -1; }
+.aside { min-width: 0; }
+.caption { margin: 0 0 8px; font-size: 12.5px; color: var(--muted); }
+
+.slots, .queue { display: flex; gap: 4px; }
+.slots { margin-top: 8px; }
+.slots i { width: 19px; height: 30px; border-radius: 3px; background: var(--border); transition: background-color .2s; }
+.slots i.busy { background: var(--c1); }
+.queue { height: 10px; margin-top: 6px; }
+.queue i { width: 10px; height: 10px; border-radius: 2px; border: 1.5px solid var(--c2); }
+.slots + .queue + .sub { margin-top: 8px; }
+
+.hist .cols { display: flex; align-items: flex-end; gap: 3px; height: 68px; border-bottom: 1px solid var(--border); }
+.hist .cols i { flex: 1; min-height: 1px; border-radius: 2px 2px 0 0; background: var(--c1); transition: height .2s; }
+.hist .cols i.empty { background: var(--border); }
+.hist .ticks { display: flex; gap: 3px; margin-top: 4px; font-size: 11px; color: var(--muted); }
+.hist .ticks span { flex: 1; width: 0; text-align: center; white-space: nowrap; }
+
+.bar + .bar { margin-top: 9px; }
+.bar-head { display: flex; justify-content: space-between; gap: 12px; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.bar-head span:first-child { color: var(--muted); }
+.track { height: 4px; margin-top: 4px; overflow: hidden; background: var(--border); border-radius: 2px; }
+.track i { display: block; width: 0; height: 100%; background: var(--c1); transition: width .2s; }
+
+details { border-top: 1px solid var(--border); }
+summary { padding: 16px 24px; color: var(--muted); cursor: pointer; user-select: none; }
+summary:hover, details[open] > summary { color: var(--fg); }
+.tables { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 40px; align-items: start; padding: 0 24px 8px; }
+.tables h2 { margin-bottom: 8px; color: var(--fg); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+td { padding: 4px 0; border-top: 1px solid var(--border); }
+td:first-child { color: var(--muted); }
+td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1000px) {
+  .speed, .meter, .row, .tables { grid-template-columns: minmax(0, 1fr); }
+  .meter + .meter { border-left: 0; border-top: 1px solid var(--bg); }
+  .row { gap: 14px; padding: 20px 0; }
+  .row .wide { grid-column: auto; }
+  .speed .num { font-size: 56px; }
+  summary, .tables { padding-left: 0; padding-right: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .slots i, .hist .cols i, .track i { transition: none; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1>VegaRT</h1>
+  <span id="model"></span>
+  <span class="status"><i id="conn-dot" class="dot"></i><span id="conn">Connecting</span></span>
+  <span class="fact">Mode<b id="mode">–</b></span>
+  <span class="fact">DPM<b id="dpm">–</b></span>
+  <span class="fact">Vision<b id="vision">–</b></span>
+  <span class="spacer"></span>
+  <form id="auth" hidden>
+    <input id="key" type="password" placeholder="API key" aria-label="API key" autocomplete="off" required>
+    <button>Connect</button>
+  </form>
+  <span class="controls">
+    <label for="range">Show last</label>
+    <select id="range">
+      <option value="5m">5 min</option>
+      <option value="15m">15 min</option>
+      <option value="1h">1 hour</option>
+    </select>
+    <label for="interval">Refresh every</label>
+    <select id="interval">
+      <option value="1000">1 s</option>
+      <option value="2000">2 s</option>
+      <option value="5000">5 s</option>
+    </select>
+    <button id="pause" type="button">Pause</button>
+  </span>
+</header>
+<main>
+  <section class="speed">
+    <article class="meter"><div data-readout="decode" data-title="Decode speed"></div><div data-chart="decode"></div></article>
+    <article class="meter"><div data-readout="prefill" data-title="Prefill speed"></div><div data-chart="prefill"></div></article>
+  </section>
+
+  <section class="row">
+    <div>
+      <h2>Slots</h2>
+      <div id="slots" class="slots"></div>
+      <div id="queue" class="queue"></div>
+      <p id="slots-text" class="sub"></p>
+    </div>
+    <div data-chart="load"></div>
+    <div class="aside" data-readout="req" data-title="New requests"></div>
+  </section>
+
+  <section class="row">
+    <div data-readout="ttft" data-title="Time to first token"></div>
+    <div data-chart="ttft"></div>
+    <div class="aside"><p id="cap-ttft" class="caption"></p><div id="hist-ttft" class="hist"></div></div>
+  </section>
+
+  <section class="row">
+    <div data-readout="itl" data-title="Time between tokens"></div>
+    <div data-chart="itl"></div>
+    <div class="aside"><p id="cap-itl" class="caption"></p><div id="hist-itl" class="hist"></div></div>
+  </section>
+
+  <section class="row">
+    <div data-readout="hit" data-title="Prompt cache hits"></div>
+    <div data-chart="lookups"></div>
+    <div class="aside" id="cache-bars"></div>
+  </section>
+
+  <section class="row">
+    <div data-readout="spec" data-title="Draft tokens accepted"></div>
+    <div class="wide" data-chart="spec"></div>
+  </section>
+
+  <details id="advanced">
+    <summary>Advanced stats</summary>
+    <div class="tables">
+      <div><h2>HiCache</h2><table id="cache-tbl"></table></div>
+      <div><h2>Speculation</h2><table id="spec-tbl"></table></div>
+      <div><h2>Backend</h2><table id="backend-tbl"></table></div>
+    </div>
+  </details>
+</main>
+<script>
+'use strict';
+
+const RATE_MS = 5_000;        // averaging window for speeds and counter rates
+const MIN_BUSY_S = 0.2;       // least decode / prefill time in that window that still gives a speed
+const PREFILL_MS = 10_000;    // how far either side of a point its prefill burst is followed
+const QUANT_MS = 15_000;      // window for latency quantiles and acceptance / hit ratios
+const KEY_STORE = 'vegart-api-key';
+const RANGE_STORE = 'vegart-range';
+// Chart ranges served by `/v1/status/history`; the server keeps the last hour.
+const RANGES = {
+  '5m': { ms: 5 * 60_000, short: '5 min', long: '5 minutes' },
+  '15m': { ms: 15 * 60_000, short: '15 min', long: '15 minutes' },
+  '1h': { ms: 60 * 60_000, short: '1 h', long: 'hour' },
+};
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+const setText = (e, s) => { if (e.textContent !== s) e.textContent = s; };
+
+// ---- formatting -------------------------------------------------------------------------
+
+let bounds = []; // latency histogram bucket upper bounds (s), taken from the status payload
+let latTop = 10;  // highest of them
+const nf0 = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+const nf1 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const fInt = (v) => (v == null ? '–' : nf0.format(v));
+const fRate = (v) => (v == null ? '–' : nf1.format(v));
+const fPct = (v) => (v == null ? '–' : nf1.format(v * 100) + ' %');
+const fSecs = (v) =>
+  v == null ? '–' : v === Infinity ? 'over ' + latTop + ' s' : v < 1 ? nf0.format(v * 1000) + ' ms' : v.toFixed(2) + ' s';
+const fBytes = (v) => {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return (i ? v.toFixed(v < 10 ? 2 : 1) : v) + ' ' + units[i];
+};
+const ratio = (a, b) => (b > 0 ? a / b : null);
+/** Duration in words: "4.2 s", "38 s", "3 min 20 s", "1 h 5 min". */
+function fDur(secs) {
+  if (secs < 9.95) return secs.toFixed(1) + ' s';
+  const s = Math.round(secs), m = Math.round(secs / 60);
+  if (s < 60) return s + ' s';
+  if (s < 3600) return Math.floor(s / 60) + ' min' + (s % 60 ? ' ' + (s % 60) + ' s' : '');
+  return Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+}
+const fAgo = (ms) => {
+  const s = Math.max(1, Math.round(ms / 1000));
+  return (s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' min' : Math.floor(s / 3600) + ' h') + ' ago';
+};
+// Tokens over the time spent producing them, never over wall-clock time: an idle server has no
+// speed, it does not run at zero. Null when there was too little work to measure.
+const speed = (n, secs) => (secs >= MIN_BUSY_S ? n / secs : null);
+
+// Readout values as [number, unit] so the unit can be set smaller than the figure.
+const vRate = (v, unit) => [fRate(v), unit];
+const vPct = (v) => [v == null ? '–' : nf1.format(v * 100), '%'];
+const vSecs = (v) =>
+  v == null ? ['–', ''] : v === Infinity ? ['> ' + latTop, 's'] : v < 1 ? [nf0.format(v * 1000), 'ms'] : [v.toFixed(2), 's'];
+const subP95 = (v) => (v == null ? '' : v === Infinity ? 'Slowest 5% took over ' + latTop + ' s' : '95% under ' + fSecs(v));
+
+// Axis tick labels: as short as the value allows.
+const axRate = (v) => (Number.isInteger(v) ? nf0.format(v) : nf1.format(v));
+const axPct = (v) => nf0.format(v * 100) + '%';
+const axSecs = (v) => (v < 1 ? nf0.format(v * 1000) + ' ms' : +v.toFixed(2) + ' s');
+
+// ---- latency histograms ----------------------------------------------------------------
+
+/** Quantile of per-bucket latency counts (overflow last); null without observations. */
+function quantile(counts, q) {
+  const total = counts.reduce((a, b) => a + b, 0);
+  if (total <= 0) return null;
+  const target = q * total;
+  let lo = 0, below = 0;
+  for (let i = 0; i < bounds.length; i++) {
+    const cum = below + counts[i];
+    if (cum >= target) return lo + ((bounds[i] - lo) * (target - below)) / counts[i];
+    lo = bounds[i];
+    below = cum;
+  }
+  return Infinity; // beyond the highest finite bucket
+}
+
+/** Per-bucket observations added between two cumulative status histograms (overflow last). */
+function added(cur, ref) {
+  const out = [];
+  let below = 0;
+  for (let i = 0; i < cur.buckets.length; i++) {
+    const cum = cur.buckets[i][1] - ref.buckets[i][1];
+    out.push(cum - below);
+    below = cum;
+  }
+  out.push(cur.count - ref.count - below);
+  return out;
+}
+
+// ---- live readouts: recent `/v1/status` snapshots ---------------------------------------
+
+const samples = []; // { t, st, ...readout values }, oldest first, spanning about QUANT_MS
+
+/** Newest sample at least `ms` older than `t`, else the oldest one; null while history is empty. */
+function refAt(t, ms) {
+  for (let i = samples.length - 1; i >= 0; i--) if (t - samples[i].t >= ms) return samples[i];
+  return samples[0] ?? null;
+}
+
+const hitsOf = (c) => c.l1_hits + c.l2_hits + c.l3_hits;
+// Prefill tokens are counted separately for pure prefill sweeps and for mixed-batch sweeps.
+const prefillOf = (st) => st.backend.prefill_tokens_total + st.backend.mixed_prefill_tokens;
+
+function derive(t, st) {
+  const s = { t, st };
+  const r = refAt(t, RATE_MS), w = refAt(t, QUANT_MS);
+  if (r) {
+    const dt = (t - r.t) / 1000, a = st.cache, b = r.st.cache;
+    // Tokens that followed another token of the same request, so a request's first token (which
+    // costs a prefill, not a decode step) is left out of the decode speeds.
+    const n = st.itl_histogram.count - r.st.itl_histogram.count;
+    const itlSecs = st.itl_histogram.sum_secs - r.st.itl_histogram.sum_secs;
+    const decSecs = st.decode_busy_secs - r.st.decode_busy_secs;
+    s.decTotal = speed(n, decSecs);
+    s.decAtOnce = decSecs >= MIN_BUSY_S ? itlSecs / decSecs : null;
+    s.reqRate = (st.total_requests_submitted - r.st.total_requests_submitted) / dt;
+    s.l1Rate = (a.l1_hits - b.l1_hits) / dt;
+    s.l2Rate = (a.l2_hits - b.l2_hits) / dt;
+    s.l3Rate = (a.l3_hits - b.l3_hits) / dt;
+    s.missRate = (a.misses - b.misses) / dt;
+  }
+  if (w) {
+    const ttft = added(st.ttft_histogram, w.st.ttft_histogram), itl = added(st.itl_histogram, w.st.itl_histogram);
+    s.ttft50 = quantile(ttft, 0.5);
+    s.ttft95 = quantile(ttft, 0.95);
+    s.itl50 = quantile(itl, 0.5);
+    s.itl95 = quantile(itl, 0.95);
+    s.specAcc = ratio(
+      st.spec.accepted_tokens - w.st.spec.accepted_tokens,
+      st.spec.drafted_tokens - w.st.spec.drafted_tokens,
+    );
+    const h = hitsOf(st.cache) - hitsOf(w.st.cache), m = st.cache.misses - w.st.cache.misses;
+    s.hitRate = ratio(h, h + m);
+  }
+  return s;
+}
+
+// ---- chart history: `/v1/status/history` points ----------------------------------------
+
+const stored = localStorage.getItem(RANGE_STORE);
+let range = RANGES[stored] ? stored : '5m';
+let points = [];    // server history points, oldest first, plus derived chart values
+let stepMs = 1000;  // width of one point
+let rangeGen = 0;   // bumped whenever `points` is discarded, so replies already in flight are dropped
+
+const SUMS = ['ms', 'tokens', 'prefill', 'decode_ms', 'prefill_ms', 'itl_ms', 'requests', 'l1', 'l2', 'l3', 'miss', 'drafted', 'accepted'];
+
+/** Totals of points[from..to), to > from. */
+function sum(from, to) {
+  const s = { ttft: points[from].ttft.map(() => 0), itl: points[from].itl.map(() => 0) };
+  for (const k of SUMS) s[k] = 0;
+  for (let i = from; i < to; i++) {
+    const p = points[i];
+    for (const k of SUMS) s[k] += p[k];
+    p.ttft.forEach((c, j) => (s.ttft[j] += c));
+    p.itl.forEach((c, j) => (s.itl[j] += c));
+  }
+  return s;
+}
+
+/** Totals of point `i` and the points before it ending less than `ms` earlier. */
+function trailing(i, ms) {
+  let from = i;
+  while (from > 0 && points[i].t - points[from - 1].t < ms) from--;
+  return sum(from, i + 1);
+}
+
+/**
+ * Prefill speed at point `i`. Prompt tokens are credited a chunk at a time, up to a second after
+ * the work, so a point's tokens do not match its own busy time: the speed is taken over the whole
+ * run of prefilling points around it instead.
+ */
+function prefillSpeedAt(i) {
+  const p = points[i];
+  if (!p.prefill_ms) return null;
+  let a = i, b = i;
+  while (a > 0 && points[a - 1].prefill_ms && p.t - points[a - 1].t <= PREFILL_MS) a--;
+  while (b < points.length - 1 && points[b + 1].prefill_ms && points[b + 1].t - p.t <= PREFILL_MS) b++;
+  const r = sum(a, b + 1);
+  return speed(r.prefill, r.prefill_ms / 1000);
+}
+
+/** Chart values of point `i`, smoothed over the same windows as the live readouts. */
+function deriveAt(i) {
+  const p = points[i], r = trailing(i, RATE_MS), w = trailing(i, QUANT_MS), secs = r.ms / 1000;
+  // A speed only where the point itself saw work, so the trace breaks while the server is idle.
+  const n = r.itl.reduce((a, b) => a + b, 0);
+  p.decSpeed = p.decode_ms ? speed(n, r.itl_ms / 1000) : null;
+  p.decTotal = p.decode_ms ? speed(n, r.decode_ms / 1000) : null;
+  p.preSpeed = prefillSpeedAt(i);
+  p.l1Rate = r.l1 / secs;
+  p.l2Rate = r.l2 / secs;
+  p.l3Rate = r.l3 / secs;
+  p.missRate = r.miss / secs;
+  p.ttft50 = quantile(w.ttft, 0.5);
+  p.ttft95 = quantile(w.ttft, 0.95);
+  p.itl50 = quantile(w.itl, 0.5);
+  p.itl95 = quantile(w.itl, 0.95);
+  p.specAcc = ratio(w.accepted, w.drafted);
+}
+
+function addPoints(hist) {
+  stepMs = hist.step_ms;
+  const n = points.length;
+  points.push(...hist.points);
+  for (let i = n; i < points.length; i++) deriveAt(i);
+  // The new points may continue a prefill burst that the points before them are part of.
+  for (let i = n - 1; i >= 0 && points[n] && points[n].t - points[i].t <= PREFILL_MS; i--) points[i].preSpeed = prefillSpeedAt(i);
+  if (!points.length) return;
+  const cut = points[points.length - 1].t - RANGES[range].ms;
+  let drop = 0;
+  while (points[drop].t <= cut) drop++;
+  if (drop) points.splice(0, drop);
+}
+
+function ingest(t, st, hist) {
+  bounds = st.ttft_histogram.buckets.map(([le]) => le);
+  latTop = bounds[bounds.length - 1];
+  const last = samples[samples.length - 1];
+  // Counters going backwards means the server restarted, and its history started over too.
+  if (last && (st.total_tokens_generated < last.st.total_tokens_generated
+            || st.total_requests_submitted < last.st.total_requests_submitted)) {
+    samples.length = 0;
+    points = [];
+    rangeGen++;
+    held.decode = held.prefill = null;
+  } else if (hist) {
+    addPoints(hist);
+  }
+  const s = derive(t, st);
+  samples.push(s);
+  while (samples.length > 1 && t - samples[1].t >= QUANT_MS) samples.shift();
+  render(s, points.length ? sum(0, points.length) : null);
+  if ($('advanced').open) renderAdvanced(s);
+  drawAll();
+}
+
+// ---- charts -----------------------------------------------------------------------------
+
+// series: [point key, legend label ('' = no legend), colour index]; the first is drawn on top
+const CHARTS = {
+  decode: { label: 'Decode speed', fmt: axRate, fill: true,
+    series: [['decSpeed', 'Per request', 1], ['decTotal', 'All requests together', 2]] },
+  prefill: { label: 'Prefill speed', fmt: axRate, fill: true, series: [['preSpeed', '', 1]] },
+  load: { label: 'Requests in flight', fmt: axRate, floor: 2,
+    series: [['active', 'Decoding', 1], ['waiting', 'Waiting for a slot', 2]] },
+  ttft: { label: 'Time to first token', fmt: axSecs,
+    series: [['ttft50', 'Median', 1], ['ttft95', '95th percentile', 2]] },
+  itl: { label: 'Time between tokens', fmt: axSecs,
+    series: [['itl50', 'Median', 1], ['itl95', '95th percentile', 2]] },
+  lookups: { label: 'Prompt cache lookups per second', fmt: axRate, values: (v) => fRate(v) + ' /s',
+    series: [['l1Rate', 'Found in L1 VRAM', 1], ['l2Rate', 'L2 RAM', 2], ['l3Rate', 'L3 disk', 3], ['missRate', 'Missed', 4]] },
+  spec: { label: 'Draft tokens accepted', fmt: axPct, max: 1,
+    series: [['specAcc', 'Last 15 seconds', 1], ['spec_ema', 'Engine average', 2]] },
+};
+
+const cssVar = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const PAL = { border: cssVar('--border'), muted: cssVar('--muted'), 1: cssVar('--c1'), 2: cssVar('--c2'), 3: cssVar('--c3'), 4: cssVar('--c4') };
+const AXIS_FONT = '11px ' + cssVar('--text');
+
+function niceMax(v) {
+  if (!(v > 0)) return 1;
+  const p = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 2, 4, 6, 8]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+function draw(c) {
+  const cv = c.canvas, dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return;
+  const pw = Math.round(w * dpr), ph = Math.round(h * dpr);
+  if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, w, h);
+
+  const L = 46, R = 8, T = 8, B = 18, plotW = w - L - R, plotH = h - T - B, base = T + plotH;
+  const span = RANGES[range].ms;
+  const newest = points[points.length - 1], t1 = newest ? newest.t : 0, t0 = t1 - span;
+  let max = c.max;
+  if (max == null) {
+    max = c.floor ?? 0;
+    for (const s of points) for (const [k] of c.series) {
+      const v = s[k] === Infinity ? latTop : s[k];
+      if (v > max) max = v;
+    }
+    max = niceMax(max);
+  }
+
+  g.font = AXIS_FONT;
+  g.lineWidth = 1;
+  g.textAlign = 'right';
+  g.textBaseline = 'middle';
+  g.strokeStyle = PAL.border;
+  g.fillStyle = PAL.muted;
+  for (let i = 0; i <= 2; i++) {
+    const y = Math.round(base - (plotH * i) / 2) + 0.5;
+    g.globalAlpha = i ? 0.55 : 1;
+    g.beginPath(); g.moveTo(L, y); g.lineTo(w - R, y); g.stroke();
+    g.globalAlpha = 1;
+    g.fillText(c.fmt((max * i) / 2), L - 8, y);
+  }
+  g.textBaseline = 'alphabetic';
+  g.fillText('now', w - R, h - 3);
+  g.textAlign = 'left';
+  g.fillText(RANGES[range].short + ' ago', L, h - 3);
+
+  // Break the line where there is no value (the server was idle, or down) instead of bridging it.
+  g.lineJoin = 'round';
+  for (let si = c.series.length - 1; si >= 0; si--) {
+    const [k, , ci] = c.series[si], color = PAL[ci];
+    let seg = [], prev = null;
+    const flush = () => {
+      if (seg.length === 1) {
+        // A lone value between two breaks still shows.
+        g.fillStyle = color;
+        g.beginPath(); g.arc(seg[0][0], seg[0][1], 1.5, 0, 2 * Math.PI); g.fill();
+      } else if (seg.length > 1) {
+        g.beginPath();
+        seg.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+        g.strokeStyle = color;
+        g.lineWidth = 1.75;
+        g.stroke();
+        if (c.fill && si === 0) {
+          g.lineTo(seg[seg.length - 1][0], base);
+          g.lineTo(seg[0][0], base);
+          g.closePath();
+          g.globalAlpha = 0.13;
+          g.fillStyle = color;
+          g.fill();
+          g.globalAlpha = 1;
+        }
+      }
+      seg = [];
+    };
+    for (const s of points) {
+      let v = s[k];
+      if (v == null) { flush(); prev = null; continue; }
+      if (v === Infinity) v = latTop;
+      if (prev != null && s.t - s.ms - prev > stepMs) flush();
+      seg.push([L + (plotW * (s.t - t0)) / span, T + plotH * (1 - Math.min(v / max, 1))]);
+      prev = s.t;
+    }
+    // Mark the live end of the trace.
+    const end = newest && newest[k] != null ? seg[seg.length - 1] : null;
+    flush();
+    if (end) {
+      g.fillStyle = color;
+      g.beginPath(); g.arc(end[0], end[1], 3, 0, 2 * Math.PI); g.fill();
+    }
+  }
+}
+
+const drawAll = () => Object.values(CHARTS).forEach(draw);
+
+// ---- DOM --------------------------------------------------------------------------------
+
+const readouts = {};
+for (const root of document.querySelectorAll('[data-readout]')) {
+  const value = el('p', 'value');
+  const r = { value, num: el('span', 'num', '–'), unit: el('span', 'unit'), sub: el('p', 'sub') };
+  value.append(r.num, r.unit);
+  root.append(el('h2', null, root.dataset.title), value, r.sub);
+  readouts[root.dataset.readout] = r;
+}
+function setReadout(id, [num, unit], sub) {
+  const r = readouts[id];
+  setText(r.num, num);
+  setText(r.unit, unit);
+  setText(r.sub, sub);
+}
+
+const held = {}; // readout id -> { v, t }: newest speed seen on the chart, kept once it scrolls out of range
+
+/**
+ * Speed readout: the newest speed on the chart, so the figure is the end of the trace. Dimmed
+ * while not `working`, with how long ago it was measured. `total` is the line about the range.
+ */
+function setSpeed(id, key, working, doing, did, total) {
+  const newest = points[points.length - 1];
+  for (let i = points.length - 1; i >= 0; i--) {
+    if (points[i][key] != null) { held[id] = { v: points[i][key], t: points[i].t }; break; }
+  }
+  const h = held[id];
+  const state = working ? doing : h && newest ? 'Idle, last ' + did + ' ' + fAgo(newest.t - h.t) : 'Idle';
+  setReadout(id, vRate(h ? h.v : null, 'tokens per second'), total ? state + '\n' + total : state);
+  readouts[id].value.classList.toggle('held', !working);
+}
+
+for (const [id, c] of Object.entries(CHARTS)) {
+  const root = document.querySelector('[data-chart="' + id + '"]');
+  if (c.series[0][1]) {
+    const legend = el('div', 'legend');
+    c.vals = c.series.map(([, label, ci]) => {
+      const item = el('span'), v = c.values ? el('b') : null;
+      item.append(el('i', 'sw s' + ci), label);
+      if (v) item.append(v);
+      legend.append(item);
+      return v;
+    });
+    root.append(legend);
+  }
+  c.canvas = el('canvas');
+  c.canvas.setAttribute('role', 'img');
+  root.append(c.canvas);
+}
+
+/** Label the charts and range totals for the selected range. */
+function applyRange() {
+  const r = RANGES[range];
+  for (const c of Object.values(CHARTS)) c.canvas.setAttribute('aria-label', c.label + ', last ' + r.long);
+  setText($('cap-ttft'), 'Requests in the last ' + r.long);
+  setText($('cap-itl'), 'Tokens in the last ' + r.long);
+}
+
+/** Label/value table whose rows are created on first use and then updated in place. */
+function table(id) {
+  const tbl = $(id), cells = new Map();
+  return (label, text) => {
+    let td = cells.get(label);
+    if (!td) {
+      const tr = tbl.insertRow();
+      tr.insertCell().textContent = label;
+      td = tr.insertCell();
+      cells.set(label, td);
+    }
+    setText(td, text);
+  };
+}
+
+/** Labelled utilisation bars, created on first use and then updated in place. */
+function bars(id) {
+  const root = $(id), made = new Map();
+  return (label, frac, text) => {
+    let b = made.get(label);
+    if (!b) {
+      const row = el('div', 'bar'), head = el('div', 'bar-head'), track = el('div', 'track');
+      b = { val: el('span'), fill: el('i') };
+      head.append(el('span', null, label), b.val);
+      track.append(b.fill);
+      row.append(head, track);
+      root.append(row);
+      made.set(label, b);
+    }
+    setText(b.val, text);
+    b.fill.style.width = (Math.min(Math.max(frac || 0, 0), 1) * 100).toFixed(1) + '%';
+  };
+}
+
+/** Column histogram of per-bucket latency counts: one column per bucket plus overflow. */
+function histogram(id) {
+  const root = $(id);
+  let cols = null;
+  return (counts) => {
+    const n = bounds.length;
+    if (!cols) {
+      const colRow = el('div', 'cols'), tickRow = el('div', 'ticks');
+      cols = [];
+      for (let i = 0; i <= n; i++) {
+        cols.push(el('i'));
+        // Label a few bucket bounds; the columns in between are evenly log-spaced.
+        tickRow.append(el('span', null, i < n && i % 3 === 1 ? axSecs(bounds[i]) : ''));
+      }
+      colRow.append(...cols);
+      root.append(colRow, tickRow);
+    }
+    const total = counts.reduce((a, b) => a + b, 0), peak = Math.max(...counts, 1);
+    counts.forEach((cnt, i) => {
+      cols[i].style.height = ((cnt / peak) * 100).toFixed(1) + '%';
+      cols[i].className = cnt ? '' : 'empty';
+      cols[i].title = (i < n ? 'up to ' + fSecs(bounds[i]) : 'over ' + latTop + ' s') + ': ' + fInt(cnt)
+        + (total ? ' (' + fPct(cnt / total) + ')' : '');
+    });
+  };
+}
+
+const cacheBar = bars('cache-bars'), cacheRow = table('cache-tbl');
+const specRow = table('spec-tbl'), backendRow = table('backend-tbl');
+const hists = { ttft: histogram('hist-ttft'), itl: histogram('hist-itl') };
+
+// `ExecMode` serialises as "Idle" or { VariantName: { ...fields } }.
+const modeOf = (m) => (typeof m === 'string' ? [m, null] : Object.entries(m)[0]);
+
+let slotSig = '';
+/** One cell per decode slot, lit while busy; one small outlined cell per queued request. */
+function renderSlots(st) {
+  const max = st.max_active_slots, active = st.active_sequences, waiting = st.waiting_sequences;
+  const queued = Math.min(waiting, 16), sig = max + '/' + active + '/' + queued;
+  if (sig !== slotSig) {
+    slotSig = sig;
+    $('slots').replaceChildren(...Array.from({ length: max }, (_, i) => el('i', i < active ? 'busy' : null)));
+    $('queue').replaceChildren(...Array.from({ length: queued }, () => el('i')));
+  }
+  setText($('slots-text'), !active && !waiting ? 'Idle, ' + max + ' slots free'
+    : active + ' of ' + max + ' busy' + (waiting ? ', ' + waiting + ' waiting' : ''));
+}
+
+/** Everything that is always on screen; `tot` sums the chart range (null until it has points). */
+function render(s, tot) {
+  const st = s.st, c = st.cache, p = c.l1_pool, l2 = c.l2_ram, l3 = c.l3_nvme;
+  const inRange = ' in the last ' + RANGES[range].long, overRange = ' over the last ' + RANGES[range].long;
+  const totHits = tot && tot.l1 + tot.l2 + tot.l3;
+
+  setText($('model'), st.model_id);
+  setText($('mode'), modeOf(st.spec.mode)[0]);
+  setText($('dpm'), st.dpm_level.toLowerCase());
+  setText($('vision'), !st.vision.enabled ? 'off' : st.vision.loaded ? 'loaded' : 'unloaded');
+
+  setSpeed('decode', 'decSpeed', st.activity.decoding,
+    s.decAtOnce > 1.05 ? 'Decoding ' + fRate(s.decAtOnce) + ' requests at once,\n' + fRate(s.decTotal) + ' together' : 'Decoding now', 'decoded',
+    tot && fInt(tot.tokens) + ' tokens in ' + fDur(tot.decode_ms / 1000) + '\nof decoding' + overRange);
+  setSpeed('prefill', 'preSpeed', st.activity.prefilling, 'Prefilling now', 'prefilled',
+    tot && fInt(tot.prefill) + ' tokens in ' + fDur(tot.prefill_ms / 1000) + '\nof prefill' + overRange);
+  renderSlots(st);
+  setReadout('req', vRate(s.reqRate, 'per second'), tot ? fInt(tot.requests) + inRange : '');
+  setReadout('ttft', vSecs(s.ttft50), subP95(s.ttft95));
+  setReadout('itl', vSecs(s.itl50), subP95(s.itl95));
+  setReadout('hit', vPct(s.hitRate), tot ? fPct(ratio(totHits, totHits + tot.miss)) + overRange : '');
+  setReadout('spec', vPct(s.specAcc), tot ? fPct(ratio(tot.accepted, tot.drafted)) + overRange : '');
+
+  for (const ch of Object.values(CHARTS)) {
+    if (ch.values) ch.series.forEach(([k], i) => setText(ch.vals[i], s[k] == null ? '–' : ch.values(s[k])));
+  }
+
+  const none = () => new Array(bounds.length + 1).fill(0);
+  hists.ttft(tot ? tot.ttft : none());
+  hists.itl(tot ? tot.itl : none());
+
+  cacheBar('L1 VRAM blocks', ratio(p.allocated_blocks, p.total_blocks),
+    fInt(p.allocated_blocks) + ' of ' + fInt(p.total_blocks) + ', ' + fInt(p.pinned_blocks) + ' pinned');
+  cacheBar('L2 GDN snapshots', ratio(l2.gdn_used, l2.gdn_capacity),
+    fInt(l2.gdn_used) + ' of ' + fInt(l2.gdn_capacity) + ', ' + fBytes(l2.gdn_bytes));
+  cacheBar('L2 tap rings', ratio(l2.tap_used, l2.tap_capacity),
+    fInt(l2.tap_used) + ' of ' + fInt(l2.tap_capacity) + ', ' + fBytes(l2.tap_bytes));
+  cacheBar('L2 KV blocks', ratio(l2.kv_blocks_used, l2.kv_blocks_capacity),
+    fInt(l2.kv_blocks_used) + ' of ' + fInt(l2.kv_blocks_capacity) + ', ' + fBytes(l2.kv_bytes));
+  if (l3) cacheBar('L3 NVMe', ratio(l3.bytes_used, l3.budget_bytes), fBytes(l3.bytes_used) + ' of ' + fBytes(l3.budget_bytes));
+}
+
+/** Collapsed "Advanced stats" section (raw counter tables); only rendered while it is open. */
+function renderAdvanced(s) {
+  const st = s.st, c = st.cache, sp = st.spec, b = st.backend, p = c.l1_pool, l3 = c.l3_nvme;
+  const [modeName, modeFields] = modeOf(sp.mode);
+
+  cacheRow('Prefix queries', fInt(c.prefix_queries));
+  cacheRow('Hits L1 / L2 / L3', fInt(c.l1_hits) + ' / ' + fInt(c.l2_hits) + ' / ' + fInt(c.l3_hits));
+  cacheRow('Misses', fInt(c.misses));
+  cacheRow('Restored tokens', fInt(c.restored_tokens_total));
+  cacheRow('Radix nodes / checkpoints', fInt(c.radix_nodes) + ' / ' + fInt(c.radix_checkpoints));
+  cacheRow('Checkpoints inserted', fInt(c.checkpoints_inserted));
+  cacheRow('Fork points captured', fInt(c.fork_points_captured));
+  cacheRow('CoW forks', fInt(p.cow_forks_total));
+  cacheRow('L1 → L2 spills', fInt(c.l1_spills_to_l2));
+  cacheRow('L2 → L3 evictions', fInt(c.l2_evictions_to_l3));
+  cacheRow('Preemptions / restores', fInt(c.l2_preemptions) + ' / ' + fInt(c.l2_preempt_restores));
+  if (l3) {
+    cacheRow('L3 entries / unique blocks', fInt(l3.entries) + ' / ' + fInt(l3.unique_blocks));
+    cacheRow('L3 dedup block hits', fInt(l3.dedup_block_hits));
+    cacheRow('L3 flushes enqueued / dropped', fInt(l3.async_flushes_enqueued) + ' / ' + fInt(l3.async_flushes_dropped));
+    cacheRow('L3 evictions', fInt(l3.evictions));
+    cacheRow('L3 corrupt quarantined', fInt(l3.corrupt_quarantined));
+  }
+
+  specRow('Mode', modeName);
+  specRow('Mode parameters', modeFields ? Object.entries(modeFields).map(([k, v]) => k + '=' + v).join(', ') : '–');
+  specRow('Steps solo / batch / mixed', fInt(sp.solo_steps) + ' / ' + fInt(sp.batch_steps) + ' / ' + fInt(sp.mixed_steps));
+  specRow('Mode transitions', fInt(sp.mode_transitions));
+  specRow('Drafted tokens', fInt(sp.drafted_tokens));
+  specRow('Accepted tokens', fInt(sp.accepted_tokens));
+  specRow('Acceptance EMA', fPct(sp.acceptance_rate_ema));
+  specRow('Rollbacks', fInt(sp.rollbacks));
+  specRow('Grammar jump-forward tokens', fInt(sp.grammar_ff_tokens_accepted));
+  specRow('Backoff skips', fInt(sp.backoff_skips));
+  specRow('Token-1 after restore (acc / drafted)',
+    fInt(sp.token1_after_restore_accepted) + ' / ' + fInt(sp.token1_after_restore_drafted));
+  specRow('Mixed budget (tokens)', fInt(st.effective_mixed_budget));
+  specRow('Total steps', fInt(st.total_steps));
+
+  backendRow('Prefill sweeps / tokens', fInt(b.prefill_sweeps) + ' / ' + fInt(b.prefill_tokens_total));
+  backendRow('Coalesced multi-prompt sweeps', fInt(b.coalesced_multi_prompt_sweeps));
+  backendRow('Decode sweeps / tokens', fInt(b.decode_sweeps) + ' / ' + fInt(b.decode_tokens_total));
+  backendRow('Mixed sweeps', fInt(b.mixed_batch_sweeps));
+  backendRow('Mixed decode / prefill tokens', fInt(b.mixed_decode_tokens) + ' / ' + fInt(b.mixed_prefill_tokens));
+  backendRow('Draft passes', fInt(b.draft_passes));
+  backendRow('Warm / cold tap drafts', fInt(b.warm_tap_drafts) + ' / ' + fInt(b.cold_tap_drafts));
+  backendRow('CoW partial copies', fInt(b.cow_partial_copies));
+  backendRow('GDN D2H / H2D', fBytes(b.gdn_d2h_bytes) + ' / ' + fBytes(b.gdn_h2d_bytes));
+  backendRow('KV D2H / H2D', fBytes(b.kv_d2h_bytes) + ' / ' + fBytes(b.kv_h2d_bytes));
+  backendRow('Stage-link transfers', fInt(b.stage_link_transfers));
+  backendRow('Quiesce calls', fInt(b.quiesce_calls));
+  backendRow('Vision VRAM', fBytes(st.vision.vram_bytes));
+  backendRow('Vision loads / unloads', fInt(st.vision.load_count) + ' / ' + fInt(st.vision.unload_count));
+}
+
+// ---- polling ----------------------------------------------------------------------------
+
+let intervalMs = 1000, paused = false, needKey = false, busy = false, rerun = false, timer = 0;
+let key = sessionStorage.getItem(KEY_STORE);
+
+function setConn(text, cls) {
+  setText($('conn'), text);
+  $('conn-dot').className = 'dot ' + cls;
+}
+
+/** Single poll loop: safe to call from any event; a call during a request reruns right after it. */
+async function poll() {
+  clearTimeout(timer);
+  if (busy) { rerun = true; return; }
+  busy = true;
+  try {
+    const headers = key ? { Authorization: 'Bearer ' + key } : {};
+    const gen = rangeGen, newest = points[points.length - 1];
+    const [res, hres] = await Promise.all([
+      fetch('/v1/status', { cache: 'no-store', headers }),
+      fetch('/v1/status/history?range=' + range + (newest ? '&since=' + newest.t : ''), { cache: 'no-store', headers }),
+    ]);
+    if (res.status === 401 || hres.status === 401) {
+      setConn(key ? 'API key rejected, enter it again' : 'Enter the API key to connect', 'warn');
+      sessionStorage.removeItem(KEY_STORE);
+      key = null;
+      needKey = true;
+      $('auth').hidden = false;
+    } else if (!res.ok || !hres.ok) {
+      setConn('Server returned HTTP ' + (res.ok ? hres : res).status, 'err');
+    } else {
+      const [st, hist] = await Promise.all([res.json(), hres.json()]);
+      ingest(performance.now(), st, gen === rangeGen ? hist : null);
+      $('auth').hidden = true;
+      setConn('Live', 'ok');
+    }
+  } catch {
+    setConn('Can\u2019t reach the server, retrying', 'err');
+  } finally {
+    busy = false;
+  }
+  if (rerun) { rerun = false; poll(); return; }
+  if (paused) setConn('Paused', 'warn');
+  else if (!needKey && !document.hidden) timer = setTimeout(poll, intervalMs);
+}
+
+$('auth').addEventListener('submit', (e) => {
+  e.preventDefault();
+  key = $('key').value;
+  sessionStorage.setItem(KEY_STORE, key);
+  $('key').value = '';
+  needKey = false;
+  poll();
+});
+$('range').value = range;
+$('range').addEventListener('change', (e) => {
+  range = e.target.value;
+  localStorage.setItem(RANGE_STORE, range);
+  points = [];
+  rangeGen++;
+  applyRange();
+  drawAll();
+  // Fetch the new range even while paused so the charts never sit empty.
+  if (!needKey) poll();
+});
+$('interval').addEventListener('change', (e) => {
+  intervalMs = Number(e.target.value);
+  if (!paused) poll();
+});
+$('pause').addEventListener('click', () => {
+  paused = !paused;
+  setText($('pause'), paused ? 'Resume' : 'Pause');
+  if (paused) { clearTimeout(timer); setConn('Paused', 'warn'); } else poll();
+});
+// Fill the advanced section the moment it is opened instead of waiting for the next poll.
+$('advanced').addEventListener('toggle', () => {
+  if ($('advanced').open && samples.length) renderAdvanced(samples[samples.length - 1]);
+});
+// A hidden tab stops polling; the server keeps recording, so the charts catch up on return.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) clearTimeout(timer); else if (!paused && !needKey) poll();
+});
+
+applyRange();
+new ResizeObserver(drawAll).observe(document.querySelector('main'));
+poll();
+</script>
+</body>
+</html>

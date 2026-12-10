@@ -1,0 +1,25 @@
+[package]
+name = "vegart-hip"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+hip = []
+
+[dependencies]
+blake3.workspace = true
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+tracing.workspace = true
+vegart-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

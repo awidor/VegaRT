@@ -1,0 +1,1872 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use vegart_cache::hicache::backend_layout_fingerprint;
+use vegart_cache::{
+    CheckpointKind, CheckpointPolicy, HiCache, HiCacheConfig, HiCacheStats, L2RamConfig, ParkKind,
+};
+use vegart_core::ids::TOKENS_PER_BLOCK;
+use vegart_core::{PrefixAtom, Result, RuntimeConfig, SeqId, SlotId, StageId, VegaError};
+use vegart_hip::{
+    BackendStats, CheckpointParkTarget, CoalescedPrefillLimits, MixedBatchInput, PipelinedPrefillHandle,
+    PrefillStepOutput,
+    StageBackend,
+};
+
+use crate::dpm::{DpmController, DpmDriver, DpmLevel, MockDpmDriver, SysfsDpmDriver};
+use crate::grammar_trait::GrammarStatus;
+use crate::prefill::{CoalescedPrefillPlanner, PrefillBatchPlan};
+use crate::scheduler::LpmScheduler;
+use crate::sequence::{FinishReason, InferenceRequest, SequencePhase};
+use crate::spec::{
+    LatencySample, SpecController, SpecStats, apply_eos_policy, commit_one_token,
+    validate_decode_outputs,
+};
+use crate::vision_ctrl::{ElasticVisionController, VisionStatus};
+
+/// Fixed Prometheus histogram bucket upper bounds (seconds) for TTFT and ITL latency tracking.
+pub const LATENCY_HISTOGRAM_BOUNDS_SECS: [f64; 11] = [
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+/// Lock-free / single-threaded cumulative Prometheus latency histogram snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LatencyHistogram {
+    /// Cumulative bucket counts matching `LATENCY_HISTOGRAM_BOUNDS_SECS`.
+    pub buckets: Vec<(f64, u64)>,
+    pub sum_secs: f64,
+    pub count: u64,
+}
+
+impl Default for LatencyHistogram {
+    fn default() -> Self {
+        Self {
+            buckets: LATENCY_HISTOGRAM_BOUNDS_SECS
+                .iter()
+                .map(|&le| (le, 0u64))
+                .collect(),
+            sum_secs: 0.0,
+            count: 0,
+        }
+    }
+}
+
+impl LatencyHistogram {
+    pub fn observe(&mut self, secs: f64) {
+        if !secs.is_finite() || secs < 0.0 {
+            return;
+        }
+        self.sum_secs += secs;
+        self.count += 1;
+        for (le, cnt) in &mut self.buckets {
+            if secs <= *le {
+                *cnt += 1;
+            }
+        }
+    }
+}
+
+/// Wall time during which one kind of work was pending. Tokens divided by it give a speed that
+/// idle time cannot dilute.
+#[derive(Clone, Copy, Debug, Default)]
+struct BusyClock {
+    /// Seconds over the intervals already closed.
+    secs: f64,
+    /// Start of the interval still open.
+    since: Option<Instant>,
+}
+
+impl BusyClock {
+    /// Account the time up to `now`, then keep running or stop.
+    fn set(&mut self, running: bool, now: Instant) {
+        self.secs = self.secs_at(now);
+        self.since = running.then_some(now);
+    }
+
+    fn secs_at(&self, now: Instant) -> f64 {
+        let open = self
+            .since
+            .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f64());
+        self.secs + open
+    }
+}
+
+/// Busy clocks that were running when a status snapshot was taken. A snapshot can be read long
+/// after it was published (one prefill sweep takes seconds), so the reader extends them.
+#[derive(Clone, Copy, Debug)]
+pub struct RunningBusyClocks {
+    pub as_of: Instant,
+    pub decode: bool,
+    pub prefill: bool,
+}
+
+/// Complete operational status snapshot returned by `/v1/status` and `/metrics`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExecutorStatus {
+    pub model_id: String,
+    pub active_sequences: usize,
+    pub waiting_sequences: usize,
+    pub max_active_slots: u16,
+    pub total_steps: u64,
+    pub total_requests_submitted: u64,
+    pub total_tokens_generated: u64,
+    /// Seconds during which at least one request was decoding, and during which at least one had
+    /// prompt tokens left to prefill. Idle time counts toward neither.
+    #[serde(default)]
+    pub decode_busy_secs: f64,
+    #[serde(default)]
+    pub prefill_busy_secs: f64,
+    #[serde(skip)]
+    pub busy_running: Option<RunningBusyClocks>,
+    pub effective_mixed_budget: usize,
+    pub ttft_histogram: LatencyHistogram,
+    pub itl_histogram: LatencyHistogram,
+    pub dpm_level: DpmLevel,
+    /// `PP=2` gap filling: decode turns launched between pipelined prefill micro-chunks, the
+    /// tokens they committed, and the micro-chunks prefilled while decoders were active.
+    #[serde(default)]
+    pub interleaved_decode_steps: u64,
+    #[serde(default)]
+    pub interleaved_decode_tokens: u64,
+    #[serde(default)]
+    pub interleaved_prefill_chunks: u64,
+    /// Prompt tokens prefilled through completed interleaved lanes and the wall time those lanes
+    /// took (decode turns included): their ratio is the lane's prefill rate.
+    #[serde(default)]
+    pub interleaved_prefill_tokens: u64,
+    #[serde(default)]
+    pub interleaved_lane_secs: f64,
+    pub vision: VisionStatus,
+    pub spec: SpecStats,
+    pub cache: HiCacheStats,
+    pub backend: BackendStats,
+}
+
+/// Result of planning the next prefill batch.
+enum PrefillPlanning {
+    /// A batch is planned and its L1 blocks are reserved.
+    Planned(PrefillBatchPlan),
+    /// Nothing to run; `true` when planning itself made progress (reaped or failed sequences).
+    Nothing(bool),
+}
+
+/// Result of trying to run the next prefill interleaved with decode turns.
+enum InterleaveOutcome {
+    /// The prefill ran interleaved; decoders already advanced once per micro-chunk this step.
+    Ran,
+    /// Interleaving did not apply and a regular decode-budget prefill ran (`did_work`).
+    Declined(bool),
+}
+
+impl ExecutorStatus {
+    /// Bring the busy seconds of a snapshot taken earlier up to `now`.
+    pub fn extend_busy_clocks(&mut self, now: Instant) {
+        if let Some(run) = &mut self.busy_running {
+            let secs = now.saturating_duration_since(run.as_of).as_secs_f64();
+            if run.decode {
+                self.decode_busy_secs += secs;
+            }
+            if run.prefill {
+                self.prefill_busy_secs += secs;
+            }
+            run.as_of = now;
+        }
+    }
+}
+
+/// Core synchronous execution engine wiring `StageBackend` + `HiCache` + `LpmScheduler` +
+/// `CoalescedPrefillPlanner` + unified `SpecController` + Sarathi mixed batching +
+/// L2-RAM zero-loss preemption + `ElasticVisionController` + `DpmController`.
+#[derive(Debug)]
+pub struct StageExecutor<B: StageBackend> {
+    cfg: RuntimeConfig,
+    backend: Arc<B>,
+    hicache: HiCache,
+    scheduler: LpmScheduler,
+    prefill: CoalescedPrefillPlanner,
+    spec: SpecController,
+    vision: ElasticVisionController,
+    dpm: DpmController,
+    effective_mixed_budget: usize,
+    ttft_histogram: LatencyHistogram,
+    itl_histogram: LatencyHistogram,
+    total_steps: u64,
+    total_requests_submitted: u64,
+    total_tokens_generated: u64,
+    decode_clock: BusyClock,
+    prefill_clock: BusyClock,
+    interleaved_decode_steps: u64,
+    interleaved_decode_tokens: u64,
+    interleaved_prefill_chunks: u64,
+    interleaved_prefill_tokens: u64,
+    interleaved_lane_secs: f64,
+    /// `BackendStats::quiesce_calls` last seen: any quiesce drops every parked slot.
+    seen_quiesce_calls: u64,
+    status_sink: Option<Arc<std::sync::RwLock<ExecutorStatus>>>,
+}
+
+impl<B: StageBackend> StageExecutor<B> {
+    pub fn new(mut cfg: RuntimeConfig, backend: Arc<B>) -> Result<Self> {
+        cfg.validate()?;
+        let shared_sweep_cap = backend.shared_sweep_token_cap();
+        if cfg.scheduler.mixed_batch_enabled && shared_sweep_cap.is_some() {
+            // A `VEGA_BATCH_MIXED` sweep above the cap moves its decode rows onto the dense
+            // prefill path, so decode logits would depend on concurrent prefill traffic.
+            tracing::warn!(
+                "scheduler.mixed_batch_enabled ignored: backend logits depend on sweep size; \
+                 prefill and decode run as separate sweeps"
+            );
+            cfg.scheduler.mixed_batch_enabled = false;
+        }
+
+        let l1_blocks = cfg
+            .cache
+            .l1_blocks_override
+            .unwrap_or_else(|| backend.l1_block_capacity())
+            .min(backend.l1_block_capacity());
+
+        // Derive L2 pinned GDN/tap/KV capacities strictly from `l2_ram_budget_bytes` (honoring overrides)!
+        let gdn_plus_tap = backend.gdn_snapshot_bytes() + backend.tap_snapshot_bytes();
+        let kv_both = backend.kv_block_bytes_stage(StageId::Stage0)
+            + backend.kv_block_bytes_stage(StageId::Stage1);
+        let (max_gdn_slots, max_kv_blocks) = cfg
+            .cache
+            .derived_l2_capacities(gdn_plus_tap, kv_both);
+
+        // Bind both artifact metadata (weights/PLE/DFlash2/vision/layer_split) AND backend shapes into L3 keys!
+        let artifact_fp = cfg.artifact_fingerprint();
+        let layout_fingerprint = backend_layout_fingerprint(backend.as_ref(), &artifact_fp);
+
+        let hicache = HiCache::new(HiCacheConfig {
+            model_id: cfg.model.model_id.clone(),
+            layout_fingerprint,
+            l1_block_capacity: l1_blocks,
+            l2: L2RamConfig {
+                max_gdn_slots,
+                max_tap_slots: max_gdn_slots,
+                max_kv_blocks,
+            },
+            l3_dir: cfg.cache.l3_nvme_dir.clone(),
+            l3_budget_bytes: cfg.cache.l3_nvme_budget_bytes,
+            policy: CheckpointPolicy {
+                periodic_interval: cfg.cache.periodic_checkpoint_interval,
+                min_spacing: cfg.cache.min_checkpoint_spacing,
+                fork_point_min_hits: cfg.cache.fork_point_min_hits,
+                min_message_boundary_delta: cfg.cache.min_message_boundary_tokens,
+                interior_message_boundaries: cfg.cache.interior_message_boundaries,
+            },
+            write_through_l3: cfg.cache.l3_nvme_dir.is_some(),
+            l1_free_reserve_blocks: cfg.cache.l1_free_reserve_blocks.min(l1_blocks / 16),
+        })?;
+
+        let max_slots = cfg.pipeline.max_active_slots.min(backend.max_slots());
+        let scheduler = LpmScheduler::new(cfg.scheduler.clone(), max_slots)
+            .with_slot_parking(cfg.cache.park_idle_slots)
+            .with_async_l3_restore(cfg.cache.async_l3_restore);
+        // M16: dense coalesced prefill within both the backend's exact limits and the config.
+        let dense = backend
+            .coalesced_prefill_limits()
+            .filter(|_| cfg.scheduler.coalesce_prefill_enabled)
+            .map(|l| CoalescedPrefillLimits {
+                min_member_tokens: l.min_member_tokens,
+                max_member_tokens: l.max_member_tokens.min(cfg.scheduler.coalesce_max_member_tokens),
+                max_batch_tokens: l
+                    .max_batch_tokens
+                    .min(cfg.scheduler.coalesce_max_batch_tokens)
+                    .min(cfg.scheduler.max_batch_tokens),
+            })
+            .filter(|l| l.max_member_tokens >= l.min_member_tokens && l.max_batch_tokens >= l.max_member_tokens);
+        let prefill =
+            CoalescedPrefillPlanner::with_dense(cfg.scheduler.clone(), shared_sweep_cap, dense);
+        let spec = SpecController::new(cfg.speculative.clone())
+            .with_grammar_jump_forward(cfg.scheduler.enable_grammar_jump_forward);
+        let vision = ElasticVisionController::new(
+            cfg.pipeline.elastic_vision,
+            cfg.pipeline.vision_idle_unload_secs,
+        );
+        let dpm_driver: Box<dyn DpmDriver> = if cfg!(target_os = "linux") && cfg.power.enable_dpm_hold
+        {
+            Box::new(SysfsDpmDriver::default_dual_mi50())
+        } else {
+            Box::new(MockDpmDriver::new())
+        };
+        let dpm = DpmController::new(
+            cfg.power.enable_dpm_hold,
+            cfg.power.dpm_idle_cooldown_secs,
+            dpm_driver,
+        );
+        let effective_mixed_budget = cfg.scheduler.prefill_chunk_budget_decoding;
+
+        Ok(Self {
+            cfg,
+            backend,
+            hicache,
+            scheduler,
+            prefill,
+            spec,
+            vision,
+            dpm,
+            effective_mixed_budget,
+            ttft_histogram: LatencyHistogram::default(),
+            itl_histogram: LatencyHistogram::default(),
+            total_steps: 0,
+            total_requests_submitted: 0,
+            total_tokens_generated: 0,
+            decode_clock: BusyClock::default(),
+            prefill_clock: BusyClock::default(),
+            interleaved_decode_steps: 0,
+            interleaved_decode_tokens: 0,
+            interleaved_prefill_chunks: 0,
+            interleaved_prefill_tokens: 0,
+            interleaved_lane_secs: 0.0,
+            seen_quiesce_calls: 0,
+            status_sink: None,
+        })
+    }
+
+    /// Attach a shared lock-free status snapshot updated right before long-running GPU prefill
+    /// sweeps so HTTP `/v1/status` and `/health` stay responsive (`<1 ms`) mid-prefill.
+    pub fn set_status_sink(&mut self, sink: Arc<std::sync::RwLock<ExecutorStatus>>) {
+        self.status_sink = Some(sink);
+    }
+
+    pub fn publish_status_snapshot(&self) {
+        if let Some(ref sink) = self.status_sink {
+            if let Ok(mut guard) = sink.write() {
+                *guard = self.status();
+            }
+        }
+    }
+
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    pub fn hicache(&self) -> &HiCache {
+        &self.hicache
+    }
+
+    pub fn hicache_mut(&mut self) -> &mut HiCache {
+        &mut self.hicache
+    }
+
+    pub fn has_work(&self) -> bool {
+        self.scheduler.has_work() || self.spec.has_in_flight_decode()
+    }
+
+    /// Execution slots not held by any active sequence.
+    pub fn free_slot_count(&self) -> usize {
+        self.scheduler.free_slot_count()
+    }
+
+    /// Only background L3 restore reads are pending: stepping would just spin.
+    pub fn idle_waiting_on_l3(&self) -> bool {
+        !self.spec.has_in_flight_decode() && self.scheduler.only_waiting_on_l3_reads(&self.hicache)
+    }
+
+    fn has_reapable_active(&self) -> bool {
+        self.scheduler
+            .active_sequences()
+            .iter()
+            .any(|s| matches!(s.phase, SequencePhase::Finished(_)) || s.is_cancelled())
+    }
+
+    fn drain_in_flight_decode(&mut self) -> Result<bool> {
+        if !self.spec.has_in_flight_decode() {
+            return Ok(false);
+        }
+        let out = self.spec.drain_in_flight_decode(
+            self.backend.as_ref(),
+            &mut self.hicache,
+            self.scheduler.active_sequences_mut(),
+        )?;
+        let did = out.committed_tokens > 0 || out.had_terminal_events;
+        if out.committed_tokens > 0 {
+            self.total_tokens_generated += out.committed_tokens as u64;
+            for lat in out.latency_samples {
+                self.record_latency(lat);
+            }
+        }
+        Ok(did)
+    }
+
+    pub fn submit(&mut self, req: InferenceRequest) -> Result<SeqId> {
+        if req.has_images && !self.cfg.pipeline.elastic_vision {
+            return Err(VegaError::InvalidRequest(
+                "multimodal image request rejected: elastic_vision is disabled".into(),
+            ));
+        }
+        let min_blocks = req.prompt_tokens.len().div_ceil(TOKENS_PER_BLOCK as usize);
+        let total_l1 = self.hicache.stats().l1_pool.total_blocks as usize;
+        if min_blocks > total_l1 {
+            return Err(VegaError::InvalidRequest(format!(
+                "prompt length {} tokens requires at least {} L1 KV blocks, exceeding total L1 capacity ({} blocks)",
+                req.prompt_tokens.len(),
+                min_blocks,
+                total_l1
+            )));
+        }
+        if req.cancel_flag.load(std::sync::atomic::Ordering::Acquire) || req.event_tx.is_closed() {
+            return Err(VegaError::Cancelled);
+        }
+        let seq_id = self.scheduler.enqueue(req)?;
+        self.total_requests_submitted += 1;
+        Ok(seq_id)
+    }
+
+    /// Encode one preprocessed CHW FP32 image on Stage 0 GPU 0 with exclusive GPU 0 turn
+    /// coordination (draining any in-flight Stage 0 decode first) and elastic vision loading.
+    pub fn encode_image(
+        &mut self,
+        prepared: &vegart_core::PreparedImage,
+    ) -> Result<vegart_core::EncodedImage> {
+        if !self.cfg.pipeline.elastic_vision {
+            return Err(VegaError::InvalidRequest(
+                "vision encoding rejected: elastic_vision is disabled".into(),
+            ));
+        }
+        let _ = self.drain_in_flight_decode()?;
+        let now = Instant::now();
+        let _ = self.dpm.tick(true, now);
+        self.vision
+            .ensure_loaded(self.backend.as_ref(), &mut self.hicache, now)?;
+        let res = self.backend.encode_image(prepared);
+        let _ = self
+            .vision
+            .ensure_loaded(self.backend.as_ref(), &mut self.hicache, Instant::now());
+        res
+    }
+
+    /// Cancel and reap every queued and active sequence cleanly on shutdown, flushing pending L3 writes.
+    pub fn cancel_and_reap_all(&mut self) -> Result<usize> {
+        self.spec.abort_in_flight_decode(self.backend.as_ref());
+        let n = self.scheduler.cancel_and_reap_all(&mut self.hicache)?;
+        self.hicache.flush_l3();
+        Ok(n)
+    }
+
+    /// Telemetry only: run the busy clocks for the kinds of work now pending.
+    fn set_busy(&mut self, decoding: bool, prefilling: bool) {
+        let now = Instant::now();
+        self.decode_clock.set(decoding, now);
+        self.prefill_clock.set(prefilling, now);
+    }
+
+    fn record_latency(&mut self, lat: (Option<f64>, Option<f64>)) {
+        if let Some(ttft) = lat.0 {
+            self.ttft_histogram.observe(ttft);
+        }
+        if let Some(itl) = lat.1 {
+            self.itl_histogram.observe(itl);
+        }
+    }
+
+    /// Execute one unified scheduler tick:
+    /// - **Mixed load** (prefill + decode active & `mixed_batch_enabled`): Sarathi piggybacked
+    ///   mixed batch (`execute_mixed_batch`) reserving decode seed rows first, trimming speculative
+    ///   widths to honor `max_batch_tokens`, and filling remaining budget with prefill slices.
+    /// - **Pure decode** (no prefillers): zero-overhead monolithic HIP graph path (`SoloPw2`/`BatchPiped`).
+    /// - **Pure prefill** (no decoders): full `C = 2048` coalesced prefill sweep.
+    pub fn step(&mut self) -> Result<bool> {
+        let res = self.step_inner();
+        if res.is_err() {
+            // Any step error may leave slot state unverified: never re-admit a parked slot after it.
+            self.hicache.clear_parked_slots();
+        }
+        self.sync_parked_slots_with_quiesce();
+        if !self.has_work() {
+            self.set_busy(false, false);
+        }
+        res
+    }
+
+    /// Drop every parked slot once the backend quiesced (error recovery) since the last check.
+    fn sync_parked_slots_with_quiesce(&mut self) {
+        let q = self.backend.stats().quiesce_calls;
+        if q != self.seen_quiesce_calls {
+            self.seen_quiesce_calls = q;
+            self.hicache.clear_parked_slots();
+        }
+    }
+
+    fn step_inner(&mut self) -> Result<bool> {
+        let now = Instant::now();
+        let mut did_work = false;
+
+        // Non-blocking L3 housekeeping: finished write-behind jobs and background restore reads.
+        self.hicache.poll_l3();
+
+        // 1) Reap finished / client-cancelled sequences first to reclaim slots and L1 pins.
+        //    Drain any in-flight overlapped Stage 0 decode group BEFORE mutating `active` slots!
+        if self.has_reapable_active() && self.drain_in_flight_decode()? {
+            did_work = true;
+        }
+        let initial_reaped = if self.has_reapable_active() || self.scheduler.waiting_len() > 0 {
+            self.scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?
+        } else {
+            0
+        };
+        if initial_reaped > 0 {
+            did_work = true;
+        }
+
+        // 1b) Keep the L1 free reserve topped up so decode block crossings and speculative
+        //     reservations allocate without spilling (each spill syncs the pipeline). Only when
+        //     it ran low: one drain + one batched spill per refill instead of one per allocation.
+        if self.hicache.l1_reserve_low() && self.scheduler.active_len() > 0 {
+            if self.drain_in_flight_decode()? {
+                did_work = true;
+            }
+            self.hicache.maintain_l1_reserve(self.backend.as_ref());
+        }
+
+        // 2) Power & elastic vision housekeeping
+        let busy = self.has_work();
+        if let Err(e) = self.dpm.tick(busy, now) {
+            tracing::warn!(error = %e, "DPM tick failed; continuing inference");
+        }
+        if self.scheduler.has_active_images() {
+            if self.drain_in_flight_decode()? {
+                did_work = true;
+            }
+            if let Err(e) =
+                self.vision
+                    .ensure_loaded(self.backend.as_ref(), &mut self.hicache, now)
+            {
+                self.scheduler
+                    .fail_image_sequences(&format!("elastic vision load failed: {e}"));
+                let reaped_img = self
+                    .scheduler
+                    .reap_finished_and_cancelled(&mut self.hicache)?;
+                if reaped_img > 0 {
+                    did_work = true;
+                }
+            }
+        } else if let Err(e) = self
+            .vision
+            .maybe_unload_idle(self.backend.as_ref(), false, now)
+        {
+            tracing::warn!(error = %e, "elastic vision idle unload failed");
+        }
+
+        if !self.has_work() {
+            return Ok(did_work);
+        }
+
+        self.total_steps += 1;
+
+        // 3) Admit waiting requests (L2-preempted first, then LPM-ordered) into free slots.
+        //    Drain any in-flight overlapped Stage 0 decode group before admitting new requests.
+        //    Sequences waiting on a background L3 read need nothing until it lands: the decode
+        //    pipeline keeps running undrained meanwhile.
+        if self.scheduler.waiting_len() > 0
+            && !self.scheduler.all_waiting_on_l3_reads(&self.hicache)
+        {
+            if self.drain_in_flight_decode()? {
+                did_work = true;
+            }
+            self.hicache.maintain_l1_reserve(self.backend.as_ref());
+            self.sync_parked_slots_with_quiesce();
+            if self.has_reapable_active() {
+                if self.cfg.scheduler.cache_generation_tips {
+                    self.cache_completed_generation_tips();
+                }
+                if self
+                    .scheduler
+                    .reap_finished_and_cancelled(&mut self.hicache)?
+                    > 0
+                {
+                    did_work = true;
+                }
+            }
+            let admitted = self
+                .scheduler
+                .admit_waiting(self.backend.as_ref(), &mut self.hicache)?;
+            if admitted > 0 {
+                did_work = true;
+            }
+        }
+
+        let has_prefilling = self
+            .scheduler
+            .active_sequences()
+            .iter()
+            .any(|s| s.phase == SequencePhase::Prefilling && s.remaining_prefill_tokens() > 0);
+        let has_decoding = self
+            .scheduler
+            .active_sequences()
+            .iter()
+            .any(|s| s.phase == SequencePhase::Decoding && s.remaining_generation_budget() > 0);
+        self.set_busy(has_decoding, has_prefilling);
+
+        let max_batch = self.cfg.scheduler.max_batch_tokens;
+
+        if self.cfg.scheduler.mixed_batch_enabled && has_prefilling && has_decoding {
+            if self.drain_in_flight_decode()? {
+                did_work = true;
+            }
+            // === Branch A: Sarathi Piggybacked Mixed Batch ===
+            // Compute decode cap so `decode + min_mixed_prefill <= max_batch_tokens` (while always
+            // guaranteeing at least 1 seed row per active decoder).
+            let active_decoders = self
+                .scheduler
+                .active_sequences()
+                .iter()
+                .filter(|s| {
+                    s.phase == SequencePhase::Decoding && s.remaining_generation_budget() > 0
+                })
+                .count();
+            let max_decode_cap = max_batch
+                .saturating_sub(self.cfg.scheduler.min_mixed_prefill_tokens)
+                .max(active_decoders);
+
+            let prepared_opt = self.spec.prepare_mixed_decode(
+                self.backend.as_ref(),
+                &mut self.hicache,
+                self.scheduler.active_sequences_mut(),
+                max_decode_cap,
+            )?;
+
+            match prepared_opt {
+                Some(prep) if !prep.is_empty() => {
+                    // Enforce hard `max_batch_tokens` ceiling on combined `decode + prefill`!
+                    let decode_toks = prep.total_tokens();
+                    let prefill_cap_from_max = max_batch.saturating_sub(decode_toks);
+                    let prefill_budget = self
+                        .effective_mixed_budget
+                        .saturating_sub(decode_toks)
+                        .max(self.cfg.scheduler.min_mixed_prefill_tokens)
+                        .min(prefill_cap_from_max);
+
+                    let prefill_plan = match self.prefill.build_batch_with_budget(
+                        self.backend.as_ref(),
+                        &mut self.hicache,
+                        self.scheduler.active_sequences_mut(),
+                        prefill_budget,
+                    ) {
+                        Ok(mut plan) => {
+                            if let Some(p) = plan.as_mut() {
+                                self.assign_checkpoint_parks(p);
+                            }
+                            plan
+                        }
+                        Err(VegaError::CapacityExhausted(_)) => None,
+                        Err(e) => {
+                            SpecController::rollback_prepared_blocks(
+                                &mut self.hicache,
+                                self.scheduler.active_sequences_mut(),
+                                &prep,
+                            );
+                            let _ = self
+                                .scheduler
+                                .reap_finished_and_cancelled(&mut self.hicache);
+                            return Err(e);
+                        }
+                    };
+
+                    if let Some(plan) = prefill_plan {
+                        // Step A3: Execute ONE unified mixed MoE sweep (`VEGA_BATCH_MIXED`)!
+                        did_work = true;
+                        let mixed_in = MixedBatchInput {
+                            decode_slices: prep.inputs.clone(),
+                            prefill_slices: plan.slices.clone(),
+                        };
+                        let sweep_start = Instant::now();
+                        self.publish_status_snapshot();
+                        let mixed_out = match self.backend.execute_mixed_batch(&mixed_in) {
+                            Ok(out) => out,
+                            Err(e) => {
+                                // Quiesce BOTH stages before failing participants & recycling pins!
+                                let _ = self.backend.quiesce();
+                                self.fail_mixed_participants(
+                                    &prep.runnable_indices,
+                                    &plan.seq_indices,
+                                    &format!("mixed batch backend error: {e}"),
+                                );
+                                self.scheduler
+                                    .reap_finished_and_cancelled(&mut self.hicache)?;
+                                return Err(e);
+                            }
+                        };
+                        self.adapt_mixed_budget_for_slo(sweep_start.elapsed().as_millis() as u64);
+
+                        // Validate BOTH decode & prefill outputs strictly BEFORE mutating state!
+                        if let Err(e) =
+                            validate_decode_outputs(&prep.inputs, &mixed_out.decode_outputs, self.backend.as_ref())
+                                .and_then(|()| {
+                                    validate_prefill_outputs(
+                                        &plan.slices,
+                                        &mixed_out.prefill_outputs,
+                                        self.backend.as_ref(),
+                                    )
+                                })
+                        {
+                            let _ = self.backend.quiesce();
+                            self.fail_mixed_participants(
+                                &prep.runnable_indices,
+                                &plan.seq_indices,
+                                &e.to_string(),
+                            );
+                            self.scheduler
+                                .reap_finished_and_cancelled(&mut self.hicache)?;
+                            return Err(e);
+                        }
+
+                        self.commit_prefill_outputs(&plan, mixed_out.prefill_outputs);
+                        let dec_out = self.spec.finish_mixed_decode(
+                            self.backend.as_ref(),
+                            &mut self.hicache,
+                            self.scheduler.active_sequences_mut(),
+                            prep,
+                            &mixed_out.decode_outputs,
+                            true,
+                        )?;
+                        self.total_tokens_generated += dec_out.committed_tokens as u64;
+                        for lat in dec_out.latency_samples {
+                            self.record_latency(lat);
+                        }
+                    } else {
+                        // Decode-only fallback (under L1 pressure or zero remaining max_batch room):
+                        // Pass `was_mixed_sweep = false` so `mixed_steps` is NOT falsely incremented!
+                        did_work = true;
+                        let outputs = match self.backend.execute_decode_batch(&prep.inputs) {
+                            Ok(out) => out,
+                            Err(e) => {
+                                let _ = self.backend.quiesce();
+                                for &idx in &prep.runnable_indices {
+                                    self.scheduler.active_sequences_mut()[idx]
+                                        .emit_error(format!("decode backend error: {e}"));
+                                }
+                                self.scheduler
+                                    .reap_finished_and_cancelled(&mut self.hicache)?;
+                                return Err(e);
+                            }
+                        };
+                        if let Err(e) =
+                            validate_decode_outputs(&prep.inputs, &outputs, self.backend.as_ref())
+                        {
+                            let _ = self.backend.quiesce();
+                            for &idx in &prep.runnable_indices {
+                                self.scheduler.active_sequences_mut()[idx]
+                                    .emit_error(e.to_string());
+                            }
+                            self.scheduler
+                                .reap_finished_and_cancelled(&mut self.hicache)?;
+                            return Err(e);
+                        }
+                        let dec_out = self.spec.finish_mixed_decode(
+                            self.backend.as_ref(),
+                            &mut self.hicache,
+                            self.scheduler.active_sequences_mut(),
+                            prep,
+                            &outputs,
+                            false,
+                        )?;
+                        self.total_tokens_generated += dec_out.committed_tokens as u64;
+                        for lat in dec_out.latency_samples {
+                            self.record_latency(lat);
+                        }
+                    }
+                }
+                other => {
+                    // Reap any grammar-stopped / cancelled decoders FIRST before deciding OOM!
+                    let had_term = other.as_ref().is_some_and(|p| p.had_terminal_events);
+                    let deferred_oom = other.as_ref().is_some_and(|p| p.deferred_due_to_oom);
+                    let deferred_indices = other
+                        .map(|p| p.deferred_indices)
+                        .unwrap_or_default();
+                    let reaped_now = self
+                        .scheduler
+                        .reap_finished_and_cancelled(&mut self.hicache)?;
+                    if had_term || reaped_now > 0 {
+                        did_work = true;
+                    }
+
+                    if deferred_oom && reaped_now == 0 {
+                        // Still OOM after reaping: try zero-loss L2 preemption of a victim holding
+                        // `> 0` exclusive L1 blocks (NEVER kills a 0-block prefiller!).
+                        if self.handle_decode_oom(&deferred_indices)? {
+                            did_work = true;
+                        }
+                    } else if !deferred_oom
+                        && self.run_standalone_prefill(
+                            self.cfg.scheduler.prefill_chunk_budget_idle.min(max_batch),
+                        )?
+                    {
+                        did_work = true;
+                    }
+                }
+            }
+        } else {
+            // === Branch B / C: Pure Prefill, Pure Decode, or Legacy Separate Mode ===
+            let mut interleaved = false;
+            if has_prefilling {
+                if self.drain_in_flight_decode()? {
+                    did_work = true;
+                }
+                if has_decoding
+                    && self.cfg.scheduler.pp2_interleave_enabled
+                    && self.backend.supports_pipelined_decode()
+                {
+                    match self.run_interleaved_prefill(max_batch)? {
+                        InterleaveOutcome::Ran => {
+                            did_work = true;
+                            interleaved = true;
+                        }
+                        InterleaveOutcome::Declined(did) => did_work |= did,
+                    }
+                } else {
+                    let budget = if has_decoding {
+                        self.cfg
+                            .scheduler
+                            .prefill_chunk_budget_decoding
+                            .min(max_batch)
+                    } else {
+                        self.cfg.scheduler.prefill_chunk_budget_idle
+                    };
+                    if self.run_standalone_prefill(budget)? {
+                        did_work = true;
+                    }
+                }
+            }
+
+            // An interleaved prefill already ran one decode turn per micro-chunk this step.
+            if !interleaved
+                && (has_decoding || !has_prefilling || self.spec.has_in_flight_decode())
+            {
+                // When interleaving chunked prefill with active decoders, run up to
+                // `decode_steps_per_prefill_chunk` decode steps per prefill chunk so active
+                // streaming agents stay smooth instead of starving behind multi-thousand-token prefills.
+                let decode_burst = if has_prefilling && has_decoding {
+                    self.cfg.scheduler.decode_steps_per_prefill_chunk.max(1)
+                } else {
+                    1
+                };
+                for burst_i in 0..decode_burst {
+                    if burst_i > 0 {
+                        let still_decoding = self
+                            .scheduler
+                            .active_sequences()
+                            .iter()
+                            .any(|s| {
+                                s.phase == SequencePhase::Decoding
+                                    && s.remaining_generation_budget() > 0
+                            });
+                        if !still_decoding && !self.spec.has_in_flight_decode() {
+                            break;
+                        }
+                    }
+                    let dec_out = self.spec.step_decode(
+                        self.backend.as_ref(),
+                        &mut self.hicache,
+                        self.scheduler.active_sequences_mut(),
+                        max_batch,
+                    )?;
+                    if dec_out.committed_tokens > 0 || dec_out.had_terminal_events {
+                        did_work = true;
+                        self.total_tokens_generated += dec_out.committed_tokens as u64;
+                        for lat in dec_out.latency_samples {
+                            self.record_latency(lat);
+                        }
+                    }
+                    if dec_out.deferred_due_to_oom && dec_out.committed_tokens == 0 {
+                        if self.drain_in_flight_decode()? {
+                            did_work = true;
+                        }
+                        let reaped_now = self
+                            .scheduler
+                            .reap_finished_and_cancelled(&mut self.hicache)?;
+                        if reaped_now > 0 || self.handle_decode_oom(&dec_out.deferred_indices)? {
+                            did_work = true;
+                        }
+                        break;
+                    }
+                    if dec_out.committed_tokens == 0 && !self.spec.has_in_flight_decode() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 5) Best-effort cache completed non-thinking generation tips & reap finished sequences!
+        //    Only drain an in-flight overlapped Stage 0 group when an active sequence is actually
+        //    ready to reap (keeps 2-group concurrent decode running at zero pipeline bubble!).
+        if self.has_reapable_active() {
+            if self.drain_in_flight_decode()? {
+                did_work = true;
+            }
+            if self.cfg.scheduler.cache_generation_tips {
+                self.cache_completed_generation_tips();
+            }
+            let end_reaped = self
+                .scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+            if end_reaped > 0 {
+                did_work = true;
+            }
+        } else if self.scheduler.waiting_len() > 0 {
+            let end_reaped = self
+                .scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+            if end_reaped > 0 {
+                did_work = true;
+            }
+        }
+
+        Ok(did_work)
+    }
+
+    /// Handle L1 OOM on decoding sequences cleanly:
+    /// 1) If another active sequence holds `> 0` exclusive L1 blocks and L2 preemption is enabled,
+    ///    preempt THAT victim to L2 RAM (zero data loss, zero 0-block victims!).
+    /// 2) Otherwise (no other active block holder exists, so the OOM decoder itself exceeds L1),
+    ///    terminate the deferred OOM decoder cleanly with `CapacityExhausted` so it never spins!
+    fn handle_decode_oom(&mut self, deferred_indices: &[usize]) -> Result<bool> {
+        let exclude = if deferred_indices.len() == 1 {
+            self.scheduler
+                .active_sequences()
+                .get(deferred_indices[0])
+                .map(|s| s.seq_id)
+        } else {
+            None
+        };
+        if self.cfg.scheduler.l2_preemption_enabled
+            && self.scheduler.preempt_best_victim_to_l2(
+                self.backend.as_ref(),
+                &mut self.hicache,
+                exclude,
+            )?
+        {
+            return Ok(true);
+        }
+
+        // No preemptable victim exists (e.g. solo 64-tok sequence on a 1-block pool requesting
+        // token 65, or L2 RAM also full): terminate deferred OOM decoders explicitly!
+        let mut failed = false;
+        let active = self.scheduler.active_sequences_mut();
+        for &idx in deferred_indices {
+            if let Some(seq) = active.get_mut(idx) {
+                if seq.phase == SequencePhase::Decoding {
+                    seq.emit_error(
+                        "L1 KV capacity exhausted: sequence exceeded available L1 pool capacity"
+                            .into(),
+                    );
+                    failed = true;
+                }
+            }
+        }
+        if failed {
+            self.scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+        }
+        Ok(failed)
+    }
+
+    fn adapt_mixed_budget_for_slo(&mut self, elapsed_ms: u64) {
+        let Some(slo_ms) = self.cfg.scheduler.slo_target_mixed_step_ms else {
+            return;
+        };
+        let min_b = self.cfg.scheduler.min_mixed_prefill_tokens;
+        let max_b = self.cfg.scheduler.prefill_chunk_budget_decoding;
+        if elapsed_ms > slo_ms {
+            self.effective_mixed_budget = (self.effective_mixed_budget / 2).max(min_b);
+        } else if elapsed_ms.saturating_mul(10) < slo_ms.saturating_mul(7) {
+            self.effective_mixed_budget = (self.effective_mixed_budget + 64).min(max_b);
+        }
+    }
+
+    fn cache_completed_generation_tips(&mut self) {
+        let active = self.scheduler.active_sequences();
+        let candidates: Vec<(usize, usize)> = active
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seq)| {
+                let normal_done = matches!(
+                    seq.phase,
+                    SequencePhase::Finished(
+                        FinishReason::Stop | FinishReason::Length | FinishReason::GrammarStop
+                    )
+                );
+                if !normal_done
+                    || seq.starts_in_thinking
+                    || seq.slot_id.is_none()
+                    || seq.blocks.is_empty()
+                {
+                    return None;
+                }
+                let settled_len = seq.kv_populated_len();
+                if settled_len <= seq.prompt_len() || settled_len < 256 {
+                    return None;
+                }
+                Some((idx, settled_len))
+            })
+            .collect();
+
+        for (idx, settled_len) in candidates {
+            let seq = &self.scheduler.active_sequences()[idx];
+            let slot = seq.slot_id.unwrap();
+            let extra_gen = settled_len - seq.prompt_len();
+            if extra_gen > seq.generated_tokens.len() {
+                continue;
+            }
+            let mut full_atoms = Vec::with_capacity(settled_len);
+            full_atoms.extend_from_slice(&seq.atoms);
+            for &tok in &seq.generated_tokens[..extra_gen] {
+                full_atoms.push(PrefixAtom::Token(tok));
+            }
+            if self.hicache.has_exact_checkpoint(&full_atoms) {
+                continue;
+            }
+            let Ok(gdn) = self.backend.snapshot_slot_gdn(slot) else {
+                continue;
+            };
+            let Ok(taps) = self.backend.snapshot_slot_taps(slot) else {
+                continue;
+            };
+            // Keep completed generation tips hot in L1/L2 RAM without churning L3 NVMe on every
+            // turn (prompt-end `RequestEnd` and shared `ForkPoint` checkpoints write through to L3,
+            // and L2 eviction still flushes cold generation tips automatically if needed).
+            let inserted = self.hicache.insert_checkpoint_with_priority(
+                self.backend.as_ref(),
+                &full_atoms,
+                &seq.blocks,
+                gdn,
+                taps,
+                CheckpointKind::RequestEnd,
+                false,
+            );
+            // The slot still holds exactly the bytes just captured: let the reaper park it.
+            if let Ok(node) = inserted {
+                let tip = self.hicache.checkpoint_id_of(node).map(|cp| (node, cp));
+                self.scheduler.active_sequences_mut()[idx].parkable_tip = tip;
+            }
+        }
+    }
+
+    fn run_standalone_prefill(&mut self, token_budget: usize) -> Result<bool> {
+        match self.plan_prefill(token_budget)? {
+            PrefillPlanning::Planned(plan) => self.execute_prefill_plan(plan),
+            PrefillPlanning::Nothing(did_work) => Ok(did_work),
+        }
+    }
+
+    /// Plan the next prefill batch within `token_budget`, resolving L1 OOM by reaping or zero-loss
+    /// L2 preemption and failing only genuinely unschedulable prefillers.
+    fn plan_prefill(&mut self, token_budget: usize) -> Result<PrefillPlanning> {
+        // Attempt up to 2 tries when L1 OOM can be resolved cleanly via reap or zero-loss L2 preemption!
+        let mut plan_opt: Option<PrefillBatchPlan> = None;
+        for attempt in 0..2 {
+            match self.prefill.build_batch_with_budget(
+                self.backend.as_ref(),
+                &mut self.hicache,
+                self.scheduler.active_sequences_mut(),
+                token_budget,
+            ) {
+                Ok(plan) => {
+                    plan_opt = plan;
+                    break;
+                }
+                Err(VegaError::CapacityExhausted(msg)) => {
+                    if attempt == 0 {
+                        let reaped = self
+                            .scheduler
+                            .reap_finished_and_cancelled(&mut self.hicache)?;
+                        if reaped > 0 {
+                            continue;
+                        }
+                        if self.cfg.scheduler.l2_preemption_enabled
+                            && self.scheduler.preempt_best_victim_to_l2(
+                                self.backend.as_ref(),
+                                &mut self.hicache,
+                                None,
+                            )?
+                        {
+                            continue;
+                        }
+                    }
+
+                    // Still OOM with no preemptable victim -> fail only genuinely unschedulable
+                    // prefillers (never fail all when an active decoder will finish & free blocks!).
+                    let any_decoding = self
+                        .scheduler
+                        .active_sequences()
+                        .iter()
+                        .any(|s| s.phase == SequencePhase::Decoding);
+                    let total_l1 = self.hicache.stats().l1_pool.total_blocks as usize;
+                    let mut failed_any = false;
+                    for seq in self.scheduler.active_sequences_mut() {
+                        if seq.phase == SequencePhase::Prefilling {
+                            let min_needed = seq.prompt_len().div_ceil(TOKENS_PER_BLOCK as usize);
+                            if min_needed > total_l1 || !any_decoding {
+                                seq.emit_error(format!(
+                                    "L1 KV capacity exhausted during prefill: {msg}"
+                                ));
+                                failed_any = true;
+                            }
+                        }
+                    }
+                    if failed_any {
+                        self.scheduler
+                            .reap_finished_and_cancelled(&mut self.hicache)?;
+                        return Ok(PrefillPlanning::Nothing(true));
+                    }
+                    return Ok(PrefillPlanning::Nothing(false));
+                }
+                Err(e) => {
+                    let _ = self
+                        .scheduler
+                        .reap_finished_and_cancelled(&mut self.hicache);
+                    return Err(e);
+                }
+            }
+        }
+
+        if let Some(plan) = plan_opt.as_mut() {
+            self.assign_checkpoint_parks(plan);
+        }
+        Ok(plan_opt.map_or(PrefillPlanning::Nothing(false), PrefillPlanning::Planned))
+    }
+
+    /// Reserve an idle slot for every slice that captures its sequence's last `MessageBoundary`
+    /// checkpoint, so the backend copies that checkpoint's live slot state into it device to
+    /// device (`CheckpointParkTarget`). The next chat turn re-renders the assistant turn (dropping
+    /// `<think>`) and so resumes exactly at that boundary: it readmits the parked slot from L1 with
+    /// no GDN H2D upload. A slice that gets no free slot simply captures without parking.
+    fn assign_checkpoint_parks(&mut self, plan: &mut PrefillBatchPlan) {
+        let mut reserved: Vec<SlotId> = Vec::new();
+        for (&seq_idx, slice) in plan.seq_indices.iter().zip(plan.slices.iter_mut()) {
+            slice.park_checkpoint = None;
+            let Some(boundary) = self.scheduler.active_sequences()[seq_idx]
+                .planned_checkpoints
+                .iter()
+                .filter(|p| p.kind == CheckpointKind::MessageBoundary)
+                .map(|p| p.prefix_len)
+                .max()
+            else {
+                continue;
+            };
+            if !slice.checkpoint_lengths.contains(&boundary) {
+                continue;
+            }
+            let Some(slot) = self.scheduler.reserve_park_slot(&mut self.hicache, &reserved) else {
+                continue;
+            };
+            reserved.push(slot);
+            slice.park_checkpoint = Some(CheckpointParkTarget {
+                prefix_len: boundary,
+                slot,
+            });
+        }
+    }
+
+    /// Release the L1 reservations of a planned batch that will not run (its cursors never
+    /// advanced) and restore the planner's per-sequence skip counters.
+    fn unplan_prefill(&mut self, plan: &PrefillBatchPlan, skips: &HashMap<SeqId, usize>) {
+        let active = self.scheduler.active_sequences_mut();
+        for &idx in &plan.seq_indices {
+            let seq = &mut active[idx];
+            let cursor = seq.prefill_cursor;
+            let _ = self.hicache.rollback_sequence_blocks(&mut seq.blocks, cursor);
+            let _ = seq.sync_page_table();
+        }
+        for seq in active.iter_mut() {
+            if let Some(&n) = skips.get(&seq.seq_id) {
+                seq.prefill_skips = n;
+            }
+        }
+    }
+
+    /// `PP=2` gap filling: plan the next prefill with the IDLE budget (so a long prompt is cut into
+    /// exactly the micro-chunks it gets when no decoder is active) and, when it is a single slice
+    /// the backend can pipeline step by step, run one split-stage decode turn between consecutive
+    /// micro-chunks. Anything else falls back to the regular decode-budget prefill.
+    fn run_interleaved_prefill(&mut self, max_batch: usize) -> Result<InterleaveOutcome> {
+        let skips: HashMap<SeqId, usize> = self
+            .scheduler
+            .active_sequences()
+            .iter()
+            .map(|s| (s.seq_id, s.prefill_skips))
+            .collect();
+        let plan = match self.plan_prefill(self.cfg.scheduler.prefill_chunk_budget_idle)? {
+            PrefillPlanning::Planned(plan) => plan,
+            PrefillPlanning::Nothing(did_work) => return Ok(InterleaveOutcome::Declined(did_work)),
+        };
+        let eligible =
+            plan.slices.len() == 1 && self.backend.can_interleave_prefill(&plan.slices[0]);
+        if !eligible {
+            self.unplan_prefill(&plan, &skips);
+            let budget = self
+                .cfg
+                .scheduler
+                .prefill_chunk_budget_decoding
+                .min(max_batch);
+            return self
+                .run_standalone_prefill(budget)
+                .map(InterleaveOutcome::Declined);
+        }
+        self.execute_interleaved_prefill(plan, max_batch)?;
+        Ok(InterleaveOutcome::Ran)
+    }
+
+    /// Drive one step-able pipelined prefill slice to completion with
+    /// `interleave_decode_steps_per_chunk` decode turns between consecutive micro-chunks:
+    /// `GPU 0: S0[k] -> decode S0 (xN) -> S0[k+1]` and `GPU 1: S1[k-1] -> decode S1 (xN) -> S1[k]`.
+    ///
+    /// `S0[k + 1]` is queued behind the last decode Stage 0 BEFORE `S1[k]` is launched, so GPU 0
+    /// computes `S0[k + 1]` while GPU 1 computes `S1[k]` (one micro-chunk costs `max(S0, S1)` plus
+    /// the decode turns, not `S0 + S1`). Decode tokens are verified and rolled back BEFORE they
+    /// are emitted, every turn. A decode failure fails only the decoders (the prefill continues
+    /// alone); a prefill failure aborts the lane, quiesces both GPUs, and fails only the
+    /// prefilling sequence.
+    fn execute_interleaved_prefill(&mut self, plan: PrefillBatchPlan, max_batch: usize) -> Result<()> {
+        let backend = Arc::clone(&self.backend);
+        let seq_idx = plan.seq_indices[0];
+        let turns_per_chunk = self.cfg.scheduler.interleave_decode_steps_per_chunk.max(1);
+        let lane_started = Instant::now();
+        self.publish_status_snapshot();
+        let mut handle = match backend.begin_pipelined_prefill(&plan.slices[0]) {
+            Ok(h) => h,
+            Err(e) => return Err(self.fail_interleaved_prefill(None, seq_idx, e)),
+        };
+        if let Err(e) = backend.launch_pipelined_prefill_stage0(&mut handle) {
+            return Err(self.fail_interleaved_prefill(Some(handle), seq_idx, e));
+        }
+
+        let mut decode_err: Option<VegaError> = None;
+        let mut oom_deferred: Option<Vec<usize>> = None;
+        let mut cancelled = false;
+        // Loop invariant: `S0[k]` is launched and `S1[k]` is not (k = `handle.stage1_launched()`).
+        while !handle.all_launched() {
+            if self.scheduler.active_sequences()[seq_idx].is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let mut s0_res: Option<Result<()>> = None;
+            for t in 0..turns_per_chunk {
+                let turn = if decode_err.is_none() {
+                    match self.spec.launch_interleaved_decode(
+                        backend.as_ref(),
+                        &mut self.hicache,
+                        self.scheduler.active_sequences_mut(),
+                        max_batch,
+                    ) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            decode_err = Some(e);
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let launched = turn
+                    .as_ref()
+                    .is_some_and(crate::spec::InterleavedDecodeTurn::is_launched);
+                // Queue `S0[k + 1]` on GPU 0 right behind the last decode Stage 0 of this gap,
+                // before `S1[k]` is launched, so both GPUs stay busy.
+                let last_turn = t + 1 == turns_per_chunk || !launched;
+                if last_turn && handle.can_launch_stage0() {
+                    s0_res = Some(backend.launch_pipelined_prefill_stage0(&mut handle));
+                }
+                if let Some(turn) = turn {
+                    match self.spec.finish_interleaved_decode(
+                        backend.as_ref(),
+                        &mut self.hicache,
+                        self.scheduler.active_sequences_mut(),
+                        turn,
+                    ) {
+                        Ok(out) => {
+                            if launched {
+                                self.interleaved_decode_steps += 1;
+                            }
+                            self.interleaved_decode_tokens += out.committed_tokens as u64;
+                            self.total_tokens_generated += out.committed_tokens as u64;
+                            for lat in out.latency_samples {
+                                self.record_latency(lat);
+                            }
+                            oom_deferred = (out.deferred_due_to_oom && out.committed_tokens == 0)
+                                .then_some(out.deferred_indices);
+                        }
+                        Err(e) => decode_err = Some(e),
+                    }
+                }
+                if last_turn || decode_err.is_some() || matches!(s0_res, Some(Err(_))) {
+                    break;
+                }
+            }
+            if s0_res.is_none() && handle.can_launch_stage0() {
+                s0_res = Some(backend.launch_pipelined_prefill_stage0(&mut handle));
+            }
+            if let Some(Err(e)) = s0_res {
+                return Err(self.fail_interleaved_prefill(Some(handle), seq_idx, e));
+            }
+            if let Err(e) = backend.launch_pipelined_prefill_stage1(&mut handle) {
+                return Err(self.fail_interleaved_prefill(Some(handle), seq_idx, e));
+            }
+            self.interleaved_prefill_chunks += 1;
+            self.publish_status_snapshot();
+        }
+
+        if cancelled {
+            // Waits for the lane's queued GPU work before its blocks can be released by the reaper.
+            backend.abort_pipelined_prefill(handle)?;
+        } else {
+            let out = match backend.finish_pipelined_prefill(handle) {
+                Ok(o) => o,
+                Err(e) => return Err(self.fail_interleaved_prefill(None, seq_idx, e)),
+            };
+            if let Err(e) =
+                validate_prefill_outputs(&plan.slices, std::slice::from_ref(&out), backend.as_ref())
+            {
+                return Err(self.fail_interleaved_prefill(None, seq_idx, e));
+            }
+            self.interleaved_prefill_tokens += plan.slices[0].tokens.len() as u64;
+            self.interleaved_lane_secs += lane_started.elapsed().as_secs_f64();
+            self.commit_prefill_outputs(&plan, vec![out]);
+        }
+
+        if let Some(e) = decode_err {
+            self.scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+            return Err(e);
+        }
+        if let Some(deferred) = oom_deferred {
+            let reaped = self
+                .scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+            if reaped == 0 {
+                self.handle_decode_oom(&deferred)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Abort the interleaved prefill lane (if still open), quiesce both GPUs, fail the prefilling
+    /// sequence, and reap it. Returns `e` for the caller to propagate.
+    fn fail_interleaved_prefill(
+        &mut self,
+        handle: Option<PipelinedPrefillHandle>,
+        seq_idx: usize,
+        e: VegaError,
+    ) -> VegaError {
+        if let Some(h) = handle {
+            let _ = self.backend.abort_pipelined_prefill(h);
+        }
+        let _ = self.backend.quiesce();
+        self.scheduler.active_sequences_mut()[seq_idx]
+            .emit_error(format!("interleaved prefill backend error: {e}"));
+        let _ = self
+            .scheduler
+            .reap_finished_and_cancelled(&mut self.hicache);
+        e
+    }
+
+    fn execute_prefill_plan(&mut self, plan: PrefillBatchPlan) -> Result<bool> {
+        self.publish_status_snapshot();
+        let outputs = match self.backend.execute_prefill_batch(&plan.slices) {
+            Ok(out) => out,
+            Err(e) => {
+                let _ = self.backend.quiesce();
+                for &seq_idx in &plan.seq_indices {
+                    self.scheduler.active_sequences_mut()[seq_idx]
+                        .emit_error(format!("prefill backend error: {e}"));
+                }
+                self.scheduler
+                    .reap_finished_and_cancelled(&mut self.hicache)?;
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = validate_prefill_outputs(&plan.slices, &outputs, self.backend.as_ref()) {
+            let _ = self.backend.quiesce();
+            for &seq_idx in &plan.seq_indices {
+                self.scheduler.active_sequences_mut()[seq_idx].emit_error(e.to_string());
+            }
+            self.scheduler
+                .reap_finished_and_cancelled(&mut self.hicache)?;
+            return Err(e);
+        }
+
+        self.commit_prefill_outputs(&plan, outputs);
+        Ok(true)
+    }
+
+    fn fail_mixed_participants(
+        &mut self,
+        decode_indices: &[usize],
+        prefill_indices: &[usize],
+        msg: &str,
+    ) {
+        let active = self.scheduler.active_sequences_mut();
+        for &idx in decode_indices {
+            active[idx].emit_error(msg.to_string());
+        }
+        for &idx in prefill_indices {
+            active[idx].emit_error(msg.to_string());
+        }
+    }
+
+    fn commit_prefill_outputs(
+        &mut self,
+        plan: &PrefillBatchPlan,
+        outputs: Vec<PrefillStepOutput>,
+    ) {
+        // Advance ALL cursors first so backend state and sequence cursors stay 100% synchronized!
+        for (&seq_idx, slice) in plan.seq_indices.iter().zip(plan.slices.iter()) {
+            let seq = &mut self.scheduler.active_sequences_mut()[seq_idx];
+            seq.prefill_cursor = slice.start_pos + slice.tokens.len();
+        }
+
+        let vocab_size = self.backend.vocab_size();
+        let mut deferred_request_end_cps: Vec<(usize, CheckpointKind)> = Vec::new();
+
+        for (&seq_idx, out) in plan.seq_indices.iter().zip(outputs) {
+            let mut emitted_lat: Option<(Option<f64>, Option<f64>)> = None;
+
+            {
+                let seq = &mut self.scheduler.active_sequences_mut()[seq_idx];
+
+                // The last message boundary is where the next chat turn resumes: the prompt-end
+                // checkpoint sits past the assistant header, which the next turn re-renders.
+                let last_message_boundary = seq
+                    .planned_checkpoints
+                    .iter()
+                    .filter(|p| p.kind == CheckpointKind::MessageBoundary)
+                    .map(|p| p.prefix_len)
+                    .max();
+                // Insert captured interior checkpoints with exact `CheckpointKind` priority!
+                for cp in out.checkpoints {
+                    let priority = seq
+                        .planned_checkpoints
+                        .iter()
+                        .find(|p| p.prefix_len == cp.prefix_len)
+                        .map(|p| p.kind)
+                        .unwrap_or(CheckpointKind::RequestEnd);
+                    // Write through only `ForkPoint` / `RequestEnd` checkpoints and the last message
+                    // boundary to L3 NVMe; earlier `MessageBoundary` and all `PeriodicGrid` checkpoints
+                    // stay hot in L1/L2 RAM (flushed lazily on L2 eviction), avoiding 3-4x L3 churn
+                    // on multi-turn agentic sessions while follow-up turns still resume after restart.
+                    let persist_l3 =
+                        matches!(priority, CheckpointKind::ForkPoint | CheckpointKind::RequestEnd)
+                            || Some(cp.prefix_len) == last_message_boundary;
+                    match self.hicache.insert_checkpoint_with_priority(
+                        self.backend.as_ref(),
+                        &seq.atoms[..cp.prefix_len],
+                        &seq.blocks,
+                        cp.gdn_state,
+                        cp.tap_state,
+                        priority,
+                        persist_l3,
+                    ) {
+                        Ok(node) => {
+                            // The backend copied this checkpoint's live slot state into the
+                            // reserved idle slot: register it as an L1-parked boundary.
+                            if let Some(dst) = cp.parked_slot {
+                                match self.hicache.checkpoint_id_of(node) {
+                                    Some(id) => {
+                                        self.hicache.park_slot(
+                                            dst,
+                                            node,
+                                            id,
+                                            ParkKind::MessageBoundary,
+                                        );
+                                    }
+                                    None => {
+                                        self.hicache.invalidate_parked_slot(dst);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(dst) = cp.parked_slot {
+                                self.hicache.invalidate_parked_slot(dst);
+                            }
+                            tracing::warn!(seq_id = %seq.seq_id, error = %e, "checkpoint insert skipped");
+                        }
+                    }
+                }
+
+                // Isolate per-sequence first-token grammar/sampling FIRST so clients receive TTFT
+                // immediately before any 113 MiB `RequestEnd` GDN D2H checkpoint transfer!
+                if let Some(final_logits) = out.final_logits {
+                    // Release host vision embeddings now that prompt prefill is complete (keep `image_spans_meta` for decode M-RoPE).
+                    seq.image_embeds.clear();
+                    seq.image_embeds.shrink_to_fit();
+                    let end_cp_kind = seq
+                        .planned_checkpoints
+                        .iter()
+                        .find(|p| p.prefix_len == seq.prompt_len())
+                        .map(|p| p.kind);
+
+                    if seq.sampling.max_tokens == 0 {
+                        seq.emit_finished(FinishReason::Length);
+                        if let Some(kind) = end_cp_kind {
+                            deferred_request_end_cps.push((seq_idx, kind));
+                        }
+                        continue;
+                    }
+                    let first_tok_res: Result<(bool, Option<LatencySample>)> = (|| {
+                        let mask = match seq.grammar.as_mut() {
+                            Some(g) => {
+                                match g.status() {
+                                    GrammarStatus::Error(msg) => {
+                                        return Err(VegaError::Grammar(msg));
+                                    }
+                                    GrammarStatus::TerminalStop => {
+                                        seq.emit_finished(FinishReason::GrammarStop);
+                                        return Ok((true, None));
+                                    }
+                                    GrammarStatus::Active => {}
+                                }
+                                let mut m = g.compute_mask(vocab_size)?;
+                                if !apply_eos_policy(
+                                    &mut m,
+                                    &seq.eos_token_ids,
+                                    seq.sampling.ignore_eos,
+                                ) {
+                                    seq.emit_finished(FinishReason::GrammarStop);
+                                    return Ok((true, None));
+                                }
+                                Some(m)
+                            }
+                            None => None,
+                        };
+                        let sampled = seq.sampler.sample(
+                            &final_logits,
+                            &seq.sampling,
+                            &seq.token_counts,
+                            mask.as_ref(),
+                        )?;
+                        let (finished, lat) = commit_one_token(seq, sampled, false)?;
+                        Ok((finished, Some(lat)))
+                    })();
+                    match first_tok_res {
+                        Ok((finished, maybe_lat)) => {
+                            if let Some(lat) = maybe_lat {
+                                self.total_tokens_generated += 1;
+                                emitted_lat = Some(lat);
+                            }
+                            if !finished {
+                                seq.phase = SequencePhase::Decoding;
+                            }
+                            if let Some(kind) = end_cp_kind {
+                                deferred_request_end_cps.push((seq_idx, kind));
+                            }
+                        }
+                        Err(e) => {
+                            seq.emit_error(e.to_string());
+                        }
+                    }
+                }
+            }
+
+            if let Some(lat) = emitted_lat {
+                self.record_latency(lat);
+            }
+        }
+
+        // Capture deferred `RequestEnd` checkpoints AFTER emitting Token 1 (slot state on both GPUs
+        // is still at exact `pos == seq.prompt_len()`, bitwise identical and zero-race!).
+        for (seq_idx, kind) in deferred_request_end_cps {
+            let seq = &self.scheduler.active_sequences()[seq_idx];
+            if self.hicache.has_exact_checkpoint(&seq.atoms) {
+                continue;
+            }
+            let Some(slot) = seq.slot_id else {
+                continue;
+            };
+            let gdn = match self.backend.snapshot_slot_gdn(slot) {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!(seq_id = %seq.seq_id, error = %e, "deferred RequestEnd GDN snapshot skipped");
+                    continue;
+                }
+            };
+            let taps = match self.backend.snapshot_slot_taps(slot) {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!(seq_id = %seq.seq_id, error = %e, "deferred RequestEnd tap snapshot skipped");
+                    continue;
+                }
+            };
+            if let Err(e) = self.hicache.insert_checkpoint_with_priority(
+                self.backend.as_ref(),
+                &seq.atoms,
+                &seq.blocks,
+                gdn,
+                taps,
+                kind,
+                true,
+            ) {
+                tracing::warn!(seq_id = %seq.seq_id, error = %e, "deferred RequestEnd checkpoint insert skipped");
+            }
+        }
+    }
+
+    /// Drive steps synchronously until all queued and active sequences finish.
+    ///
+    /// Returns an explicit error if work still remains after `max_steps` (never silently masks a stall!).
+    pub fn run_until_idle(&mut self, max_steps: usize) -> Result<usize> {
+        const L3_READ_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+        let mut steps = 0usize;
+        let mut l3_wait_started: Option<Instant> = None;
+        while self.has_work() && steps < max_steps {
+            self.step()?;
+            // Waiting on a background L3 read is not a step: sleep until it lands.
+            if self.idle_waiting_on_l3() {
+                let started = *l3_wait_started.get_or_insert_with(Instant::now);
+                if started.elapsed() > L3_READ_WAIT_LIMIT {
+                    return Err(VegaError::Internal(
+                        "run_until_idle: background L3 restore read did not finish within 60 s".into(),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_micros(200));
+                continue;
+            }
+            l3_wait_started = None;
+            steps += 1;
+        }
+        if self.has_work() {
+            return Err(VegaError::Internal(format!(
+                "run_until_idle exceeded max_steps={max_steps} with {} active and {} waiting sequences still unfinished",
+                self.scheduler.active_len(),
+                self.scheduler.waiting_len(),
+            )));
+        }
+        Ok(steps)
+    }
+
+    pub fn status(&self) -> ExecutorStatus {
+        let now = Instant::now();
+        let (decode, prefill) = (
+            self.decode_clock.since.is_some(),
+            self.prefill_clock.since.is_some(),
+        );
+        ExecutorStatus {
+            model_id: self.cfg.model.model_id.clone(),
+            active_sequences: self.scheduler.active_len(),
+            waiting_sequences: self.scheduler.waiting_len(),
+            max_active_slots: self.scheduler.max_active_slots(),
+            total_steps: self.total_steps,
+            total_requests_submitted: self.total_requests_submitted,
+            total_tokens_generated: self.total_tokens_generated,
+            decode_busy_secs: self.decode_clock.secs_at(now),
+            prefill_busy_secs: self.prefill_clock.secs_at(now),
+            busy_running: (decode || prefill).then_some(RunningBusyClocks {
+                as_of: now,
+                decode,
+                prefill,
+            }),
+            effective_mixed_budget: self.effective_mixed_budget,
+            ttft_histogram: self.ttft_histogram.clone(),
+            itl_histogram: self.itl_histogram.clone(),
+            dpm_level: self.dpm.current_level(),
+            interleaved_decode_steps: self.interleaved_decode_steps,
+            interleaved_decode_tokens: self.interleaved_decode_tokens,
+            interleaved_prefill_chunks: self.interleaved_prefill_chunks,
+            interleaved_prefill_tokens: self.interleaved_prefill_tokens,
+            interleaved_lane_secs: self.interleaved_lane_secs,
+            vision: self.vision.status(self.backend.as_ref()),
+            spec: {
+                let mut spec = self.spec.stats();
+                if let Some(stage) = self.backend.decode_stage_timings() {
+                    spec.telemetry.stage = stage;
+                }
+                spec.draft_calibration = self.backend.draft_calibration();
+                spec
+            },
+            cache: self.hicache.stats(),
+            backend: self.backend.stats(),
+        }
+    }
+
+    /// Strict end-to-end invariant check across `HiCache` (L1 + L2) + active `LpmScheduler` sequences.
+    pub fn audit_invariants(&self) -> Result<()> {
+        let active_blocks = self.scheduler.active_block_slices();
+        self.hicache.audit_invariants(&active_blocks)
+    }
+}
+
+/// Strictly validate EVERY prefill output BEFORE advancing cursors or persisting checkpoints:
+/// - exact output count & `seq_id` order,
+/// - exact `final_logits.is_some() == slice.compute_final_logits` (rejects unexpected logits on incomplete chunk!),
+/// - exact `vocab_size` and finiteness of all logits,
+/// - exact requested `checkpoint.prefix_len` subset (no out-of-range / duplicate offsets that could poison or panic!),
+/// - exact GDN and tap snapshot byte sizes.
+fn validate_prefill_outputs(
+    slices: &[vegart_hip::SeqExecutionSlice],
+    outputs: &[PrefillStepOutput],
+    backend: &dyn StageBackend,
+) -> Result<()> {
+    if outputs.len() != slices.len() {
+        return Err(VegaError::Internal(format!(
+            "prefill output count {} != slice count {}",
+            outputs.len(),
+            slices.len()
+        )));
+    }
+    let vocab_size = backend.vocab_size();
+    let gdn_bytes = backend.gdn_snapshot_bytes();
+    let tap_bytes = backend.tap_snapshot_bytes();
+
+    for (s, o) in slices.iter().zip(outputs.iter()) {
+        if o.seq_id != s.seq_id {
+            return Err(VegaError::Internal(format!(
+                "prefill output seq_id mismatch: got {}, expected {}",
+                o.seq_id, s.seq_id
+            )));
+        }
+        if o.final_logits.is_some() != s.compute_final_logits {
+            return Err(VegaError::Internal(format!(
+                "prefill output final_logits presence ({}) != requested ({}) for {}",
+                o.final_logits.is_some(),
+                s.compute_final_logits,
+                s.seq_id
+            )));
+        }
+        if let Some(logits) = &o.final_logits {
+            if logits.len() != vocab_size {
+                return Err(VegaError::Internal(format!(
+                    "prefill output logit width {} != vocab_size {vocab_size} for {}",
+                    logits.len(),
+                    s.seq_id
+                )));
+            }
+            if logits.iter().any(|v| !v.is_finite()) {
+                return Err(VegaError::Internal(format!(
+                    "prefill output non-finite logit for {}",
+                    s.seq_id
+                )));
+            }
+        }
+        let max_valid_end = s.start_pos + s.tokens.len();
+        let mut seen_cp = HashSet::with_capacity(o.checkpoints.len());
+        for cp in &o.checkpoints {
+            if cp.prefix_len <= s.start_pos
+                || cp.prefix_len > max_valid_end
+                || !s.checkpoint_lengths.contains(&cp.prefix_len)
+            {
+                return Err(VegaError::Internal(format!(
+                    "prefill output unexpected checkpoint offset {} for {} (requested {:?})",
+                    cp.prefix_len, s.seq_id, s.checkpoint_lengths
+                )));
+            }
+            if !seen_cp.insert(cp.prefix_len) {
+                return Err(VegaError::Internal(format!(
+                    "prefill output duplicate checkpoint offset {} for {}",
+                    cp.prefix_len, s.seq_id
+                )));
+            }
+            if cp.gdn_state.len() != gdn_bytes {
+                return Err(VegaError::Internal(format!(
+                    "prefill checkpoint GDN len {} != expected {gdn_bytes} for {}",
+                    cp.gdn_state.len(),
+                    s.seq_id
+                )));
+            }
+            if !cp.tap_state.is_empty() && cp.tap_state.len() != tap_bytes {
+                return Err(VegaError::Internal(format!(
+                    "prefill checkpoint tap len {} != expected {tap_bytes} for {}",
+                    cp.tap_state.len(),
+                    s.seq_id
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use tokio::sync::mpsc;
+    use vegart_core::sampling::SamplingParams;
+    use vegart_core::{ReqId, TokenId};
+    use vegart_hip::{MockBackendConfig, MockStageBackend};
+
+    use super::*;
+
+    #[test]
+    fn busy_clock_counts_only_while_running() {
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let mut c = BusyClock::default();
+        c.set(false, at(500));
+        c.set(true, at(1_000));
+        // Readable while the interval is still open.
+        assert!((c.secs_at(at(1_250)) - 0.25).abs() < 1e-9);
+        c.set(true, at(1_500));
+        c.set(false, at(3_000));
+        assert!((c.secs_at(at(60_000)) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn busy_clocks_follow_pending_work_and_stop_when_idle() {
+        let backend = Arc::new(
+            MockStageBackend::new(MockBackendConfig {
+                vocab_size: 128,
+                max_slots: 8,
+                l1_block_capacity: 256,
+                draft_mismatch_period: 0,
+                probes: vec![],
+            })
+            .unwrap(),
+        );
+        let mut exec = StageExecutor::new(RuntimeConfig::mock_test_profile(), backend).unwrap();
+        assert!(exec.status().busy_running.is_none());
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        exec.submit(InferenceRequest {
+            req_id: ReqId(1),
+            prompt_tokens: (1..=40).map(TokenId::new).collect(),
+            image_spans: vec![],
+            image_embeds: vec![],
+            message_boundaries: vec![],
+            sampling: SamplingParams {
+                max_tokens: 64,
+                temperature: 0.0,
+                ..SamplingParams::default()
+            },
+            eos_token_ids: vec![],
+            grammar: None,
+            has_images: false,
+            starts_in_thinking: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            event_tx: tx,
+        })
+        .unwrap();
+        // Queued but not yet worked on.
+        assert!(exec.status().busy_running.is_none());
+
+        exec.step().unwrap();
+        let st = exec.status();
+        let run = st.busy_running.expect("prefill pending");
+        assert!(run.prefill && !run.decode);
+        // A reader holding this snapshot two seconds later extends only the running clock.
+        let mut later = st.clone();
+        later.extend_busy_clocks(run.as_of + Duration::from_secs(2));
+        assert!((later.prefill_busy_secs - st.prefill_busy_secs - 2.0).abs() < 1e-9);
+        assert_eq!(later.decode_busy_secs, st.decode_busy_secs);
+
+        exec.step().unwrap();
+        let run = exec.status().busy_running.expect("decode pending");
+        assert!(run.decode && !run.prefill);
+
+        exec.run_until_idle(2000).unwrap();
+        let st = exec.status();
+        assert!(st.busy_running.is_none());
+        assert!(st.prefill_busy_secs > 0.0 && st.decode_busy_secs > 0.0);
+        // Idle time adds nothing.
+        let mut later = st.clone();
+        later.extend_busy_clocks(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(
+            (later.decode_busy_secs, later.prefill_busy_secs),
+            (st.decode_busy_secs, st.prefill_busy_secs)
+        );
+    }
+}

@@ -1,0 +1,363 @@
+use std::sync::Arc;
+
+use llguidance::api::TopLevelGrammar;
+use llguidance::{Matcher, ParserFactory};
+use serde::{Deserialize, Serialize};
+use toktrie_hf_tokenizers::ByteTokenizer;
+use vegart_core::sampling::GrammarBitmask;
+use vegart_core::{Result, TokenId, VegaError};
+use vegart_runtime::{GrammarConstraint, GrammarStatus};
+
+use crate::tokenizer::VegaTokenizer;
+
+/// Declarative structured-output constraint requested by OpenAI / Anthropic APIs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum GrammarSpec {
+    JsonObject,
+    JsonSchema {
+        schema: serde_json::Value,
+        strict: bool,
+    },
+    Regex(String),
+    Lark(String),
+}
+
+/// Shared, immutable `llguidance` `ParserFactory` initialized once per `(tokenizer, model_vocab_size)`
+/// and reused across all concurrent inference requests.
+pub struct LlguidanceFactory {
+    factory: Arc<ParserFactory>,
+    vocab_size: usize,
+}
+
+impl std::fmt::Debug for LlguidanceFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlguidanceFactory")
+            .field("vocab_size", &self.vocab_size)
+            .finish()
+    }
+}
+
+impl LlguidanceFactory {
+    /// Build a native Rust `llguidance` `ParserFactory` matching `tokenizer.vocab_size()`.
+    pub fn from_tokenizer(tokenizer: &VegaTokenizer) -> Result<Self> {
+        Self::from_tokenizer_for_vocab(tokenizer, tokenizer.vocab_size())
+    }
+
+    /// Build a native Rust `llguidance` `ParserFactory` validated against an explicit
+    /// `model_vocab_size` (supporting padded LM heads `model_vocab_size >= tokenizer.vocab_size()`
+    /// while rejecting smaller heads that would silently drop allowed tokens or EOS).
+    pub fn from_tokenizer_for_vocab(
+        tokenizer: &VegaTokenizer,
+        model_vocab_size: usize,
+    ) -> Result<Self> {
+        tokenizer.validate_model_vocab(model_vocab_size)?;
+
+        let mut bt = ByteTokenizer::from_json_bytes(tokenizer.tokenizer_json_bytes())
+            .map_err(|e| VegaError::Grammar(format!("toktrie_hf_tokenizers init failed: {e}")))?;
+        let eos_u32: Vec<u32> = tokenizer.eos_token_ids().iter().map(|t| t.as_u32()).collect();
+        if !eos_u32.is_empty() {
+            bt.set_eos_tokens(&eos_u32);
+        }
+        let tok_env = bt
+            .into_tok_env(Some(model_vocab_size))
+            .map_err(|e| VegaError::Grammar(format!("toktrie TokEnv build failed: {e}")))?;
+        let factory = ParserFactory::new_simple(&tok_env)
+            .map_err(|e| VegaError::Grammar(format!("llguidance ParserFactory init failed: {e}")))?;
+        Ok(Self {
+            factory: Arc::new(factory),
+            vocab_size: model_vocab_size,
+        })
+    }
+
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    /// Compile a request-level `GrammarSpec` into a live `LlguidanceConstraint` implementing
+    /// `vegart_runtime::GrammarConstraint`.
+    pub fn create_constraint(&self, spec: &GrammarSpec) -> Result<Box<dyn GrammarConstraint>> {
+        let (top, strict) = match spec {
+            GrammarSpec::JsonObject => (
+                TopLevelGrammar::from_json_schema(serde_json::json!({
+                    "type": "object"
+                })),
+                false,
+            ),
+            GrammarSpec::JsonSchema { schema, strict } => {
+                // Unconditionally reject `x-guidance` compiler overrides anywhere in the schema
+                // (prevents custom invalid JSON separators or silent `coerce_one_of`/`lenient` weakening).
+                reject_x_guidance_overrides(schema)?;
+                (TopLevelGrammar::from_json_schema(schema.clone()), *strict)
+            }
+            GrammarSpec::Regex(pattern) => (TopLevelGrammar::from_regex(pattern), false),
+            GrammarSpec::Lark(lark) => (TopLevelGrammar::from_lark(lark.clone()), false),
+        };
+
+        let parser = self
+            .factory
+            .create_parser(top)
+            .map_err(|e| VegaError::Grammar(format!("failed to compile llguidance grammar: {e}")))?;
+        let mut matcher = Matcher::new(Ok(parser));
+        if matcher.is_error() || !matcher.stop_reason().is_ok() {
+            return Err(VegaError::Grammar(format!(
+                "llguidance matcher error: {}",
+                matcher
+                    .get_error()
+                    .unwrap_or_else(|| format!("{:?}", matcher.stop_reason()))
+            )));
+        }
+        let warnings = matcher.grammar_warnings();
+        if strict && !warnings.is_empty() {
+            return Err(VegaError::Grammar(format!(
+                "strict JSON schema contains unsupported or lossy constraints: {}",
+                warnings.join("; ")
+            )));
+        }
+
+        Ok(Box::new(LlguidanceConstraint {
+            matcher,
+            vocab_size: self.vocab_size,
+        }))
+    }
+}
+
+fn reject_x_guidance_overrides(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("x-guidance") {
+                return Err(VegaError::Grammar(
+                    "JSON schema must not contain 'x-guidance' compiler overrides".into(),
+                ));
+            }
+            for v in map.values() {
+                reject_x_guidance_overrides(v)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(arr) => {
+            for v in arr {
+                reject_x_guidance_overrides(v)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Per-request in-process `llguidance::Matcher` implementing `vegart_runtime::GrammarConstraint`.
+pub struct LlguidanceConstraint {
+    matcher: Matcher,
+    vocab_size: usize,
+}
+
+impl std::fmt::Debug for LlguidanceConstraint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlguidanceConstraint")
+            .field("vocab_size", &self.vocab_size)
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl GrammarConstraint for LlguidanceConstraint {
+    fn clone_box(&self) -> Box<dyn GrammarConstraint> {
+        Box::new(Self {
+            matcher: self.matcher.deep_clone(),
+            vocab_size: self.vocab_size,
+        })
+    }
+
+    fn compute_mask(&mut self, vocab_size: usize) -> Result<GrammarBitmask> {
+        if vocab_size != self.vocab_size {
+            return Err(VegaError::Grammar(format!(
+                "grammar vocab_size mismatch: engine requested {vocab_size}, matcher initialized for {}",
+                self.vocab_size
+            )));
+        }
+        match self.status() {
+            GrammarStatus::Error(msg) => return Err(VegaError::Grammar(msg)),
+            GrammarStatus::TerminalStop => {
+                return Err(VegaError::Grammar(
+                    "compute_mask called after grammar reached terminal stop".into(),
+                ));
+            }
+            GrammarStatus::Active => {}
+        }
+
+        let vob = self
+            .matcher
+            .compute_mask()
+            .map_err(|e| VegaError::Grammar(format!("llguidance compute_mask failed: {e}")))?;
+        let n_words = vocab_size.div_ceil(32);
+        let src_words = vob.as_slice();
+        if src_words.len() < n_words {
+            return Err(VegaError::Grammar(format!(
+                "llguidance mask too short ({} words < expected {n_words})",
+                src_words.len()
+            )));
+        }
+        let mut words = src_words[..n_words].to_vec();
+        // Mask off trailing padding bits >= vocab_size in the final u32 word
+        let rem = vocab_size % 32;
+        if rem != 0 {
+            if let Some(last) = words.last_mut() {
+                *last &= (1u32 << rem) - 1;
+            }
+        }
+        Ok(GrammarBitmask { vocab_size, words })
+    }
+
+    fn accept_token(&mut self, token: TokenId) -> Result<()> {
+        if token.as_usize() >= self.vocab_size {
+            return Err(VegaError::Grammar(format!(
+                "token {token} exceeds grammar vocab_size {}",
+                self.vocab_size
+            )));
+        }
+        self.matcher
+            .consume_token(token.as_u32())
+            .map_err(|e| VegaError::Grammar(format!("llguidance consume_token({token}) failed: {e}")))?;
+        if let GrammarStatus::Error(msg) = self.status() {
+            return Err(VegaError::Grammar(msg));
+        }
+        Ok(())
+    }
+
+    fn try_accept_token(&mut self, token: TokenId) -> Result<bool> {
+        if token.as_usize() >= self.vocab_size {
+            return Ok(false);
+        }
+        if self.status() != GrammarStatus::Active {
+            return Ok(false);
+        }
+        // Fast path: validate single token without materializing a full vocab bitmask!
+        let n_valid = self
+            .matcher
+            .validate_tokens(&[token.as_u32()])
+            .map_err(|e| VegaError::Grammar(format!("llguidance validate_tokens({token}) failed: {e}")))?;
+        if n_valid == 0 {
+            return Ok(false);
+        }
+        self.accept_token(token)?;
+        Ok(true)
+    }
+
+    fn compute_ff_tokens(&mut self) -> Vec<TokenId> {
+        if self.status() != GrammarStatus::Active {
+            return Vec::new();
+        }
+        self.matcher
+            .compute_ff_tokens()
+            .into_iter()
+            .filter(|&t| (t as usize) < self.vocab_size)
+            .map(TokenId::new)
+            .collect()
+    }
+
+    fn rollback(&mut self, n_tokens: usize) -> Result<()> {
+        if n_tokens == 0 {
+            return Ok(());
+        }
+        self.matcher
+            .rollback(n_tokens)
+            .map_err(|e| VegaError::Grammar(format!("llguidance rollback({n_tokens}) failed: {e}")))
+    }
+
+    fn status(&self) -> GrammarStatus {
+        if self.matcher.is_error() || !self.matcher.stop_reason().is_ok() {
+            let msg = self
+                .matcher
+                .get_error()
+                .unwrap_or_else(|| format!("llguidance stopped with {:?}", self.matcher.stop_reason()));
+            GrammarStatus::Error(msg)
+        } else if self.matcher.is_stopped() {
+            GrammarStatus::TerminalStop
+        } else {
+            GrammarStatus::Active
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.matcher.is_stopped()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llguidance_json_schema_constrains_and_clones_cleanly() {
+        let tok = VegaTokenizer::mock_byte_bpe().unwrap();
+        let factory = LlguidanceFactory::from_tokenizer(&tok).unwrap();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "answer": { "type": "string", "enum": ["yes", "no"] }
+            },
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        let mut g = factory
+            .create_constraint(&GrammarSpec::JsonSchema {
+                schema,
+                strict: true,
+            })
+            .unwrap();
+
+        let target_str = r#"{"answer":"yes"}"#;
+        let ids = tok.encode(target_str, false).unwrap();
+        assert!(!ids.is_empty());
+
+        // Step 4 tokens, clone disposable probe and poison it with invalid token -> original MUST stay healthy!
+        for &id in &ids[..4] {
+            let mask = g.compute_mask(tok.vocab_size()).unwrap();
+            assert!(mask.is_allowed(id.as_usize()));
+            g.accept_token(id).unwrap();
+        }
+        let mut probe = g.clone_box();
+        let _ = probe.accept_token(TokenId::new(0));
+        assert!(matches!(probe.status(), GrammarStatus::Error(_)));
+        assert_eq!(g.status(), GrammarStatus::Active);
+
+        // Original finishes the valid JSON cleanly
+        for &id in &ids[4..] {
+            let mask = g.compute_mask(tok.vocab_size()).unwrap();
+            assert!(mask.is_allowed(id.as_usize()));
+            g.accept_token(id).unwrap();
+        }
+        assert!(matches!(
+            g.status(),
+            GrammarStatus::TerminalStop | GrammarStatus::Active
+        ));
+    }
+
+    #[test]
+    fn strict_schema_rejects_x_guidance_and_vocab_mismatch() {
+        let tok = VegaTokenizer::mock_byte_bpe().unwrap();
+        let factory = LlguidanceFactory::from_tokenizer(&tok).unwrap();
+
+        // Reject x-guidance override (e.g. invalid key_separator or coerce_one_of)
+        let bad_schema = serde_json::json!({
+            "type": "object",
+            "x-guidance": { "key_separator": "=" },
+            "properties": { "a": { "type": "string" } }
+        });
+        assert!(
+            factory
+                .create_constraint(&GrammarSpec::JsonSchema {
+                    schema: bad_schema,
+                    strict: false,
+                })
+                .is_err()
+        );
+
+        // Reject smaller head vocab
+        assert!(LlguidanceFactory::from_tokenizer_for_vocab(&tok, tok.vocab_size() - 1).is_err());
+
+        // Reject runtime vocab_size mismatch in compute_mask
+        let mut g = factory.create_constraint(&GrammarSpec::JsonObject).unwrap();
+        assert!(g.compute_mask(tok.vocab_size() + 1).is_err());
+    }
+}

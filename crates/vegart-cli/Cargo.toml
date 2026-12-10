@@ -1,0 +1,33 @@
+[package]
+name = "vegart-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vegart"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+hip = ["vegart-hip/hip"]
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+vegart-cache.workspace = true
+vegart-core.workspace = true
+vegart-hip.workspace = true
+vegart-runtime.workspace = true
+vegart-server.workspace = true

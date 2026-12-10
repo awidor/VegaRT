@@ -1,0 +1,40 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# HIP / CMake kernel builds
+build/
+build-*/
+out/
+cmake-build-*/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# IDE / editors
+.vscode/
+.idea/
+.clangd/
+compile_commands.json
+
+# Local runtime configs, logs, caches, model weights
+*.log
+*.gguf
+*.pack
+*.arena
+*.bin
+!data/*.bin
+local*.json
+*.local.json
+cache/
+nvme-cache/
+
+# OS / Python bytecode files
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,45 @@
+# VegaRT Reproducible Container for Dual AMD MI50 (gfx906)
+#
+# Pins ROCm 6.4+ to `gfx906:sramecc+:xnack-` with gfx906 rocBLAS Tensile
+# libraries and the Rust stable toolchain.
+ARG ROCM_IMAGE=rocm/dev-ubuntu-24.04:6.4.1-complete
+FROM ${ROCM_IMAGE}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_PATH=/opt/rocm \
+    HIP_PLATFORM=amd \
+    AMDGPU_TARGETS=gfx906:sramecc+:xnack- \
+    PATH=/root/.cargo/bin:/opt/rocm/bin:/opt/rocm/llvm/bin:${PATH} \
+    LD_LIBRARY_PATH=/opt/rocm/lib:${LD_LIBRARY_PATH}
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        cmake \
+        curl \
+        git \
+        ninja-build \
+        pkg-config \
+        python3 \
+        rocblas-dev \
+        rocm-smi-lib \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Rust stable toolchain for vegart workspace
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+
+WORKDIR /workspace/VegaRT
+
+# Verify gfx906 Tensile libraries and llvm-readelf are present in the image
+RUN ls -la /opt/rocm/lib/rocblas/library/*gfx906* && /opt/rocm/llvm/bin/llvm-readelf --version
+
+# Default build + 0-spill audit + CTest + Rust HIP build helper entrypoint:
+#   docker build -f kernels/docker/Dockerfile.rocm-gfx906 -t vegart-rocm-gfx906 .
+#   docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video \
+#     -v "$PWD":/workspace/VegaRT vegart-rocm-gfx906 bash -lc \
+#     "cmake -S kernels -B kernels/build -G Ninja -DCMAKE_BUILD_TYPE=Release && \
+#      cmake --build kernels/build && \
+#      cmake --build kernels/build --target audit_zero_spill && \
+#      ctest --test-dir kernels/build --output-on-failure && \
+#      VEGART_KERNELS_LIB_DIR=$PWD/kernels/build cargo build --release --features hip"
+CMD ["bash"]
