@@ -97,6 +97,61 @@ Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.
 - **Inference:** `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`
 - **Status & UI:** `/` (monitor UI), `/health`, `/props`, `/slots`, `/v1/status`, `/v1/status/history`, `/metrics`
 
+### Decisions
+
+Use the model ID from `GET /v1/models`. Both routes accept up to 400 questions and
+return one answer per question. Each question uses one greedy token with thinking
+off. For example, send this JSON to `POST /v1/decisions`.
+
+```json
+{
+  "model": "qwen3.8-flash-next",
+  "input": "I was charged twice for one order.",
+  "questions": [
+    {"type": "predicate", "name": "duplicate", "instructions": "Was there a duplicate charge?"},
+    {"type": "choice", "name": "team", "instructions": "Which team should handle this?",
+     "choices": [{"value": "shipping"}, {"value": "billing"}]},
+    {"type": "score", "instructions": "Rate the impact.",
+     "levels": [{"label": "minor"}, {"label": "major"}]}
+  ]
+}
+```
+
+The [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions)
+route returns an ordered `answers` array. It accepts text or message and tool
+evidence, including `input_text`, `input_json` and `input_image` parts.
+Choice values are unique strings or booleans. Supply 2–255 choices, subject
+to the tokenizer having enough distinct single-token labels.
+
+For [System One](https://docs.typesafe.ai/api/system-one), send a keyed
+question map to `POST /v1/systemone`. The response uses the same keys.
+
+```json
+{
+  "model": "qwen3.8-flash-next",
+  "state": {"ticket": "I was charged twice for one order."},
+  "questions": {
+    "duplicate": {"type": "noul", "instructions": "Was there a duplicate charge?"},
+    "team": {"type": "choice", "instructions": "Which team should handle this?",
+             "criteria": {"shipping": null, "billing": "Charges and refunds"}},
+    "impact": {"type": "score", "instructions": "Rate the impact.", "criteria": ["minor", "major"]}
+  }
+}
+```
+
+Predicates and `noul` return the probability of yes. Scores average the
+zero-based indices of 2–10 levels weighted by their probabilities. Probabilities
+sum to one over the labels. Following [vLLM](https://docs.vllm.ai/en/latest/models/structured_decisions_models/),
+`confidence` is the winning label's full-vocabulary probability. It can be low
+even when one option dominates. System One also reports the total probability
+on the labels and whether the model's top token was a label. Usage counts
+all reads, including repeated input and cache hits.
+
+These are local model estimates. Hosted-model calibration, refusal scoring,
+explicit cache breakpoints, streaming, System One boxes and multipart assets
+are unsupported. Run `python3 scripts/verify_decisions.py http://127.0.0.1:8080`
+against a running Qwen server to check answer quality and choice order.
+
 ## Docs & License
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, memory layout, caching, and `gfx906` kernel notes.

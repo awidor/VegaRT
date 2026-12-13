@@ -23,6 +23,10 @@ pub struct SamplingParams {
     pub seed: Option<u64>,
     pub logprobs: bool,
     pub top_logprobs: usize,
+    /// Internal single-token reads. Return these entries in request order in
+    /// `top_logprobs` without masking the vocabulary or changing the sampled token.
+    #[serde(skip)]
+    pub logprob_token_ids: Vec<TokenId>,
     pub logit_bias: HashMap<u32, f32>,
     /// Optional token-ID allowlist: masks every token outside this set to `-inf` (renormalizing
     /// `log_softmax` over the allowed set) and returns logprobs for all allowed tokens when
@@ -47,6 +51,7 @@ impl Default for SamplingParams {
             seed: None,
             logprobs: false,
             top_logprobs: 0,
+            logprob_token_ids: Vec::new(),
             logit_bias: HashMap::new(),
             allowed_token_ids: Vec::new(),
             stop_sequences: Vec::new(),
@@ -132,6 +137,14 @@ impl SamplingParams {
                 "repetition_penalty must be finite and > 0, got {}",
                 self.repetition_penalty
             )));
+        }
+        if !self.logprob_token_ids.is_empty()
+            && (self.max_tokens != 1 || !self.logprobs || self.top_logprobs != 0
+                || !self.allowed_token_ids.is_empty())
+        {
+            return Err(VegaError::InvalidRequest(
+                "targeted logprobs require a single token, logprobs enabled and no top list or allowlist".into(),
+            ));
         }
         if self.top_logprobs > 20 {
             return Err(VegaError::InvalidRequest(format!(
@@ -596,7 +609,16 @@ impl SequenceSampler {
         } else {
             0
         };
-        let top_logprobs = extract_top_logprobs(&logprobs, top_k);
+        let top_logprobs = if params.logprob_token_ids.is_empty() {
+            extract_top_logprobs(&logprobs, top_k)
+        } else {
+            params.logprob_token_ids.iter().map(|&token_id| {
+                let &logprob = logprobs.get(token_id.as_usize()).ok_or_else(|| {
+                    VegaError::InvalidRequest(format!("logprob token {token_id} outside vocabulary"))
+                })?;
+                Ok(TokenLogprob { token_id, logprob, prob: logprob.exp() })
+            }).collect::<Result<Vec<_>>>()?
+        };
         Ok(SampledToken {
             token_id: chosen,
             logprob: logprobs[chosen.as_usize()],
@@ -969,6 +991,29 @@ mod tests {
         assert_eq!(m2.singleton_token(), None);
         let m0 = GrammarBitmask::from_allowed_tokens(100, &[]);
         assert_eq!(m0.singleton_token(), None);
+    }
+
+    #[test]
+    fn targeted_logprobs_match_full_vocab_without_changing_greedy_output() {
+        let logits = [2.0, -1200.0, 5.0, 3.0];
+        let mut sampler = SequenceSampler::new(None);
+        let mut params = SamplingParams {
+            logprobs: true,
+            top_logprobs: 4,
+            ..SamplingParams::greedy(1)
+        };
+        let baseline = sampler.sample(&logits, &params, &HashMap::new(), None).unwrap();
+        params.logprob_token_ids = vec![TokenId(1), TokenId(3)];
+        assert!(params.validate().is_err());
+        params.top_logprobs = 0;
+        params.validate().unwrap();
+        let read = sampler.sample(&logits, &params, &HashMap::new(), None).unwrap();
+        assert_eq!(read.token_id, baseline.token_id);
+        assert_eq!(read.logprob.to_bits(), baseline.logprob.to_bits());
+        assert_eq!(read.top_logprobs[0], baseline.top_logprobs[3]);
+        assert_eq!(read.top_logprobs[1], baseline.top_logprobs[1]);
+        params.logprob_token_ids.push(TokenId(4));
+        assert!(sampler.sample(&logits, &params, &HashMap::new(), None).is_err());
     }
 
     #[test]

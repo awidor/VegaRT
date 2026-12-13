@@ -10,7 +10,7 @@ use tower_http::cors::CorsLayer;
 use vegart_core::{Result, VegaError};
 use vegart_runtime::EngineHandle;
 
-use crate::api::{anthropic, openai, responses, status};
+use crate::api::{anthropic, decisions, openai, responses, status};
 use crate::chat_template::ChatTemplateEngine;
 use crate::grammar::LlguidanceFactory;
 use crate::history::MetricsHistory;
@@ -55,6 +55,8 @@ pub fn build_router(state: AppState, enable_cors: bool, max_body_bytes: usize) -
     let api_routes = Router::new()
         .route("/v1/chat/completions", post(openai::chat_completions_handler))
         .route("/v1/completions", post(openai::completions_handler))
+        .route("/v1/decisions", post(decisions::decisions))
+        .route("/v1/systemone", post(decisions::systemone))
         .route("/v1/responses", post(responses::responses_handler))
         .route("/v1/models", get(openai::models_handler))
         .route("/v1/models/{model_id}", get(openai::model_by_id_handler))

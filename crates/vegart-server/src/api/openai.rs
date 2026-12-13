@@ -1720,6 +1720,7 @@ pub(crate) fn build_sampling_params(
         seed,
         logprobs,
         top_logprobs,
+        logprob_token_ids: Vec::new(),
         logit_bias: parsed_bias,
         allowed_token_ids: Vec::new(),
         stop_sequences,

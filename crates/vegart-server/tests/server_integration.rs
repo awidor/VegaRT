@@ -294,6 +294,75 @@ async fn openai_chat_json_schema_sse_prefix_hit_and_anthropic_endpoints() {
 }
 
 #[tokio::test]
+async fn decision_routes_score_matching_questions_and_reject_invalid_requests() {
+    use serde_json::{Value, json};
+    let (base, engine) = spawn_test_server(Some("test-key".into())).await;
+    let client = reqwest::Client::new();
+    let post = |route: &str| client.post(format!("{base}/v1/{route}")).bearer_auth("test-key");
+    for route in ["decisions", "systemone"] {
+        let res = client.post(format!("{base}/v1/{route}")).json(&json!({})).send().await.unwrap();
+        assert_eq!(res.status(), 401);
+    }
+    let request = json!({
+        "model":"qwen3.8-mock","input":[{"role":"user","content":[{"type":"input_text","text":"Hello"}]}],
+        "questions":[
+            {"type":"predicate","name":"greeting","instructions":"Is it a greeting?"},
+            {"type":"choice","instructions":"Language?","choices":[{"value":"English"},{"value":"French"}]},
+            {"type":"score","name":"tone","instructions":"Tone?","levels":[{"label":"neutral"},{"label":"warm"}]},
+            {"type":"choice","instructions":"English?","choices":[{"value":true},{"value":false}]}
+        ]
+    });
+    let result: Value = post("decisions").json(&request).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(result["usage"]["output_tokens"], 4);
+    let a = &result["answers"];
+    assert_eq!(a[0]["name"], "greeting");
+    assert!(a[1]["name"].is_null());
+    assert_eq!(a[1]["probabilities"][0]["value"], "English");
+    assert_eq!(a[2]["probabilities"][1]["label"], "warm");
+    assert_eq!(a[2]["score"], a[2]["probabilities"][1]["probability"]);
+    assert!(a[3]["choice"].is_boolean());
+    let system: Value = post("systemone").json(&json!({
+        "state":"Hello","questions":{
+            "p":{"type":"noul","instructions":"Is it a greeting?"},
+            "c":{"type":"choice","instructions":"Language?","criteria":{"English":null,"French":null}},
+            "s":{"type":"score","instructions":"Tone?","criteria":["neutral","warm"]}
+        }
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(system["answers"]["p"]["noul"], a[0]["probability"]);
+    assert_eq!(system["answers"]["c"]["choice"], a[1]["choice"]);
+    assert_eq!(system["answers"]["s"]["score"], a[2]["score"]);
+    assert_eq!(system["answers"]["s"]["legend"]["1"], "warm");
+    let probs = &system["answers"]["c"]["probabilities"];
+    let x = probs["English"].as_f64().unwrap();
+    let y = probs["French"].as_f64().unwrap();
+    assert!((x+y-1.0).abs()<1e-12);
+    let mass = system["diagnostics"]["c"]["label_mass"].as_f64().unwrap();
+    assert!((a[1]["confidence"].as_f64().unwrap()-mass*x.max(y)).abs()<1e-12);
+
+    for questions in [
+        json!([]),
+        json!([{"type":"choice","instructions":"Pick","choices":[{"value":"a"},{"value":"a"}]}]),
+        json!([{"type":"score","instructions":"Rate","levels":[{"label":"a"}]}]),
+        json!([{"type":"predicate","instructions":""}]),
+    ] {
+        let mut bad = request.clone();
+        bad["questions"] = questions;
+        let res = post("decisions").json(&bad).send().await.unwrap();
+        assert_eq!(res.status(), 400);
+        assert_eq!(res.json::<Value>().await.unwrap()["error"]["type"], "invalid_request_error");
+    }
+    let image = encode_solid_png_b64(64, 64, [240, 20, 20]);
+    let res = post("decisions").json(&json!({
+        "model":"qwen3.8-mock","input":[{"role":"user","content":[
+            {"type":"input_image","image_url":format!("data:image/png;base64,{image}")}
+        ]}],"questions":[{"type":"predicate","instructions":"Is this red?"}]
+    })).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    engine.handle().shutdown().await;
+}
+
+#[tokio::test]
 async fn api_key_middleware_enforces_bearer_and_x_api_key() {
     let (base, engine) = spawn_test_server(Some("secret-token-123".into())).await;
     let client = reqwest::Client::new();
