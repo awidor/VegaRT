@@ -22,6 +22,8 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "max_context": 262_144,
                 "images": state.engine.has_vision(),
                 "loaded": true,
+                "l3_write_backoff": st.cache.l3_nvme.is_some_and(|l3| l3.write_backoff),
+                "l3_write_failures": st.cache.l3_nvme.map_or(0, |l3| l3.async_write_failures),
                 "vocab_size": state.engine.vocab_size(),
                 "active_sequences": st.active_sequences,
                 "waiting_sequences": st.waiting_sequences,
@@ -284,6 +286,20 @@ pub async fn metrics_handler(State(state): State<AppState>) -> impl IntoResponse
     let _ = writeln!(out, "vegart_hicache_l1_hits_total {}", st.cache.l1_hits);
     let _ = writeln!(out, "# TYPE vegart_hicache_l2_hits_total counter");
     let _ = writeln!(out, "vegart_hicache_l2_hits_total {}", st.cache.l2_hits);
+    if let Some(l3) = st.cache.l3_nvme {
+        for (name, kind, value) in [
+            ("cold_evictions_skipped_total", "counter", st.cache.l3_cold_evictions_skipped),
+            ("write_failures_total", "counter", l3.async_write_failures),
+            ("space_rejections_total", "counter", l3.space_rejections),
+            ("writes_dropped_total", "counter", l3.async_flushes_dropped),
+            ("writes_total", "counter", l3.writes),
+            ("write_backoff", "gauge", u64::from(l3.write_backoff)),
+            ("reserved_write_bytes", "gauge", l3.reserved_write_bytes),
+        ] {
+            let _ = writeln!(out, "# TYPE vegart_l3_{name} {kind}");
+            let _ = writeln!(out, "vegart_l3_{name} {value}");
+        }
+    }
     let _ = writeln!(out, "# TYPE vegart_hicache_l3_hits_total counter");
     let _ = writeln!(out, "vegart_hicache_l3_hits_total {}", st.cache.l3_hits);
     let _ = writeln!(out, "# TYPE vegart_hicache_misses_total counter");

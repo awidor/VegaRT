@@ -97,7 +97,29 @@ Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.
 - **Inference:** `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`
 - **Status & UI:** `/` (monitor UI), `/health`, `/props`, `/slots`, `/v1/status`, `/v1/status/history`, `/metrics`
 
-### Decisions
+### Chat options
+
+Chat Completions, Responses and Messages accept an optional `sampling_profile`.
+The temperature defaults for `classification`, `extraction`, `tools`, `coding`
+and `prose` are 0, 0.1, 0.3, 0.5 and 1.0 respectively. An explicit temperature
+wins. Omitting both retains 1.0. Profiles leave reasoning, token limits, top-p
+and top-k alone. Messages defaults to thinking disabled. Historical assistant
+thinking and redacted thinking blocks are accepted and omitted from the prompt.
+Explicit thinking requests still work.
+
+Reuse the same system instructions at the start of a conversation and append
+variable data to the user turn. Set `stable_tools: true` to sort tools by name
+and JSON object keys for repeatable prefixes. Default ordering is unchanged.
+Use the same options on Messages token-count queries.
+
+Named and required tool choices constrain the offered list or require a call.
+Unknown names and incompatible structured text requests are rejected. Tool
+arguments must be objects and pass strict llguidance schema validation. The
+server fails closed for unsupported constraints, incomplete calls and missing
+required calls. SSE fragments are provisional. Wait for successful completion
+before using arguments. A stream error has no success marker.
+
+## Decisions
 
 Use the model ID from `GET /v1/models`. Both routes accept up to 400 questions and
 return one answer per question. Each question uses one greedy token with thinking

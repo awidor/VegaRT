@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use crate::{LlguidanceFactory, VegaTokenizer};
+use vegart_core::{Result as VegaResult, VegaError};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
@@ -58,6 +60,7 @@ pub struct ParsedOutput {
     pub reasoning_content: Option<String>,
     pub content: String,
     pub tool_calls: Vec<ParsedToolCall>,
+    pub incomplete: bool,
 }
 
 /// How the raw XML text of one tool parameter becomes a JSON value.
@@ -78,9 +81,76 @@ pub enum ParamKind {
 #[derive(Clone, Debug, Default)]
 pub struct ToolSchemaIndex {
     tools: HashMap<String, HashMap<String, ParamKind>>,
+    checks: Option<Arc<Checks>>,
+}
+
+#[derive(Debug)]
+struct Checks {
+    required: bool,
+    factory: Arc<LlguidanceFactory>,
+    tokenizer: Arc<VegaTokenizer>,
+    schemas: HashMap<String, serde_json::Value>,
 }
 
 impl ToolSchemaIndex {
+    pub(crate) fn checked(
+        tools: &[serde_json::Value],
+        required: bool,
+        factory: Arc<LlguidanceFactory>,
+        tokenizer: Arc<VegaTokenizer>,
+    ) -> VegaResult<Self> {
+        let mut index = Self::from_tools(Some(tools));
+        let mut schemas = HashMap::new();
+        for t in tools {
+            let f = t.get("function").unwrap_or(t);
+            let name = f["name"].as_str().filter(|n| !n.trim().is_empty())
+                .ok_or_else(|| VegaError::InvalidRequest("missing tool name".into()))?;
+            let schema = f.get("parameters").or_else(|| f.get("input_schema"))
+                .cloned().unwrap_or_else(|| serde_json::json!({"type":"object"}));
+            if schemas.insert(name.to_owned(), schema).is_some() {
+                return Err(VegaError::InvalidRequest("duplicate tool name".into()));
+            }
+        }
+        index.checks = Some(Arc::new(Checks { required, factory, tokenizer, schemas }));
+        Ok(index)
+    }
+
+    fn allow_tool_markup(&self) -> bool {
+        self.checks.as_ref().is_none_or(|checks| !checks.schemas.is_empty())
+    }
+
+    fn validate_call(&self, call: &ParsedToolCall) -> VegaResult<()> {
+        let Some(checks) = &self.checks else { return Ok(()); };
+        let schema = checks.schemas.get(&call.name)
+            .ok_or_else(|| VegaError::Internal("model selected an unavailable tool".into()))?;
+        let args: serde_json::Value = serde_json::from_str(&call.arguments_json)
+            .map_err(|_| VegaError::Internal("invalid tool argument JSON".into()))?;
+        if !args.is_object() {
+            return Err(VegaError::Internal("tool arguments must be an object".into()));
+        }
+        checks.factory.validate_arguments(schema, &args, &checks.tokenizer)
+    }
+
+    fn check_finish(&self, count: usize, incomplete: bool) -> VegaResult<()> {
+        if let Some(checks) = &self.checks {
+            if incomplete && !checks.schemas.is_empty() {
+                return Err(VegaError::Internal("incomplete tool call".into()));
+            }
+            if checks.required && count == 0 {
+                return Err(VegaError::Internal("model omitted the required tool call".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(&self, parsed: &ParsedOutput) -> VegaResult<()> {
+        self.check_finish(parsed.tool_calls.len(), parsed.incomplete)?;
+        for call in &parsed.tool_calls {
+            self.validate_call(call)?;
+        }
+        Ok(())
+    }
+
     pub fn from_tools(tools: Option<&[serde_json::Value]>) -> Self {
         let mut index = HashMap::new();
         for tool in tools.unwrap_or_default() {
@@ -100,7 +170,7 @@ impl ToolSchemaIndex {
             }
             index.insert(name.to_string(), params);
         }
-        Self { tools: index }
+        Self { tools: index, checks: None }
     }
 
     /// Kind of `param` of `tool`; [`ParamKind::Inferred`] when either is unknown.
@@ -220,6 +290,7 @@ pub fn parse_complete_output_with_tools(
     let mut reasoning_parts = Vec::new();
     let mut visible = String::new();
     let mut tool_calls = Vec::new();
+    let mut incomplete = false;
 
     let mut rest = raw;
     if starts_in_thinking {
@@ -236,13 +307,14 @@ pub fn parse_complete_output_with_tools(
                 },
                 content: String::new(),
                 tool_calls: Vec::new(),
+                incomplete: false,
             };
         }
     }
 
     while !rest.is_empty() {
         let next_think = rest.find(THINK_OPEN);
-        let next_tool = rest.find(TOOL_CALL_OPEN);
+        let next_tool = if tools.allow_tool_markup() { rest.find(TOOL_CALL_OPEN) } else { None };
 
         match (next_think, next_tool) {
             (Some(t_pos), Some(c_pos)) if t_pos < c_pos => {
@@ -266,6 +338,7 @@ pub fn parse_complete_output_with_tools(
                     None => match machine.finish(tools, &mut deltas) {
                         (CallFinish::Complete, leftover) => leftover,
                         _ => {
+                            incomplete = true;
                             // Cut off mid-call: keep the raw text visible, as before.
                             visible.push_str(&rest[c_pos..]);
                             break;
@@ -320,6 +393,7 @@ pub fn parse_complete_output_with_tools(
         reasoning_content,
         content: visible.trim_start_matches('\n').to_string(),
         tool_calls,
+        incomplete,
     }
 }
 
@@ -935,6 +1009,7 @@ pub struct StreamingOutputParser {
     call: Option<ToolCallMachine>,
     /// Calls whose header has been emitted, including one in progress.
     calls_started: usize,
+    failed: Option<String>,
     tool_calls: Vec<ParsedToolCall>,
 }
 
@@ -964,6 +1039,7 @@ impl StreamingOutputParser {
             tools,
             call: None,
             calls_started: 0,
+            failed: None,
             tool_calls: Vec::new(),
         }
     }
@@ -983,6 +1059,9 @@ impl StreamingOutputParser {
         let mut out = Vec::new();
         self.drive(&mut out);
         self.record(&out);
+        if self.failed.is_some() {
+            return Vec::new();
+        }
         coalesce(out)
     }
 
@@ -1009,7 +1088,13 @@ impl StreamingOutputParser {
                     let pending = std::mem::take(&mut self.buf);
                     let leftover = match machine.push(&pending, &self.tools, &mut out) {
                         Some(leftover) => Some(leftover),
-                        None => machine.finish(&self.tools, &mut out).1,
+                        None => {
+                            let (how, left) = machine.finish(&self.tools, &mut out);
+                            if how != CallFinish::Complete && self.tools.checks.as_ref().is_some_and(|c| !c.schemas.is_empty()) {
+                                self.failed = Some("incomplete tool call".into());
+                            }
+                            left
+                        },
                     };
                     self.state = ParserState::Normal;
                     if machine.started {
@@ -1027,13 +1112,38 @@ impl StreamingOutputParser {
         }
         self.state = ParserState::Normal;
         self.record(&out);
+        if self.failed.is_some() {
+            return Vec::new();
+        }
         coalesce(out)
+    }
+
+    pub(crate) fn failure(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
+    pub(crate) fn check_finish(&self) -> VegaResult<()> {
+        if let Some(msg) = &self.failed {
+            return Err(VegaError::Internal(msg.clone()));
+        }
+        self.tools.check_finish(self.tool_calls.len(), self.calls_started != self.tool_calls.len())
     }
 
     fn record(&mut self, out: &[OutputDelta]) {
         for d in out {
-            if let OutputDelta::ToolCallEnd { call, .. } = d {
-                self.tool_calls.push(call.clone());
+            if self.failed.is_some() { break; }
+            match d {
+                OutputDelta::ToolCallStart { name, .. } if self.tools.checks.as_ref().is_some_and(|c| !c.schemas.contains_key(name)) => {
+                    self.failed = Some("model selected an unavailable tool".into());
+                }
+                OutputDelta::ToolCallEnd { call, .. } => {
+                    if let Err(e) = self.tools.validate_call(call) {
+                        self.failed = Some(e.to_string());
+                    } else {
+                        self.tool_calls.push(call.clone());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1043,7 +1153,7 @@ impl StreamingOutputParser {
             match self.state {
                 ParserState::Normal => {
                     let think_pos = self.buf.find(THINK_OPEN);
-                    let tool_pos = self.buf.find(TOOL_CALL_OPEN);
+                    let tool_pos = if self.tools.allow_tool_markup() { self.buf.find(TOOL_CALL_OPEN) } else { None };
                     match (think_pos, tool_pos) {
                         (Some(t), Some(c)) if t < c => self.enter_think(t, out),
                         (_, Some(c)) => {

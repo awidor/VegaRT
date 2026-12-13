@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
@@ -26,6 +27,8 @@ pub enum GrammarSpec {
 /// and reused across all concurrent inference requests.
 pub struct LlguidanceFactory {
     factory: Arc<ParserFactory>,
+    // Only pristine matchers are shared. Each generation gets an independent deep clone.
+    cache: Mutex<VecDeque<(Vec<u8>, Matcher)>>,
     vocab_size: usize,
 }
 
@@ -65,6 +68,7 @@ impl LlguidanceFactory {
             .map_err(|e| VegaError::Grammar(format!("llguidance ParserFactory init failed: {e}")))?;
         Ok(Self {
             factory: Arc::new(factory),
+            cache: Mutex::default(),
             vocab_size: model_vocab_size,
         })
     }
@@ -77,6 +81,40 @@ impl LlguidanceFactory {
     /// Compile a request-level `GrammarSpec` into a live `LlguidanceConstraint` implementing
     /// `vegart_runtime::GrammarConstraint`.
     pub fn create_constraint(&self, spec: &GrammarSpec) -> Result<Box<dyn GrammarConstraint>> {
+        Ok(Box::new(LlguidanceConstraint {
+            matcher: self.matcher(spec)?,
+            vocab_size: self.vocab_size,
+        }))
+    }
+
+    pub(crate) fn validate_arguments(
+        &self, schema: &serde_json::Value, value: &serde_json::Value, tokenizer: &VegaTokenizer,
+    ) -> Result<()> {
+        // A JSON grammar can prescribe property order. XML tools may supply
+        // the same arguments in a different order. Only reorder the validation copy.
+        let mut ordered = value.clone();
+        order_properties(schema, &mut ordered);
+        let mut matcher = self.matcher(&GrammarSpec::JsonSchema { schema: schema.clone(), strict: true })?;
+        let ids: Vec<_> = tokenizer.encode(&ordered.to_string(), false)?
+            .into_iter().map(TokenId::as_u32).collect();
+        if matcher.consume_tokens(&ids).is_err() || !matcher.is_accepting().unwrap_or(false) {
+            return Err(VegaError::Internal("tool arguments violate the declared schema".into()));
+        }
+        Ok(())
+    }
+
+    fn matcher(&self, spec: &GrammarSpec) -> Result<Matcher> {
+        // Value equality ignores object key order, but grammar/token parity depends on it.
+        let key = serde_json::to_vec(spec).map_err(|e| VegaError::Grammar(e.to_string()))?;
+        if key.len() <= 32768 {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = cache.iter().position(|(cached, _)| cached == &key) {
+                let item = cache.remove(i).unwrap();
+                let fresh = item.1.deep_clone();
+                cache.push_front(item);
+                return Ok(fresh);
+            }
+        }
         let (top, strict) = match spec {
             GrammarSpec::JsonObject => (
                 TopLevelGrammar::from_json_schema(serde_json::json!({
@@ -115,10 +153,27 @@ impl LlguidanceFactory {
             )));
         }
 
-        Ok(Box::new(LlguidanceConstraint {
-            matcher,
-            vocab_size: self.vocab_size,
-        }))
+        if key.len() <= 32768 {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.truncate(7);
+            cache.push_front((key, matcher.deep_clone()));
+        }
+        Ok(matcher)
+    }
+}
+
+fn order_properties(schema: &serde_json::Value, value: &mut serde_json::Value) {
+    if let (Some(props), Some(map)) = (schema["properties"].as_object(), value.as_object_mut()) {
+        let mut original = std::mem::take(map);
+        for (key, sub) in props {
+            if let Some(mut item) = original.remove(key) {
+                order_properties(sub, &mut item);
+                map.insert(key.clone(), item);
+            }
+        }
+        map.extend(original);
+    } else if let Some(items) = value.as_array_mut() {
+        for item in items { order_properties(&schema["items"], item); }
     }
 }
 
@@ -286,6 +341,26 @@ impl GrammarConstraint for LlguidanceConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_matchers_are_fresh_and_distinguish_order_and_strictness() {
+        let tok = VegaTokenizer::mock_byte_bpe().unwrap();
+        let factory = LlguidanceFactory::from_tokenizer(&tok).unwrap();
+        let schema = serde_json::json!({"type":"object","properties":{
+            "z":{"type":"integer"},"a":{"type":"string"}
+        },"required":["z","a"],"additionalProperties":false});
+        let args = serde_json::json!({"a":"ok","z":5});
+        for _ in 0..2 {
+            factory.validate_arguments(&schema, &args, &tok).unwrap();
+            assert!(factory.validate_arguments(&schema, &serde_json::json!({"z":2}), &tok).is_err());
+        }
+        assert_eq!(factory.cache.lock().unwrap().len(), 1);
+        let mut reversed = schema.clone();
+        reversed["properties"].as_object_mut().unwrap().sort_keys();
+        factory.validate_arguments(&reversed, &args, &tok).unwrap();
+        factory.create_constraint(&GrammarSpec::JsonSchema {schema,strict:false}).unwrap();
+        assert_eq!(factory.cache.lock().unwrap().len(), 3);
+    }
 
     #[test]
     fn llguidance_json_schema_constrains_and_clones_cleanly() {

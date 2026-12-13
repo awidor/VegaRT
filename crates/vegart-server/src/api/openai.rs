@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use super::policy::{SamplingProfile, ToolPlan};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +25,7 @@ use vegart_runtime::{
 use crate::chat_template::{IMAGE_PLACEHOLDER, NormalizedMessage, expand_rendered_images};
 use crate::grammar::GrammarSpec;
 use crate::output_parser::{
-    OutputDelta, StreamingOutputParser, ToolSchemaIndex, parse_complete_output_with_tools,
+    OutputDelta, StreamingOutputParser, parse_complete_output_with_tools,
 };
 use crate::router::AppState;
 use crate::tokenizer::{Utf8StreamDecoder, VegaTokenizer};
@@ -131,6 +131,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
+    pub(crate) sampling_profile: Option<SamplingProfile>,
+    #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
@@ -164,6 +166,8 @@ pub struct ChatCompletionRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub stable_tools: bool,
     #[serde(default)]
     pub enable_thinking: Option<bool>,
     #[serde(default)]
@@ -358,7 +362,7 @@ pub async fn chat_completions_handler(
         .clone()
         .unwrap_or_else(|| state.engine.model_id().to_string());
 
-    let normalized = match normalize_openai_messages(&req.messages).await {
+    let mut normalized = match normalize_openai_messages(&req.messages).await {
         Ok(m) => m,
         Err(e) => return api_error_response(e),
     };
@@ -379,9 +383,22 @@ pub async fn chat_completions_handler(
         effort_str,
     );
 
-    let effective_tools = filter_tools_for_choice(req.tools.as_deref(), req.tool_choice.as_ref());
-    let tool_schema = Arc::new(ToolSchemaIndex::from_tools(effective_tools.as_deref()));
+    let plan = match ToolPlan::prepare(
+        &state,
+        req.tools,
+        req.tool_choice.as_ref(),
+        req.stable_tools,
+        &mut normalized,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return api_error_response(e),
+    };
+    let effective_tools = plan.tools;
+    let tool_schema = plan.policy;
 
+    if plan.required && !matches!(req.response_format, None | Some(ResponseFormat::Text)) {
+        return api_error_response(VegaError::InvalidRequest("required tools conflict with structured text".into()));
+    }
     let rendered_base = match state.template.render_and_tokenize_with_options(
         &normalized,
         effective_tools.as_deref(),
@@ -401,7 +418,7 @@ pub async fn chat_completions_handler(
 
     let mut sampling = match build_sampling_params(
         req.max_completion_tokens.or(req.max_tokens),
-        req.temperature,
+        req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,
         req.top_k,
         req.min_p,
@@ -533,6 +550,10 @@ pub async fn chat_completions_handler(
                         } else {
                             parser.push(&text_delta)
                         };
+                        if let Some(error) = parser.failure() {
+                            seq_stream.cancel();
+                            break StreamOutcome::Failed(error.to_owned());
+                        }
                         // `ToolCallEnd` sends nothing on this API; drop it so logprobs ride on a
                         // delta that is actually sent.
                         let deltas: Vec<OutputDelta> = deltas
@@ -698,6 +719,13 @@ pub async fn chat_completions_handler(
                 }
             };
 
+            let outcome = match outcome {
+                StreamOutcome::Finished { .. } if !structured_output => match parser.check_finish() {
+                    Ok(()) => outcome,
+                    Err(e) => StreamOutcome::Failed(e.to_string()),
+                },
+                _ => outcome,
+            };
             match outcome {
                 StreamOutcome::Finished {
                     finish_reason,
@@ -839,6 +867,9 @@ pub async fn chat_completions_handler(
     } else {
         let parsed =
             parse_complete_output_with_tools(&raw_text, starts_in_thinking, &tool_schema);
+        if let Err(e) = tool_schema.validate(&parsed) {
+            return api_error_response(e);
+        }
         let content_val = if !parsed.tool_calls.is_empty() && parsed.content.is_empty() {
             serde_json::Value::Null
         } else {
@@ -1489,43 +1520,6 @@ pub(crate) fn resolve_thinking_and_effort(
         (None, Some(eff)) => (true, Some(eff)),
         (None, None) => (false, None),
     }
-}
-
-pub(crate) fn filter_tools_for_choice(
-    tools: Option<&[serde_json::Value]>,
-    tool_choice: Option<&serde_json::Value>,
-) -> Option<Vec<serde_json::Value>> {
-    let tools = tools?;
-    if let Some(tc) = tool_choice {
-        if tc.as_str() == Some("none")
-            || tc.get("type").and_then(|v| v.as_str()) == Some("none")
-        {
-            return None;
-        }
-        // Specific named function selection: filter offered tools to that function if present.
-        let forced_name = tc
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(|n| n.as_str())
-            .or_else(|| tc.get("name").and_then(|n| n.as_str()));
-        if let Some(name) = forced_name {
-            let filtered: Vec<serde_json::Value> = tools
-                .iter()
-                .filter(|t| {
-                    t.get("function")
-                        .and_then(|f| f.get("name"))
-                        .and_then(|n| n.as_str())
-                        .or_else(|| t.get("name").and_then(|n| n.as_str()))
-                        == Some(name)
-                })
-                .cloned()
-                .collect();
-            if !filtered.is_empty() {
-                return Some(filtered);
-            }
-        }
-    }
-    Some(tools.to_vec())
 }
 
 pub(crate) async fn encode_and_expand_images(

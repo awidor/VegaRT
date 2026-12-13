@@ -292,6 +292,7 @@ async fn anthropic_messages_stream_input_json_deltas_that_match_non_streaming() 
             "temperature": 0.0,
             "messages": [{"role": "user", "content": user}],
             "tools": tools_anthropic(),
+            "thinking": {"type":"enabled"},
             "stream": stream
         })
     };
@@ -443,7 +444,7 @@ async fn responses_api_streams_function_call_argument_deltas_that_match_non_stre
 }
 
 #[tokio::test]
-async fn truncated_tool_call_streams_valid_json_and_non_streaming_keeps_text() {
+async fn truncated_tool_call_never_signals_success() {
     let s = spawn_scripted().await;
     let user = "truncate: please update the greeting";
     let full = transcript(false);
@@ -462,19 +463,83 @@ async fn truncated_tool_call_streams_valid_json_and_non_streaming_keeps_text() {
         })
     };
     let body = post(&s.base, "/v1/chat/completions", req(true)).await.text().await.unwrap();
-    let streamed = reassemble_openai(&body);
-    assert_eq!(streamed.finish_reason, "length");
-    assert_eq!(streamed.calls.len(), 1);
-    let args: Value = serde_json::from_str(&streamed.calls[0].2).expect("valid JSON when truncated");
-    assert_eq!(args["path"], "src/greet.rs");
-    assert_eq!(args["old_string"], OLD_CODE);
-    // The cut character's lone first byte decodes to U+FFFD at end of output.
-    let new_prefix = args["new_string"].as_str().unwrap().trim_end_matches('\u{FFFD}');
-    assert!(NEW_CODE.starts_with(new_prefix) && new_prefix.ends_with("Ünïcödé "), "{new_prefix:?}");
+    assert!(body.contains("incomplete tool call"), "{body}");
+    assert!(!body.contains("[DONE]"));
+    assert!(!body.contains("\"finish_reason\":\"tool_calls\""));
+    let whole = reqwest::Client::new().post(format!("{}/v1/chat/completions", s.base))
+        .json(&req(false)).send().await.unwrap();
+    assert!(whole.status().is_server_error());
+    assert!(whole.text().await.unwrap().contains("incomplete tool call"));
+}
 
-    let whole: Value = post(&s.base, "/v1/chat/completions", req(false)).await.json().await.unwrap();
-    assert_eq!(whole["choices"][0]["finish_reason"], "length");
-    let msg = &whole["choices"][0]["message"];
-    assert!(msg.get("tool_calls").is_none());
-    assert!(msg["content"].as_str().unwrap().starts_with("<tool_call>\n<function=edit>"));
+#[tokio::test]
+async fn validation_rejects_bad_tools_and_preserves_history() {
+    let s = spawn_scripted().await;
+    let client = reqwest::Client::new();
+    let endpoint = format!("{}/v1/chat/completions", s.base);
+    for choice in [json!({"type":"function","function":{"name":"missing"}}), json!("mystery")] {
+        let r = client.post(&endpoint).json(&json!({
+            "messages":[{"role":"user","content":"Test"}],
+            "tools":tools_openai(), "tool_choice":choice
+        })).send().await.unwrap();
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
+    }
+    for (user, body, choice) in [
+        ("missing mandatory tool call in the output", "plain answer", "required"),
+        ("wrong tool in the output", "<tool_call><function=bad></function></tool_call>", "auto"),
+        ("missing mandatory arguments", "<tool_call><function=edit></function></tool_call>", "auto"),
+        ("wrong argument type", "<tool_call><function=run><parameter=timeout>oops</parameter></function></tool_call>", "auto"),
+    ] {
+        script(&s, user, false, body);
+        let mut req = json!({"messages":[{"role":"user","content":user}], "temperature":0.0,
+            "tools":tools_openai(),"tool_choice":choice,"max_tokens":150});
+        let r = client.post(&endpoint).json(&req).send().await.unwrap();
+        assert!(r.status().is_server_error(), "{user}: {}", r.text().await.unwrap());
+        req["stream"] = json!(true);
+        let events = client.post(&endpoint).json(&req).send().await.unwrap().text().await.unwrap();
+        assert!(events.contains("\"error\"") && !events.contains("[DONE]"), "{user}: {events}");
+    }
+
+    let path = "/v1/messages/count_tokens";
+    let mut history = json!({"messages":[{"role":"user","content":"hi"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"historic"},
+        {"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"ok"}]},
+        {"role":"user","content":"follow-up"}]});
+    let default: Value = post(&s.base, path, history.clone()).await.json().await.unwrap();
+    history["thinking"] = json!({"type":"disabled"});
+    history["messages"][1]["content"] = json!("ok");
+    let disabled: Value = post(&s.base, path, history).await.json().await.unwrap();
+    assert_eq!(default, disabled);
+}
+
+#[tokio::test]
+async fn named_call_validates_on_all_routes_and_disabled_tools_stay_text() {
+    let s = spawn_scripted().await;
+    let user = "invoke run now with exactly the arguments from this mock fixture";
+    let output = "<tool_call><function=run><parameter=timeout>20</parameter>\n<parameter=command>echo ok</parameter></function></tool_call>";
+    script(&s, user, false, output);
+    let common = json!({"model":"qwen3.8-mock", "temperature":0.0, "max_tokens":160,
+        "stable_tools":true, "sampling_profile":"tools",
+        "messages":[{"role":"user","content":user}]});
+    for (path, tools, choice, done) in [
+        ("/v1/chat/completions", tools_openai(), json!({"type":"function","function":{"name":"run"}}), "[DONE]"),
+        ("/v1/messages", tools_anthropic(), json!({"type":"tool","name":"run"}), "message_stop"),
+        ("/v1/responses", tools_responses(), json!({"type":"function","name":"run"}), "response.completed"),
+    ] {
+        let mut req = common.clone();
+        req["tools"] = tools;
+        req["tool_choice"] = choice;
+        req["input"] = json!(user);
+        req["stream"] = json!(true);
+        let events = post(&s.base, path, req.clone()).await.text().await.unwrap();
+        assert!(events.contains(done) && events.contains("run"), "{path}: {events}");
+        req["stream"] = json!(false);
+        let whole = post(&s.base, path, req).await.text().await.unwrap();
+        assert!(whole.contains("echo ok") && whole.contains("run"));
+    }
+    let mut plain = common;
+    plain["tool_choice"] = json!("none");
+    plain["tools"] = tools_openai();
+    let result: Value = post(&s.base, "/v1/chat/completions", plain).await.json().await.unwrap();
+    assert_eq!(result["choices"][0]["message"]["content"], output);
 }

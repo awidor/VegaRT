@@ -15,6 +15,9 @@ tracing.workspace = true
 vegart-core.workspace = true
 vegart-hip.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 rand.workspace = true
 rand_chacha.workspace = true

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vegart_core::{PrefixAtom, Result, VegaError};
@@ -23,6 +23,34 @@ const L3_BLOCK_HEADER_WITHOUT_HASH_BYTES: usize = 8 + 1 + 4 + 4; // 17 bytes
 const L3_BLOCK_FIXED_HEADER_BYTES: usize = L3_BLOCK_HEADER_WITHOUT_HASH_BYTES + 32; // 49 bytes
 const KV_FORMAT_TAG: &[u8] = b"k8v4+paged_idx_fp32_v3";
 const ASYNC_QUEUE_CAPACITY: usize = 64;
+// A count bound alone can allow many GiB of writes ahead of LRU unlinks.
+const MAX_PENDING_BYTES: u64 = 4 << 30;
+const SPACE_RECHECK: Duration = Duration::from_secs(30);
+
+fn write_reservation(entry: &L3WriteEntry) -> u64 {
+    let manifest = L3_FIXED_HEADER_BYTES + entry.gdn_state.len() + entry.tap_state.len()
+        + entry.kv_blocks.len() * 33;
+    entry.kv_blocks.iter().fold((manifest as u64).next_multiple_of(4096), |bytes, block| {
+        let stages = match block {
+            L3KvBlockInput::ExistingHash { .. } => return bytes,
+            L3KvBlockInput::Raw { data, .. } => &data.stage_bytes,
+            L3KvBlockInput::Shared { stage_bytes, .. } => stage_bytes.as_ref(),
+        };
+        let size = L3_BLOCK_FIXED_HEADER_BYTES + stages[0].len() + stages[1].len();
+        bytes.saturating_add((size as u64).next_multiple_of(4096))
+    })
+}
+
+#[cfg(unix)]
+fn available_bytes(root: &Path) -> std::io::Result<u64> {
+    let fs = rustix::fs::statvfs(root)?;
+    Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn available_bytes(_: &Path) -> std::io::Result<u64> {
+    Ok(u64::MAX)
+}
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -285,6 +313,14 @@ pub struct L3Stats {
     pub dedup_block_hits: u64,
     pub async_flushes_enqueued: u64,
     pub async_flushes_dropped: u64,
+    #[serde(default)]
+    pub async_write_failures: u64,
+    #[serde(default)]
+    pub space_rejections: u64,
+    #[serde(default)]
+    pub reserved_write_bytes: u64,
+    #[serde(default)]
+    pub write_backoff: bool,
     pub evictions: u64,
     pub corrupt_quarantined: u64,
     /// Reads served from a queued write-behind job's RAM copy instead of waiting for the disk.
@@ -426,6 +462,7 @@ pub struct L3NvmeStore {
     deferred_gc_blocks: HashSet<L3BlockHash>,
     /// Total disk bytes of blocks waiting in `deferred_gc_blocks`.
     deferred_gc_bytes: u64,
+    retry_after: Option<Instant>,
     async_tx: Option<Sender<AsyncWriteJob>>,
     async_rx: Receiver<AsyncWriteOutcome>,
     worker_handle: Option<JoinHandle<()>>,
@@ -586,6 +623,7 @@ impl L3NvmeStore {
             pending_job_blocks: HashMap::new(),
             deferred_gc_blocks: HashSet::new(),
             deferred_gc_bytes: 0,
+            retry_after: None,
             async_tx: Some(job_tx),
             async_rx: res_rx,
             worker_handle: Some(worker_handle),
@@ -633,6 +671,7 @@ impl L3NvmeStore {
         s.budget_bytes = self.budget_bytes;
         s.async_reads_inflight = self.reads_in_flight();
         s.async_writes_pending = self.pending_async.len();
+        s.write_backoff = self.in_backoff();
         s
     }
 
@@ -768,7 +807,9 @@ impl L3NvmeStore {
     }
 
     fn apply_put_outcome(&mut self, key: L3Key, result: Result<WrittenManifestMeta>) {
-        self.pending_async.remove(&key);
+        if let Some(entry) = self.pending_async.remove(&key) {
+            self.stats.reserved_write_bytes -= write_reservation(&entry);
+        }
         let pinned_hashes = self.pending_job_blocks.remove(&key).unwrap_or_default();
         match result {
             Ok(meta) => {
@@ -777,6 +818,10 @@ impl L3NvmeStore {
                 self.record_written_manifest(key, meta);
             }
             Err(e) => {
+                self.stats.async_write_failures += 1;
+                if matches!(&e, VegaError::Io(_)) {
+                    self.retry_after = Some(Instant::now() + SPACE_RECHECK);
+                }
                 tracing::warn!(key = %key.to_hex(), error = %e, "async L3 write failed");
             }
         }
@@ -876,6 +921,37 @@ impl L3NvmeStore {
         self.put_async_dedup(key, L3WriteEntry::from(entry))
     }
 
+    fn in_backoff(&self) -> bool {
+        self.retry_after.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Avoid copying GPU data for a write that cannot be queued.
+    pub(crate) fn accepting_writes(&self) -> bool {
+        !self.in_backoff() && self.pending_async.len() < ASYNC_QUEUE_CAPACITY
+            && self.stats.reserved_write_bytes < MAX_PENDING_BYTES
+    }
+
+    fn reserve_space(&mut self, size: u64) -> bool {
+        if self.in_backoff() {
+            self.stats.space_rejections += 1;
+            return false;
+        }
+        let required = self.stats.reserved_write_bytes.saturating_add(size);
+        if required > MAX_PENDING_BYTES && !self.pending_async.is_empty() {
+            return false;
+        }
+        // Exclude privileged blocks. Never count queued unlinks as available space.
+        let margin = (self.budget_bytes / 16).min(1 << 30);
+        let free = available_bytes(&self.root_dir).unwrap_or(0);
+        if free < required.saturating_add(margin) {
+            self.stats.space_rejections += 1;
+            self.retry_after = Some(Instant::now() + SPACE_RECHECK);
+            tracing::warn!(free, required, margin, "pausing L3 writes due to low free space");
+            return false;
+        }
+        true
+    }
+
     /// Enqueue an incremental block-deduplicated checkpoint for non-blocking background persistence.
     ///
     /// Pins every referenced `L3BlockHash` BEFORE sending to the worker thread so concurrent
@@ -895,7 +971,8 @@ impl L3NvmeStore {
                 }
             }
         }
-        if self.pending_async.len() >= ASYNC_QUEUE_CAPACITY {
+        let reservation = write_reservation(&entry);
+        if self.pending_async.len() >= ASYNC_QUEUE_CAPACITY || !self.reserve_space(reservation) {
             self.stats.async_flushes_dropped += 1;
             return false;
         }
@@ -924,6 +1001,7 @@ impl L3NvmeStore {
             *self.pending_block_pins.entry(h).or_insert(0) += 1;
         }
         self.pending_job_blocks.insert(key, pinned_hashes);
+        self.stats.reserved_write_bytes += reservation;
         self.pending_async.insert(key, entry);
         self.stats.async_flushes_enqueued += 1;
         true
@@ -1591,18 +1669,25 @@ fn block_path(root_dir: &Path, bhash: &L3BlockHash) -> PathBuf {
         .join(format!("{hex}.blk"))
 }
 
+fn write_and_sync(f: &mut File, chunks: &[&[u8]]) -> std::io::Result<()> {
+    for chunk in chunks {
+        f.write_all(chunk)?;
+    }
+    f.sync_data()
+}
+
 fn write_file_atomic(final_path: &Path, chunks: &[&[u8]]) -> Result<()> {
     if let Some(parent) = final_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = final_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    {
-        let mut f = File::create(&tmp_path)?;
-        for c in chunks {
-            f.write_all(c)?;
-        }
-        f.sync_data()?;
+    let mut f = File::create_new(&tmp_path)?;
+    let result = write_and_sync(&mut f, chunks);
+    drop(f);
+    if let Err(error) = result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error.into());
     }
     if let Err(rename_err) = fs::rename(&tmp_path, final_path) {
         #[cfg(windows)]
@@ -1635,6 +1720,24 @@ fn write_vgr3_to_disk(
     root_dir: &Path,
     key: L3Key,
     entry: &L3WriteEntry,
+) -> Result<WrittenManifestMeta> {
+    // Only the single writer publishes files. Undo new blobs on a failed
+    // transaction, never delete an existing deduplicated block.
+    let mut created = Vec::new();
+    let result = publish_entry(root_dir, key, entry, &mut created);
+    if result.is_err() {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+    }
+    result
+}
+
+fn publish_entry(
+    root_dir: &Path,
+    key: L3Key,
+    entry: &L3WriteEntry,
+    created: &mut Vec<PathBuf>,
 ) -> Result<WrittenManifestMeta> {
     let mut block_entries: Vec<(L3BlockHash, u64)> = Vec::with_capacity(entry.kv_blocks.len());
     let mut manifest_body = Vec::with_capacity(
@@ -1669,7 +1772,7 @@ fn write_vgr3_to_disk(
                 data: blk,
             } => {
                 let (blk_total_bytes, dedup) =
-                    write_block_dedup(root_dir, bhash, blk.valid_tokens, &blk.stage_bytes)?;
+                    write_block_dedup(root_dir, bhash, blk.valid_tokens, &blk.stage_bytes, created)?;
                 dedup_hits += u64::from(dedup);
                 manifest_body.push(blk.valid_tokens);
                 manifest_body.extend_from_slice(bhash);
@@ -1682,7 +1785,7 @@ fn write_vgr3_to_disk(
                 // Hashed here on the writer thread, never on the engine thread.
                 let bhash = compute_kv_block_hash_parts(*valid_tokens, stage_bytes);
                 let (blk_total_bytes, dedup) =
-                    write_block_dedup(root_dir, &bhash, *valid_tokens, stage_bytes)?;
+                    write_block_dedup(root_dir, &bhash, *valid_tokens, stage_bytes, created)?;
                 dedup_hits += u64::from(dedup);
                 manifest_body.push(*valid_tokens);
                 manifest_body.extend_from_slice(&bhash);
@@ -1726,14 +1829,13 @@ fn write_block_dedup(
     bhash: &L3BlockHash,
     valid_tokens: u8,
     stage_bytes: &[Vec<u8>; 2],
+    created: &mut Vec<PathBuf>,
 ) -> Result<(u64, bool)> {
     let bpath = block_path(root_dir, bhash);
     let blk_total_bytes =
         (L3_BLOCK_FIXED_HEADER_BYTES + stage_bytes[0].len() + stage_bytes[1].len()) as u64;
-    let already_complete = fs::metadata(&bpath)
-        .map(|m| m.len() == blk_total_bytes)
-        .unwrap_or(false);
-    if already_complete {
+    let existing = fs::metadata(&bpath).ok();
+    if existing.as_ref().is_some_and(|m| m.len() == blk_total_bytes) {
         return Ok((blk_total_bytes, true));
     }
     let mut bhdr = Vec::with_capacity(L3_BLOCK_HEADER_WITHOUT_HASH_BYTES);
@@ -1743,6 +1845,9 @@ fn write_block_dedup(
     bhdr.extend_from_slice(&(stage_bytes[1].len() as u32).to_le_bytes());
     debug_assert_eq!(bhdr.len(), L3_BLOCK_HEADER_WITHOUT_HASH_BYTES);
     write_file_atomic(&bpath, &[&bhdr, bhash, &stage_bytes[0], &stage_bytes[1]])?;
+    if existing.is_none() {
+        created.push(bpath);
+    }
     Ok((blk_total_bytes, false))
 }
 
@@ -2129,6 +2234,36 @@ mod tests {
     use vegart_core::TokenId;
 
     use super::*;
+
+    #[test]
+    fn failed_publish_releases_space_and_keeps_shared_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = L3NvmeStore::open(dir.path(), 1 << 20).unwrap();
+        let key = L3Key([3; 32]);
+        let block = L3KvBlockData { valid_tokens: 64, stage_bytes: [vec![2; 48], vec![3; 48]] };
+        let mut entry = L3EntryData {
+            prefix_len: 64, gdn_state: vec![1; 64], tap_state: vec![], kv_blocks: vec![block.clone()],
+        };
+        store.put(L3Key([4; 32]), &entry).unwrap();
+        let mut second = block.clone();
+        second.stage_bytes[0][0] += 1;
+        entry.kv_blocks.push(second.clone());
+        entry.prefix_len = 128;
+        fs::create_dir_all(manifest_path(dir.path(), &key)).unwrap();
+        assert!(store.put_async_dedup(key, L3WriteEntry::from(&entry)));
+        assert!(store.stats().reserved_write_bytes > 0);
+        store.flush_pending();
+        assert_eq!(store.stats().reserved_write_bytes, 0);
+        assert_eq!(store.stats().async_write_failures, 1);
+        assert!(store.stats().write_backoff);
+        assert!(block_path(dir.path(), &compute_kv_block_hash(&block)).is_file());
+        assert!(!block_path(dir.path(), &compute_kv_block_hash(&second)).exists());
+        assert!(!store.put_async_dedup(key, L3WriteEntry::from(&entry)));
+        store.retry_after = None;
+        assert!(!store.reserve_space(u64::MAX));
+        assert!(store.stats().write_backoff);
+        assert_eq!(store.stats().space_rejections, 2);
+    }
 
     #[test]
     fn l3_vgr3_survives_restart_deduplicates_blocks_and_rejects_corruption() {

@@ -116,6 +116,7 @@ pub struct RenderedPrompt {
 #[derive(Clone, Debug)]
 pub struct ChatTemplateEngine {
     template_source: String,
+    env: Environment<'static>,
 }
 
 impl Default for ChatTemplateEngine {
@@ -126,18 +127,17 @@ impl Default for ChatTemplateEngine {
 
 impl ChatTemplateEngine {
     pub fn qwen_default() -> Self {
-        Self {
-            template_source: DEFAULT_QWEN_CHAT_TEMPLATE.to_string(),
-        }
+        Self::from_source(DEFAULT_QWEN_CHAT_TEMPLATE).expect("built-in ChatML template")
     }
 
     pub fn from_source(source: impl Into<String>) -> Result<Self> {
         let src = source.into();
         let mut env = build_pycompat_env();
-        env.add_template("chat", &src)
+        env.add_template_owned("chat", src.clone())
             .map_err(|e| VegaError::Template(format!("invalid Jinja2 chat template: {e}")))?;
         Ok(Self {
             template_source: src,
+            env,
         })
     }
 
@@ -158,10 +158,7 @@ impl ChatTemplateEngine {
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
     ) -> Result<String> {
-        let mut env = build_pycompat_env();
-        env.add_template("chat", &self.template_source)
-            .map_err(|e| VegaError::Template(e.to_string()))?;
-        let tmpl = env
+        let tmpl = self.env
             .get_template("chat")
             .map_err(|e| VegaError::Template(e.to_string()))?;
         match reasoning_effort {

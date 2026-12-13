@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::sync::Arc;
+use super::policy::{SamplingProfile, ToolPlan};
 use std::time::Duration;
 
 use axum::Json;
@@ -17,11 +17,11 @@ use vegart_runtime::{FinishReason, InferenceRequest, SequenceEvent, SequenceStre
 
 use crate::api::openai::{
     alloc_req_id, build_sampling_params, decode_strict_image_data_url, encode_and_expand_images,
-    filter_tools_for_choice, resolve_image_url,
+    resolve_image_url,
 };
 use crate::chat_template::{IMAGE_PLACEHOLDER, NormalizedMessage};
 use crate::output_parser::{
-    OutputDelta, StreamingOutputParser, ToolSchemaIndex, parse_complete_output_with_tools,
+    OutputDelta, StreamingOutputParser, parse_complete_output_with_tools,
 };
 use crate::router::AppState;
 use crate::tokenizer::Utf8StreamDecoder;
@@ -79,6 +79,11 @@ pub enum AnthropicInputBlock {
         #[serde(default)]
         is_error: Option<bool>,
     },
+    // Historical thought blocks are never user instructions or a request to enable thinking.
+    #[serde(rename = "thinking")]
+    Thinking { thinking: String },
+    #[serde(rename = "redacted_thinking")]
+    RedactedThinking { data: String },
     #[serde(rename = "tool_use")]
     ToolUse {
         #[serde(default)]
@@ -126,7 +131,11 @@ pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
     #[serde(default)]
+    pub stable_tools: bool,
+    #[serde(default)]
     pub temperature: Option<f32>,
+    #[serde(default)]
+    pub(crate) sampling_profile: Option<SamplingProfile>,
     #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
@@ -150,6 +159,8 @@ pub struct AnthropicCountTokensRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub stable_tools: bool,
     #[serde(default)]
     pub thinking: Option<AnthropicThinking>,
 }
@@ -183,17 +194,29 @@ pub async fn messages_handler(
         .clone()
         .unwrap_or_else(|| state.engine.model_id().to_string());
 
-    let normalized = match normalize_anthropic_messages(req.system.as_ref(), &req.messages).await {
+    let mut normalized = match normalize_anthropic_messages(req.system.as_ref(), &req.messages).await {
         Ok(m) => m,
         Err(e) => return anthropic_error_response(e),
     };
 
-    let enable_thinking = resolve_anthropic_thinking(req.thinking.as_ref());
+    let enable_thinking = match resolve_anthropic_thinking(req.thinking.as_ref()) {
+        Ok(enabled) => enabled,
+        Err(e) => return anthropic_error_response(e),
+    };
 
     let converted_tools = convert_anthropic_tools(req.tools.as_deref());
-    let effective_tools =
-        filter_tools_for_choice(converted_tools.as_deref(), req.tool_choice.as_ref());
-    let tool_schema = Arc::new(ToolSchemaIndex::from_tools(effective_tools.as_deref()));
+    let plan = match ToolPlan::prepare(
+        &state,
+        converted_tools,
+        req.tool_choice.as_ref(),
+        req.stable_tools,
+        &mut normalized,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return anthropic_error_response(e),
+    };
+    let effective_tools = plan.tools;
+    let tool_schema = plan.policy;
 
     let rendered = match state.template.render_and_tokenize(
         &normalized,
@@ -213,7 +236,7 @@ pub async fn messages_handler(
 
     let sampling = match build_sampling_params(
         Some(req.max_tokens),
-        req.temperature,
+        req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,
         req.top_k,
         None,
@@ -342,6 +365,10 @@ pub async fn messages_handler(
                                     break;
                                 }
                             }
+                            if let Some(error) = parser.failure() {
+                                seq_stream.cancel();
+                                break AnthStreamOutcome::Failed { err_type: "api_error", message: error.to_owned() };
+                            }
                             if sse_tx.is_closed() {
                                 seq_stream.cancel();
                                 break AnthStreamOutcome::Disconnected;
@@ -445,6 +472,13 @@ pub async fn messages_handler(
                 }
             };
 
+            let outcome = match outcome {
+                AnthStreamOutcome::Finished { .. } => match parser.check_finish() {
+                    Ok(()) => outcome,
+                    Err(e) => AnthStreamOutcome::Failed { err_type: "api_error", message: e.to_string() },
+                },
+                _ => outcome,
+            };
             match outcome {
                 AnthStreamOutcome::Finished {
                     stop_reason,
@@ -591,6 +625,9 @@ pub async fn messages_handler(
     };
 
     let parsed = parse_complete_output_with_tools(&raw_text, starts_in_thinking, &tool_schema);
+    if let Err(e) = tool_schema.validate(&parsed) {
+        return anthropic_error_response(e);
+    }
     let mut content_blocks = Vec::new();
     if let Some(thinking) = parsed.reasoning_content {
         content_blocks.push(serde_json::json!({
@@ -652,16 +689,28 @@ pub async fn count_tokens_handler(
     };
     let _ = &req.model;
 
-    let normalized = match normalize_anthropic_messages(req.system.as_ref(), &req.messages).await {
+    let mut normalized = match normalize_anthropic_messages(req.system.as_ref(), &req.messages).await {
         Ok(m) => m,
         Err(e) => return anthropic_error_response(e),
     };
 
-    let enable_thinking = resolve_anthropic_thinking(req.thinking.as_ref());
+    let enable_thinking = match resolve_anthropic_thinking(req.thinking.as_ref()) {
+        Ok(enabled) => enabled,
+        Err(e) => return anthropic_error_response(e),
+    };
 
     let converted_tools = convert_anthropic_tools(req.tools.as_deref());
-    let effective_tools =
-        filter_tools_for_choice(converted_tools.as_deref(), req.tool_choice.as_ref());
+    let plan = match ToolPlan::prepare(
+        &state,
+        converted_tools,
+        req.tool_choice.as_ref(),
+        req.stable_tools,
+        &mut normalized,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return anthropic_error_response(e),
+    };
+    let effective_tools = plan.tools;
 
     let rendered = match state.template.render_and_tokenize(
         &normalized,
@@ -697,10 +746,11 @@ pub async fn count_tokens_handler(
         .into_response()
 }
 
-fn resolve_anthropic_thinking(thinking: Option<&AnthropicThinking>) -> bool {
-    match thinking {
-        Some(t) => !t.kind.eq_ignore_ascii_case("disabled"),
-        None => true,
+fn resolve_anthropic_thinking(thinking: Option<&AnthropicThinking>) -> vegart_core::Result<bool> {
+    match thinking.map(|t| t.kind.to_ascii_lowercase()).as_deref() {
+        None | Some("disabled") => Ok(false),
+        Some("enabled" | "adaptive") => Ok(true),
+        _ => Err(VegaError::InvalidRequest("unsupported thinking type".into())),
     }
 }
 
@@ -828,6 +878,11 @@ async fn normalize_anthropic_messages(
                                 body
                             };
                             tool_results.push((tool_use_id.clone(), formatted, tr_images));
+                        }
+                        AnthropicInputBlock::Thinking { .. } | AnthropicInputBlock::RedactedThinking { .. } => {
+                            if m.role != "assistant" {
+                                return Err(VegaError::InvalidRequest("thinking blocks require the assistant role".into()));
+                            }
                         }
                         AnthropicInputBlock::ToolUse { id, name, input } => {
                             let mut obj = serde_json::json!({

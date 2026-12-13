@@ -1,5 +1,5 @@
 use std::convert::Infallible;
-use std::sync::Arc;
+use super::policy::{SamplingProfile, ToolPlan};
 use std::time::Duration;
 
 use axum::Json;
@@ -17,12 +17,12 @@ use vegart_runtime::{FinishReason, InferenceRequest, SequenceEvent};
 
 use crate::api::openai::{
     StopParam, alloc_req_id, api_error_response, build_sampling_params, encode_and_expand_images,
-    filter_tools_for_choice, resolve_image_url, resolve_thinking_and_effort, unix_timestamp_secs,
+    resolve_image_url, resolve_thinking_and_effort, unix_timestamp_secs,
 };
 use crate::chat_template::{IMAGE_PLACEHOLDER, NormalizedMessage};
 use crate::grammar::GrammarSpec;
 use crate::output_parser::{
-    OutputDelta, ParsedToolCall, StreamingOutputParser, ToolSchemaIndex,
+    OutputDelta, ParsedToolCall, StreamingOutputParser,
     parse_complete_output_with_tools,
 };
 use crate::router::AppState;
@@ -57,6 +57,8 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
+    pub(crate) sampling_profile: Option<SamplingProfile>,
+    #[serde(default)]
     pub top_p: Option<f32>,
     #[serde(default)]
     pub top_k: Option<usize>,
@@ -74,6 +76,8 @@ pub struct ResponsesRequest {
     pub tools: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub tool_choice: Option<serde_json::Value>,
+    #[serde(default)]
+    pub stable_tools: bool,
     #[serde(default)]
     pub text: Option<serde_json::Value>,
     #[serde(default)]
@@ -95,7 +99,7 @@ pub async fn responses_handler(
         .clone()
         .unwrap_or_else(|| state.engine.model_id().to_string());
 
-    let normalized = match normalize_responses_input(req.instructions.as_deref(), &req.input).await {
+    let mut normalized = match normalize_responses_input(req.instructions.as_deref(), &req.input).await {
         Ok(m) => m,
         Err(e) => return api_error_response(e),
     };
@@ -106,15 +110,28 @@ pub async fn responses_handler(
     );
 
     let converted_tools = convert_responses_tools(req.tools.as_deref());
-    let effective_tools =
-        filter_tools_for_choice(converted_tools.as_deref(), req.tool_choice.as_ref());
-    let tool_schema = Arc::new(ToolSchemaIndex::from_tools(effective_tools.as_deref()));
+    let plan = match ToolPlan::prepare(
+        &state,
+        converted_tools,
+        req.tool_choice.as_ref(),
+        req.stable_tools,
+        &mut normalized,
+    ) {
+        Ok(plan) => plan,
+        Err(e) => return api_error_response(e),
+    };
+    let effective_tools = plan.tools;
+    let tool_schema = plan.policy;
 
     let grammar = match parse_responses_text_grammar(req.text.as_ref(), &state) {
         Ok(g) => g,
         Err(e) => return api_error_response(e),
     };
 
+    let structured = grammar.is_some();
+    if structured && (plan.required || req.stop.is_some()) {
+        return api_error_response(VegaError::InvalidRequest("required tools or stop conflict with structured text".into()));
+    }
     let rendered = match state.template.render_and_tokenize_with_options(
         &normalized,
         effective_tools.as_deref(),
@@ -136,7 +153,7 @@ pub async fn responses_handler(
     let stop_vecs = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let sampling = match build_sampling_params(
         max_tokens,
-        req.temperature,
+        req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,
         req.top_k,
         None,
@@ -269,7 +286,12 @@ pub async fn responses_handler(
                             }
                         };
                         if !delta.is_empty() {
-                            for d in parser.push(&delta) {
+                            let deltas = if structured {
+                                vec![OutputDelta::Content(delta)]
+                            } else {
+                                parser.push(&delta)
+                            };
+                            for d in deltas {
                                 if !emit_responses_delta(
                                     &sse_tx,
                                     &msg_item_id,
@@ -285,6 +307,12 @@ pub async fn responses_handler(
                                     return;
                                 }
                             }
+                        }
+                        if let Some(error) = parser.failure() {
+                            seq_stream.cancel();
+                            let ev = serde_json::json!({"type":"error","code":"invalid_tool_call","message":error});
+                            let _ = sse_tx.send(Ok(Event::default().event("error").data(ev.to_string()))).await;
+                            return;
                         }
                         if hit_stop {
                             for d in parser.finish() {
@@ -334,7 +362,12 @@ pub async fn responses_handler(
                     } => {
                         if let Ok(rem) = decoder.flush(&tokenizer) {
                             if !rem.is_empty() {
-                                for d in parser.push(&rem) {
+                                let deltas = if structured {
+                                    vec![OutputDelta::Content(rem)]
+                                } else {
+                                    parser.push(&rem)
+                                };
+                                for d in deltas {
                                     let _ = emit_responses_delta(
                                         &sse_tx,
                                         &msg_item_id,
@@ -381,6 +414,11 @@ pub async fn responses_handler(
                 }
             }
 
+            if let Err(e) = parser.check_finish() {
+                let error = serde_json::json!({"type":"error","code":"invalid_tool_call","message":e.to_string()});
+                let _ = sse_tx.send(Ok(Event::default().event("error").data(error.to_string()))).await;
+                return;
+            }
             if started_text_item {
                 let _ = sse_tx
                     .send(Ok(Event::default().event("response.output_text.done").data(
@@ -504,7 +542,14 @@ pub async fn responses_handler(
         ));
     };
 
-    let parsed = parse_complete_output_with_tools(&raw_text, starts_in_thinking, &tool_schema);
+    let parsed = if structured {
+        crate::output_parser::ParsedOutput { content: raw_text, ..Default::default() }
+    } else {
+        parse_complete_output_with_tools(&raw_text, starts_in_thinking, &tool_schema)
+    };
+    if let Err(e) = tool_schema.validate(&parsed) {
+        return api_error_response(e);
+    }
     let body = build_responses_json(
         &resp_id,
         &msg_item_id,

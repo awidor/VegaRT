@@ -27,13 +27,17 @@ Default split is `layer_split = 25` (GPU 0: layers `0..24`, GPU 1: layers `25..4
 
 ## Subsystems
 
+### Request preparation
+
+The server compiles the template once. Each tokenizer factory keeps up to eight pristine grammar matchers for specs up to 32 KiB. Cache keys preserve property order and strictness. Each generation or tool validation gets its own parser state. Streaming clients receive an error instead of a terminal success if a call fails validation.
+
 ### Prefix Cache & 3-Tier HiCache (`crates/vegart-cache`)
 
 - **L1 VRAM (`PagedKvPool`):** Manages 64-token blocks (16 pages of `page_size = 4`) holding `K`, `V`, and paged `idx_pooled` together. Radix edges share ref-counted `BlockId`s via Copy-on-Write; forks copy only a partial trailing block (`<= 63` tokens). When full, eviction refills a batched free reserve (`l1_free_reserve_blocks = 64`) in one pass.
 - **Idle-slot state parking (`park_idle_slots = true`):** Finished slots stay parked at their generation tip, and idle slots receive device-to-device copies of a prompt's final `MessageBoundary` checkpoint (`113 MiB`) during prefill so the next turn resumes directly on GPU.
 - **Radix tree & checkpoints:** Keys on token spans and `ImageSpanKey { offset, blake3_hash }`. Captures FP32 GDN/PLE state and DFlash2 taps asynchronously at message boundaries, automatic fork points, 2,048-token intervals, and request ends.
 - **L2 Host RAM (`l2_ram.rs`):** Budget-derived pinned pools for GDN snapshots, DFlash2 tap rings, spilled KV blocks, and preempted sequences, with tiered LRU eviction (`PeriodicGrid < MessageBoundary = RequestEnd < ForkPoint < Preempted`) that preserves slot-parked checkpoints.
-- **L3 NVMe (`l3_nvme.rs`):** Content-addressed (`blake3`) `VGR3` manifests referencing immutable deduplicated KV blocks with pinned async write-behind flushing and clean shutdown drain. Restores run asynchronously on a background reader thread (`cache.async_l3_restore = true`) while decoders keep stepping, skipping blocks already in L1/L2.
+- **L3 NVMe (`l3_nvme.rs`):** Content-addressed (`blake3`) `VGR3` manifests referencing immutable deduplicated KV blocks with pinned async write-behind flushing and clean shutdown drain. The async queue accounts for pending bytes, checks unprivileged filesystem space on Unix and pauses writes for 30 seconds after low space or I/O errors. Failed writes discard temporary files and newly created blocks. Unused periodic checkpoints can expire in RAM. The monitor, status and metrics expose write pressure and failures. Restores run asynchronously on a background reader thread (`cache.async_l3_restore = true`) while decoders keep stepping, skipping blocks already in L1/L2.
 
 ### Runtime, Scheduling & Speculative Decoding (`crates/vegart-runtime`, `crates/vegart-hip`)
 

@@ -934,14 +934,15 @@ async fn multimodal_vision_models_props_slots_count_tokens_and_responses_api() {
         .status();
     assert_eq!(empty_allow_status, reqwest::StatusCode::BAD_REQUEST);
 
-    let st_json: serde_json::Value = client
-        .get(format!("{base}/v1/status"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    // Token delivery can precede the scheduler's reap and status publication.
+    let st_json = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let status: serde_json::Value = client.get(format!("{base}/v1/status"))
+                .send().await.unwrap().json().await.unwrap();
+            if status["activity"]["in_flight"].as_u64() == Some(0) { break status; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }).await.expect("engine did not release all requests");
     assert_eq!(st_json["activity"]["in_flight"].as_u64(), Some(0));
     assert!(st_json["activity"]["requests"].as_u64().unwrap_or(0) >= 1);
 

@@ -767,6 +767,10 @@ function renderAdvanced(s) {
     cacheRow('L3 entries / unique blocks', fInt(l3.entries) + ' / ' + fInt(l3.unique_blocks));
     cacheRow('L3 dedup block hits', fInt(l3.dedup_block_hits));
     cacheRow('L3 flushes enqueued / dropped', fInt(l3.async_flushes_enqueued) + ' / ' + fInt(l3.async_flushes_dropped));
+    cacheRow('L3 write state', l3.write_backoff ? 'Paused (I/O or free space)' : 'Ready');
+    cacheRow('L3 write failures / space rejections', fInt(l3.async_write_failures) + ' / ' + fInt(l3.space_rejections));
+    cacheRow('L3 write reservation', fBytes(l3.reserved_write_bytes));
+    cacheRow('L3 unused snapshots skipped', fInt(c.l3_cold_evictions_skipped));
     cacheRow('L3 evictions', fInt(l3.evictions));
     cacheRow('L3 corrupt quarantined', fInt(l3.corrupt_quarantined));
   }

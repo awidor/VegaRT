@@ -221,6 +221,8 @@ pub struct HiCacheStats {
     pub l1_pool: PoolStats,
     pub l2_ram: L2RamStats,
     pub l3_nvme: Option<L3Stats>,
+    #[serde(default)]
+    pub l3_cold_evictions_skipped: u64,
     pub radix_nodes: usize,
     pub radix_checkpoints: usize,
     pub prefix_queries: u64,
@@ -1167,7 +1169,7 @@ impl HiCache {
         let mut l3_already_present_key: Option<L3Key> = None;
         let mut newly_hashed_full_blocks: Vec<(BlockId, L3BlockHash)> = Vec::new();
         let write_through = persist_to_l3 && self.cfg.write_through_l3;
-        let l3_payload = if let Some(l3) = self.l3.as_mut().filter(|_| write_through) {
+        let l3_payload = if let Some(l3) = self.l3.as_mut().filter(|l3| write_through && l3.accepting_writes()) {
             let key = L3Key::compute(
                 &self.cfg.model_id,
                 &self.cfg.layout_fingerprint,
@@ -1947,7 +1949,18 @@ impl HiCache {
         let Some(cp) = node.checkpoint.as_ref() else {
             return Ok(());
         };
+        // Insertion counts as the first hit. Avoid flushing unused periodic
+        // checkpoints and resurrecting already evicted, never revisited L3 entries.
+        if node.hit_count <= 1 && !cp.is_fork_point
+            && (cp.priority == CheckpointKind::PeriodicGrid
+                || cp.l3_key.is_some_and(|key| !l3_ref.contains(&key))) {
+            self.stats.l3_cold_evictions_skipped += 1;
+            return Ok(());
+        }
         // Re-check whether `l3_key` is actually still indexed on disk (L3 budget eviction could have dropped it!)
+        if !l3_ref.accepting_writes() {
+            return Ok(());
+        }
         if let Some(existing_key) = cp.l3_key {
             if l3_ref.contains(&existing_key) {
                 return Ok(());
