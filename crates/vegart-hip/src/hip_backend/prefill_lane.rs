@@ -41,7 +41,7 @@ use super::{
     upload_step_meta_via,
 };
 use crate::backend::{
-    DecodeSeqOutput, PipelinedPrefillHandle, PrefillCheckpointCapture, PrefillSliceTiming,
+    DecodeSeqOutput, LaneTimeline, LaneWork, PipelinedPrefillHandle, PrefillCheckpointCapture, PrefillSliceTiming,
     PrefillStepOutput, SeqExecutionSlice,
 };
 use crate::ffi::{
@@ -79,8 +79,19 @@ pub(super) fn idle_prefill_lane_enabled() -> bool {
 struct IdleLaneTiming {
     started: Instant,
     slice: PrefillSliceTiming,
+    timeline: LaneTimeline,
     /// Every micro-chunk's Stage 0 / Stage 1 time and gap was read back.
     complete: bool,
+}
+
+impl IdleLaneTiming {
+    fn elapsed_ms(&self) -> f64 {
+        self.started.elapsed().as_secs_f64() * 1e3
+    }
+
+    fn span(&mut self, work: LaneWork, start: f64) {
+        self.timeline.spans.push((work, start, self.elapsed_ms()));
+    }
 }
 
 /// Host bookkeeping of the in-flight step-able pipelined prefill.
@@ -104,6 +115,8 @@ pub(super) struct HipPrefillLane {
     s0_cp_queued: [Option<usize>; 2],
     /// Micro-chunk whose Stage 1 checkpoint half is queued into `cp1`.
     s1_cp_queued: Option<usize>,
+    /// May issue the next GPU 1 forward before assembling the previous host checkpoint.
+    overlap_cp: bool,
     /// Stage 0 halves awaiting their Stage 1 halves, FIFO by micro-chunk.
     pending_cp: VecDeque<(usize, PipeCpHalf)>,
     checkpoints: Vec<PrefillCheckpointCapture>,
@@ -368,7 +381,8 @@ impl HipStageBackend {
             )));
         }
         let total = p.tokens.len();
-        let policy = PipeTuning::from_env().apply(
+        let tuning = PipeTuning::from_env();
+        let policy = tuning.apply(
             PipeChunkPolicy::production(total, self.max_batch_tokens),
             self.max_batch_tokens,
         );
@@ -446,6 +460,10 @@ impl HipStageBackend {
                 chunks: plan.ranges.len(),
                 ..PrefillSliceTiming::default()
             },
+            timeline: LaneTimeline {
+                spans: Vec::with_capacity(plan.ranges.len() + 2 * p.checkpoint_lengths.len()),
+                ..LaneTimeline::default()
+            },
             complete: true,
         });
         let mut lane = HipPrefillLane {
@@ -464,6 +482,7 @@ impl HipStageBackend {
             ple_ready: None,
             s0_cp_queued: [None, None],
             s1_cp_queued: None,
+            overlap_cp: idle && !tuning.serial_cp,
             pending_cp: VecDeque::new(),
             checkpoints: Vec::new(),
             s1_unchecked: None,
@@ -795,6 +814,7 @@ impl HipStageBackend {
         let cp_len = lane.cp_at[k].ok_or_else(|| {
             VegaError::Internal(format!("micro-chunk {k} has no checkpoint to collect"))
         })?;
+        let started = lane.timing.as_ref().map(IdleLaneTiming::elapsed_ms);
         wait_if(&mut bufs.cp0_pending[bank], &bufs.cp0_done[bank])?;
         let l0 = CpStageLayout::of(&st.stage0, StageId::Stage0);
         let half = build_stage0_cp_half(
@@ -811,6 +831,9 @@ impl HipStageBackend {
         );
         lane.s0_cp_queued[bank] = None;
         lane.pending_cp.push_back((k, half));
+        if let (Some(t), Some(start)) = (&mut lane.timing, started) {
+            t.span(LaneWork::Checkpoint, start);
+        }
         Ok(())
     }
 
@@ -861,8 +884,8 @@ impl HipStageBackend {
         Ok(())
     }
 
-    /// Retire the last launched Stage 1 micro-chunk: wait for it, check its mailbox, account it,
-    /// and complete every checkpoint whose Stage 1 half it produced.
+    /// The mailbox must always be checked before submitting the next forward.
+    /// Only assembly from the private cp1 host buffer can be deferred.
     fn lane_retire_stage1(
         &self,
         st: &mut HipState,
@@ -872,7 +895,18 @@ impl HipStageBackend {
         let Some((c, len)) = lane.s1_unchecked.take() else {
             return Ok(());
         };
+        let wait_start = lane.timing.as_ref().map(IdleLaneTiming::elapsed_ms);
         bufs.mbox1_done[c & 1].sync()?;
+        if let (Some(t), Some(start)) = (&mut lane.timing, wait_start) {
+            if c + 1 < t.slice.chunks {
+                let work = if c + 2 == t.slice.chunks {
+                    LaneWork::PenultimateWait
+                } else {
+                    LaneWork::EarlierWait
+                };
+                t.span(work, start);
+            }
+        }
         let off = (c & 1) * 4;
         let m = &bufs.mbox1.as_slice()[off..off + 4];
         let mbox1 = u32::from_le_bytes([m[0], m[1], m[2], m[3]]);
@@ -888,6 +922,19 @@ impl HipStageBackend {
         self.live_prefill_sweeps.fetch_add(1, Ordering::Relaxed);
         self.live_prefill_tokens
             .fetch_add(len as u64, Ordering::Relaxed);
+        if lane.overlap_cp && c + 1 < lane.ranges.len() {
+            return Ok(());
+        }
+        self.lane_collect_s1_cp(st, lane, bufs, c)
+    }
+
+    fn lane_collect_s1_cp(
+        &self,
+        st: &HipState,
+        lane: &mut HipPrefillLane,
+        bufs: &mut PrefillLaneBuffers,
+        c: usize,
+    ) -> Result<()> {
         while lane.pending_cp.front().is_some_and(|(pc, _)| *pc <= c) {
             let (pc, half) = lane.pending_cp.pop_front().expect("checked front");
             if lane.s1_cp_queued != Some(pc) {
@@ -895,6 +942,7 @@ impl HipStageBackend {
                     "prefill checkpoint of micro-chunk {pc} has no queued Stage 1 half"
                 )));
             }
+            let started = lane.timing.as_ref().map(IdleLaneTiming::elapsed_ms);
             wait_if(&mut bufs.cp1_pending, &bufs.cp1_done)?;
             let l0 = CpStageLayout::of(&st.stage0, StageId::Stage0);
             let l1 = CpStageLayout::of(&st.stage1, StageId::Stage1);
@@ -908,6 +956,12 @@ impl HipStageBackend {
             );
             lane.s1_cp_queued = None;
             lane.checkpoints.push(cp);
+            if let (Some(t), Some(start)) = (&mut lane.timing, started) {
+                t.span(LaneWork::Checkpoint, start);
+                if lane.overlap_cp && c + 1 < t.slice.chunks {
+                    t.timeline.deferred += 1;
+                }
+            }
         }
         Ok(())
     }
@@ -948,6 +1002,11 @@ impl HipStageBackend {
         let ctx0_ptr: *const c_void = (&st.stage0.ctx as *const VegaStageContext).cast();
         let timed = lane.timing.is_some();
         if let Some(tel) = st.decode_telemetry.as_mut().filter(|_| timed) {
+            if k == 0 {
+                if let Some(t) = &mut lane.timing {
+                    t.timeline.setup_ms = t.elapsed_ms();
+                }
+            }
             tel.pf_s0[k % PF_EVENT_BANKS][0].record(&st.stage0.compute_stream)?;
         }
         // SAFETY: Valid Stage 0 context; every pointer in `params0` targets fixed device buffers.
@@ -1038,8 +1097,8 @@ impl HipStageBackend {
         let n_embd = st.stage0.ctx.n_embd as usize;
         let bank = k & 1;
 
-        // 1. `S1[k - 1]` done: mailbox, live counters, and its checkpoints' Stage 1 halves, all
-        //    before `S1[k]` moves the slot's Stage 1 state.
+        // 1. Check the previous mailbox before advancing the slot. Its checkpoint
+        //    D2H is already in the same stream ahead of every subsequent forward.
         self.lane_retire_stage1(st, lane, bufs)?;
         // 2. Deferred decode Stage 1 rollbacks run FIFO ahead of the prefill micro-chunk.
         Self::flush_pending_stage1_rollbacks(st, false)?;
@@ -1108,6 +1167,11 @@ impl HipStageBackend {
         let ctx1_ptr: *const c_void = (&st.stage1.ctx as *const VegaStageContext).cast();
         let timed = lane.timing.is_some();
         if let Some(tel) = st.decode_telemetry.as_mut().filter(|_| timed) {
+            if is_last {
+                if let Some(t) = &mut lane.timing {
+                    t.timeline.final_submit_ms = t.elapsed_ms();
+                }
+            }
             tel.pf_s1[k % PF_EVENT_BANKS][0].record(&st.stage1.compute_stream)?;
         }
         // SAFETY: Valid Stage 1 context; every pointer in `params1` targets fixed device buffers.
@@ -1172,6 +1236,13 @@ impl HipStageBackend {
         bufs.mbox1_done[bank].record(&st.stage1.compute_stream)?;
         lane.s1_unchecked = Some((k, mc_len));
 
+        // The next forward uses device memory and the link/metadata banks, never
+        // cp1. Read the prior host half only after its D2H event, and consume
+        // it before queuing any new snapshot into this single pinned bank.
+        if lane.overlap_cp && k > 0 {
+            self.lane_collect_s1_cp(st, lane, bufs, k - 1)?;
+        }
+
         // 6. Stage 1's checkpoint half (and park copy) behind `S1[k]`, before `S1[k + 1]`.
         if let Some(cp_len) = lane.cp_at[k] {
             self.lane_queue_s1_cp(st, lane, bufs, k, cp_len)?;
@@ -1213,6 +1284,7 @@ impl HipStageBackend {
             if let Some(tel) = st.decode_telemetry.as_mut() {
                 t.slice.wall_ms = t.started.elapsed().as_secs_f64() * 1e3;
                 tel.timings.prefill.record_slice(&t.slice);
+                tel.timings.prefill.idle_drain.record(&t.slice, &t.timeline);
             }
         }
         Ok(PrefillStepOutput {

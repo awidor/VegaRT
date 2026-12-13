@@ -275,9 +275,10 @@ pub fn plan_coalesced_sweeps<K: PartialEq>(
 /// policies without reloading weights. Unset (production) means no overrides.
 ///
 /// File format: one `key=value` per line; `#` starts a comment. Keys: `pipe_mb`, `pipe_tail`,
-/// `pipe_head` (tokens; `0` clears).
+/// `pipe_head` (tokens; `0` clears), `pipe_serial_cp=1` (baseline host checkpoint order).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PipeTuning {
+    pub serial_cp: bool,
     pub mb: Option<usize>,
     pub tail: Option<usize>,
     pub head: Option<usize>,
@@ -296,6 +297,7 @@ impl PipeTuning {
             };
             let val = (n > 0).then_some(n);
             match k.trim() {
+                "pipe_serial_cp" => out.serial_cp = n == 1,
                 "pipe_mb" => out.mb = val,
                 "pipe_tail" => out.tail = val,
                 "pipe_head" => out.head = val,
@@ -526,9 +528,11 @@ mod tests {
     #[test]
     fn tuning_file_parses_overrides_and_clamps_mb() {
         let t = PipeTuning::parse("# staging\npipe_mb = 256\npipe_tail=128 # drain\npipe_head=0\nbogus=1\n");
-        assert_eq!(t, PipeTuning { mb: Some(256), tail: Some(128), head: None });
+        assert_eq!(t, PipeTuning { mb: Some(256), tail: Some(128), head: None, serial_cp: false });
         let base = PipeChunkPolicy::production(5000, 2048);
         assert_eq!(t.apply(base, 2048), PipeChunkPolicy { mb: 256, tail: Some(128), head: Some(256) });
+        assert!(PipeTuning::parse("pipe_serial_cp=1").serial_cp);
+        assert!(!PipeTuning::parse("pipe_serial_cp=0").serial_cp);
         let too_big = PipeTuning { mb: Some(4096), ..PipeTuning::default() };
         assert_eq!(too_big.apply(base, 2048).mb, base.mb);
     }

@@ -230,6 +230,81 @@ pub struct PrefillChunkTimings {
     pub s1_gap: TimingBucket,
 }
 
+/// Breakdown of the idle text lane only. All fields are sums over the same
+/// completed slices. Stage 0's end is estimated on the host clock from the
+/// first submission and the GPU's *own* event intervals. We never subtract
+/// timestamps from different GPUs or add a device synchronization for timing.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PrefillDrainTimings {
+    pub slices: u64,
+    pub residual_ms: f64,
+    pub setup_ms: f64,
+    pub earlier_wait_ms: f64,
+    pub penultimate_wait_ms: f64,
+    pub checkpoint_ms: f64,
+    pub handoff_ms: f64,
+    /// Signed to preserve clock skew and submission latency in the accounting.
+    pub finish_ms: f64,
+    /// Host checkpoint work across the whole slice (including hidden work).
+    /// Diagnostic only, *not* another component of residual_ms.
+    pub checkpoint_total_ms: f64,
+    pub deferred_checkpoints: u64,
+}
+
+#[cfg(any(feature = "hip", test))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LaneWork {
+    EarlierWait,
+    PenultimateWait,
+    Checkpoint,
+}
+
+#[cfg(any(feature = "hip", test))]
+#[derive(Default, Debug)]
+pub(crate) struct LaneTimeline {
+    pub setup_ms: f64,
+    pub final_submit_ms: f64,
+    pub deferred: u64,
+    // Disjoint intervals on the single submitting host thread, in time order.
+    pub spans: Vec<(LaneWork, f64, f64)>,
+}
+
+#[cfg(any(feature = "hip", test))]
+impl PrefillDrainTimings {
+    pub(crate) fn record(&mut self, s: &PrefillSliceTiming, t: &LaneTimeline) {
+        let start = t.setup_ms + s.s0_ms + s.s0_gap_ms;
+        let end = t.final_submit_ms;
+        let residual = s.wall_ms - s.s0_ms - s.s0_gap_ms - s.s1_tail_ms;
+        if s.chunks == 0 || !residual.is_finite() || !(0.0..=s.wall_ms).contains(&end)
+            || !(0.0..=end).contains(&t.setup_ms)
+        {
+            return;
+        }
+        let mut left = (end - start).max(0.0);
+        for &(work, lo, hi) in &t.spans {
+            // A wait can conceal most of the final Stage 0 computation. Charge
+            // only the time *after* Stage 0 and *before* the last Stage 1 launch.
+            let exposed = (hi.min(end) - lo.max(start)).max(0.0);
+            left -= exposed;
+            match work {
+                LaneWork::EarlierWait => self.earlier_wait_ms += exposed,
+                LaneWork::PenultimateWait => self.penultimate_wait_ms += exposed,
+                LaneWork::Checkpoint => {
+                    self.checkpoint_ms += exposed;
+                    self.checkpoint_total_ms += hi - lo;
+                }
+            }
+        }
+        self.slices += 1;
+        self.residual_ms += residual;
+        self.setup_ms += t.setup_ms;
+        self.handoff_ms += left;
+        self.finish_ms += s.wall_ms - end.max(start) - s.s1_tail_ms;
+        self.deferred_checkpoints += t.deferred;
+    }
+}
+
 /// Prefill-side GPU timings: per-micro-chunk Stage 0 / Stage 1 forward times by chunk length, and
 /// for whole idle pipelined slices the host wall time next to the summed GPU work, so the share
 /// of wall time not covered by Stage 0 compute is attributable (gaps, Stage 1 tail, host).
@@ -251,6 +326,7 @@ pub struct PrefillStageTimings {
     pub slice_s1_gap_ms: f64,
     /// The last micro-chunk's Stage 1 time (not overlapped by any Stage 0 work).
     pub slice_s1_tail_ms: f64,
+    pub idle_drain: PrefillDrainTimings,
 }
 
 impl PrefillStageTimings {
@@ -1103,6 +1179,38 @@ mod tests {
         );
         assert_eq!((vs.q_top1_mass, vs.p_mass_q_support), (0.625, 0.875));
         assert_eq!(vs.cf_overlap, [0.375; crate::ffi::VERIFY_CF_ALTS]);
+    }
+
+    #[test]
+    fn idle_drain_clips_overlap_and_reconciles_host_and_gpu_time() {
+        let mut d = PrefillDrainTimings::default();
+        let s = PrefillSliceTiming {
+            wall_ms: 113.0, s0_ms: 60.0, s0_gap_ms: 5.0, s1_tail_ms: 10.0,
+            chunks: 4, ..Default::default()
+        };
+        let mut t = LaneTimeline {
+            setup_ms: 5.0, final_submit_ms: 100.0, deferred: 1,
+            spans: vec![
+                (LaneWork::Checkpoint, 2.0, 4.0),
+                (LaneWork::EarlierWait, 58.0, 74.0),
+                (LaneWork::Checkpoint, 74.0, 78.0),
+                (LaneWork::PenultimateWait, 79.0, 96.0),
+                (LaneWork::Checkpoint, 102.0, 108.0),
+            ],
+        };
+        d.record(&s, &t);
+        assert_eq!((d.slices, d.deferred_checkpoints), (1, 1));
+        assert_eq!((d.earlier_wait_ms, d.penultimate_wait_ms), (4.0, 17.0));
+        assert_eq!((d.checkpoint_ms, d.checkpoint_total_ms), (4.0, 12.0));
+        assert_eq!((d.handoff_ms, d.finish_ms, d.residual_ms), (5.0, 3.0, 38.0));
+        t.final_submit_ms = 69.0;
+        d.record(&s, &t);
+        assert_eq!(d.handoff_ms, 5.0);
+        assert_eq!(d.residual_ms, d.setup_ms + d.earlier_wait_ms + d.penultimate_wait_ms
+            + d.checkpoint_ms + d.handoff_ms + d.finish_ms);
+        t.final_submit_ms = f64::NAN;
+        d.record(&s, &t);
+        assert_eq!(d.slices, 2);
     }
 
     #[test]

@@ -179,6 +179,26 @@ For a cold long-prompt comparison across two independent caches, pass a fresh
 `--baseline-file` uses the saved prefix. A cache hit that leaves only one
 prefill sweep still fails the chunking check.
 
+### Prefill timing
+
+For idle pipelined text slices, take deltas of `spec.telemetry.prefill.idle_drain`
+from `/v1/status`. The residual is wall time minus Stage 0 compute, Stage 0
+gaps and the last Stage 1 forward. Six additive fields estimate where it goes:
+
+- `setup_ms` covers host preparation up to the first Stage 0 submission.
+- `earlier_wait_ms` and `penultimate_wait_ms` measure exposed host waits for
+  earlier Stage 1 completions and the penultimate completion, respectively.
+- `checkpoint_ms` covers exposed checkpoint waits and assembly before the last
+  Stage 1 submission. `handoff_ms` covers the remaining interval before it.
+- `finish_ms` includes final transfers, host work and clock skew. It can be signed.
+
+The cutoff estimates Stage 0 completion from its first host submission and GPU
+event durations. These counters introduce no extra GPU waits. Do not add
+`checkpoint_total_ms` to the breakdown. It includes CPU work hidden under GPU
+execution. `deferred_checkpoints` counts host assemblies queued behind the
+following forward. Compare with `pipe_serial_cp=1` in the staging tuning file.
+The agentic verification script checks the accounting when samples are present.
+
 ## Docs & License
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, memory layout, caching, and `gfx906` kernel notes.

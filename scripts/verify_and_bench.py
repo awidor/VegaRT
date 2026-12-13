@@ -837,6 +837,13 @@ _STATUS_KEYS = {
     "gdn_l1_parked_hits_message_boundary": ("cache", "gdn_l1_parked_hits_message_boundary"),
     "checkpoint_parks": ("backend", "checkpoint_parks"),
     "checkpoint_park_d2d_bytes": ("backend", "checkpoint_park_d2d_bytes"),
+    **{
+        f"drain_{field}": ("spec", "telemetry", "prefill", "idle_drain", field)
+        for field in (
+            "slices", "residual_ms", "setup_ms", "earlier_wait_ms", "penultimate_wait_ms",
+            "checkpoint_ms", "handoff_ms", "finish_ms", "checkpoint_total_ms", "deferred_checkpoints",
+        )
+    },
 }
 
 
@@ -1050,6 +1057,17 @@ def run_agentic_workload_gate(
     if d["l3_corrupt_quarantined"] > 0:
         raise AssertionError(f"Path (f) L3 quarantined {d['l3_corrupt_quarantined']:.0f} corrupt entries")
     res = summarize_agentic_turns(turns, d, prefix)
+    if d["drain_slices"] > 0:
+        parts = ("setup", "earlier_wait", "penultimate_wait", "checkpoint", "handoff", "finish")
+        total = sum(d[f"drain_{part}_ms"] for part in parts)
+        if not math.isclose(total, d["drain_residual_ms"], rel_tol=1e-6, abs_tol=0.01):
+            raise AssertionError("Idle prefill timing components do not reconcile")
+        print(
+            f"[idle prefill] {d['drain_slices']:.0f} slices, residual {total:.1f} ms (estimated): "
+            + ", ".join(f"{part}={d[f'drain_{part}_ms']:.1f}" for part in parts)
+            + f"; {d['drain_deferred_checkpoints']:.0f} deferred checkpoints",
+            flush=True,
+        )
     print(
         f"[PASS] Path (f) {len(turns)} turns to {turns[-1]['prompt_tokens']} prompt tokens: "
         f"TTFT total {res[prefix + '_ttft_s_total']:.1f} s ({res[prefix + '_prefill_new_tok_s']:.0f} new tok/s), "
