@@ -38,6 +38,10 @@ pub(crate) struct ParityArgs {
     #[arg(long)]
     pub record_baseline: Option<PathBuf>,
 
+    /// Unique prefix for the cold prefill probe. Recorded with the baseline and reused on replay.
+    #[arg(long, conflicts_with = "baseline_file")]
+    pub long_prompt_tag: Option<String>,
+
     /// Optional API key for `--base-url` (and `--baseline-url` if `--baseline-api-key` is omitted).
     #[arg(long, env = "VEGART_API_KEY")]
     pub api_key: Option<String>,
@@ -78,6 +82,8 @@ pub(crate) struct ParityReport {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LiveBaselineBundle {
+    #[serde(default)]
+    long_prompt_tag: Option<String>,
     short_prompt: serde_json::Value,
     long_prompt: serde_json::Value,
     cache_cold_b: serde_json::Value,
@@ -755,7 +761,9 @@ async fn run_live_http_parity(base_url: &str, args: &ParityArgs) -> Result<Parit
         Some(bundle)
     } else if let Some(burl) = &args.baseline_url {
         let bkey = args.baseline_api_key.as_ref().or(args.api_key.as_ref());
-        Some(capture_live_baseline(&client, burl.trim_end_matches('/'), bkey, &args.model).await?)
+        Some(capture_live_baseline(
+            &client, burl.trim_end_matches('/'), bkey, &args.model, args.long_prompt_tag.clone(),
+        ).await?)
     } else if args.record_baseline.is_some() {
         None
     } else {
@@ -769,7 +777,10 @@ async fn run_live_http_parity(base_url: &str, args: &ParityArgs) -> Result<Parit
 
     // Standard deterministic probe payloads shared identically by baseline and candidate!
     let p_short = short_prompt_payload(&args.model);
-    let p_long = long_prompt_payload(&args.model);
+    let long_prompt_tag = baseline.as_ref()
+        .and_then(|b| b.long_prompt_tag.clone())
+        .or_else(|| args.long_prompt_tag.clone());
+    let p_long = long_prompt_payload(&args.model, long_prompt_tag.as_deref());
     let (p_cache_a, p_cache_b, p_cache_c) = cache_fork_payloads(&args.model);
     let p_struct = structured_schema_payload(&args.model);
     let (p_cls_a, p_cls_b) = classification_payloads(&args.model);
@@ -1008,6 +1019,7 @@ async fn run_live_http_parity(base_url: &str, args: &ParityArgs) -> Result<Parit
     if let Some(record_path) = &args.record_baseline {
         if all_passed {
             let bundle = LiveBaselineBundle {
+                long_prompt_tag,
                 short_prompt: resp_short,
                 long_prompt: resp_long,
                 cache_cold_b: resp_cache_b,
@@ -1033,9 +1045,10 @@ async fn capture_live_baseline(
     base: &str,
     api_key: Option<&String>,
     model: &str,
+    long_prompt_tag: Option<String>,
 ) -> Result<LiveBaselineBundle> {
     let short_prompt = send_chat(client, base, api_key, short_prompt_payload(model)).await?;
-    let long_prompt = send_chat(client, base, api_key, long_prompt_payload(model)).await?;
+    let long_prompt = send_chat(client, base, api_key, long_prompt_payload(model, long_prompt_tag.as_deref())).await?;
     let (_, p_cache_b, p_cache_c) = cache_fork_payloads(model);
     let cache_cold_b = send_chat(client, base, api_key, p_cache_b).await?;
     let cache_cold_c = send_chat(client, base, api_key, p_cache_c).await?;
@@ -1048,6 +1061,7 @@ async fn capture_live_baseline(
         solo_batch_refs.push(send_chat(client, base, api_key, p).await?);
     }
     Ok(LiveBaselineBundle {
+        long_prompt_tag,
         short_prompt,
         long_prompt,
         cache_cold_b,
@@ -1070,11 +1084,12 @@ fn short_prompt_payload(model: &str) -> serde_json::Value {
     })
 }
 
-fn long_prompt_payload(model: &str) -> serde_json::Value {
+fn long_prompt_payload(model: &str, tag: Option<&str>) -> serde_json::Value {
+    let prefix = tag.map(|t| format!("[{t}]\n")).unwrap_or_default();
     let filler = "alpha beta gamma delta epsilon zeta eta theta ".repeat(300);
     serde_json::json!({
         "model": model,
-        "messages": [{"role": "user", "content": format!("{filler}\nSummarize in one word.")}],
+        "messages": [{"role": "user", "content": format!("{prefix}{filler}\nSummarize in one word.")}],
         "max_tokens": 8,
         "temperature": 0.0,
         "logprobs": true,
@@ -1343,4 +1358,17 @@ fn compare_openai_logprobs(
         max_dp = max_dp.max((pa - pb).abs());
     }
     (max_dp <= tol, max_dp)
+}
+
+#[cfg(test)]
+mod cold_prompt_tests {
+    use super::*;
+    #[test]
+    fn tag_changes_only_the_cold_prefix() {
+        let plain = long_prompt_payload("m", None);
+        let tagged = long_prompt_payload("m", Some("run-42"));
+        let original = plain["messages"][0]["content"].as_str().unwrap();
+        assert!(original.starts_with("alpha beta gamma"));
+        assert_eq!(tagged["messages"][0]["content"], format!("[run-42]\n{original}"));
+    }
 }

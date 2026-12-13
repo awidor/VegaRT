@@ -174,6 +174,11 @@ explicit cache breakpoints, streaming, System One boxes and multipart assets
 are unsupported. Run `python3 scripts/verify_decisions.py http://127.0.0.1:8080`
 against a running Qwen server to check answer quality and choice order.
 
+For a cold long-prompt comparison across two independent caches, pass a fresh
+`--long-prompt-tag` to `vegart parity --record-baseline`. Replay with
+`--baseline-file` uses the saved prefix. A cache hit that leaves only one
+prefill sweep still fails the chunking check.
+
 ## Docs & License
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, memory layout, caching, and `gfx906` kernel notes.
