@@ -323,6 +323,28 @@ impl<T: PodZeroable> PinnedBuf<T> {
     }
 }
 
+#[cfg(any(test, feature = "hip"))]
+impl PinnedBuf<u8> {
+    /// Copy a read-only mapping through bounded, writable host memory. The sink
+    /// must finish using each slice before the same allocation is filled again.
+    pub(crate) fn stage_chunks(
+        &mut self,
+        src: &[u8],
+        mut send: impl FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let capacity = self.len();
+        if capacity == 0 {
+            return Err(VegaError::InvalidLayout("empty staging buffer".into()));
+        }
+        for (i, chunk) in src.chunks(capacity).enumerate() {
+            let staged = &mut self.as_mut_slice()[..chunk.len()];
+            staged.copy_from_slice(chunk);
+            send(i * capacity, staged)?;
+        }
+        Ok(())
+    }
+}
+
 impl<T: PodZeroable> Drop for PinnedBuf<T> {
     fn drop(&mut self) {
         #[cfg(feature = "hip")]
@@ -351,6 +373,42 @@ mod tests {
         buf.as_mut_slice()[4095] = 0xCD;
         assert_eq!(buf.as_slice()[0], 0xAB);
         assert_eq!(buf.as_slice()[4095], 0xCD);
+    }
+
+    #[test]
+    fn staging_reuses_pinned_memory_without_sending_stale_bytes() {
+        let mut buf = PinnedBuf::alloc_zeroed(4).unwrap();
+        let base = buf.as_ptr();
+        for len in [0, 1, 4, 8, 11, 2] {
+            let src: Vec<u8> = (0..len).collect();
+            let mut out = Vec::new();
+            buf.stage_chunks(&src, |offset, bytes| {
+                assert_eq!(offset, out.len());
+                assert_eq!(bytes.as_ptr(), base);
+                assert_eq!(bytes.len(), (src.len() - offset).min(4));
+                out.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(out, src);
+        }
+    }
+
+    #[test]
+    fn staging_stops_on_transfer_failure_or_invalid_capacity() {
+        let mut buf = PinnedBuf::alloc_zeroed(4).unwrap();
+        let mut offsets = Vec::new();
+        let result = buf.stage_chunks(&[0; 12], |off, _| {
+            offsets.push(off);
+            if off == 4 {
+                return Err(VegaError::Internal("transfer failed".into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(result, Err(VegaError::Internal(_))));
+        assert_eq!(offsets, [0, 4]);
+        let mut empty = PinnedBuf::alloc_zeroed(0).unwrap();
+        assert!(empty.stage_chunks(&[0], |_, _| unreachable!()).is_err());
     }
 
     #[test]

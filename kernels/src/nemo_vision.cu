@@ -1,4 +1,5 @@
 #include "nemo.cuh"
+#include <cstring>
 
 namespace nemo {
 constexpr int V = 2048;
@@ -70,12 +71,12 @@ __global__ void merge(float *dst, const float *src, int cols) {
 }
 } // namespace nemo
 
-extern "C" VegaStatus vegart_nemo_vision(const uint8_t *weights, void *scratch, const float *pixels,
-                                         uint32_t width, uint32_t height, float *output,
-                                         VegaStreamHandle stream) {
+extern "C" VegaStatus vegart_nemo_vision_staged(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                                void *scratch, const float *pixels, uint32_t width,
+                                                uint32_t height, float *output, VegaStreamHandle stream) {
     using namespace nemo;
-    if (!weights || !pixels || !scratch || !output || !width || !height || width % 28 || height % 28 ||
-        width > 1540 || height > 1540)
+    if (!weights || !staging || staging_bytes < LAYER_BYTES || !pixels || !scratch || !output ||
+        !width || !height || width % 28 || height % 28 || width > 1540 || height > 1540)
         return VEGA_ERR_INVALID_ARG;
     auto s = reinterpret_cast<Stream>(stream);
     int n = (width / 14) * (height / 14);
@@ -83,7 +84,13 @@ extern "C" VegaStatus vegart_nemo_vision(const uint8_t *weights, void *scratch, 
     float *x = reinterpret_cast<float *>(base + LAYER_BYTES), *tmp = x + n * V, *q = tmp + n * V;
     float *k = q + n * V, *v = k + n * V, *mid = v + n * V;
     auto upload = [&](size_t len) {
-        if (len > LAYER_BYTES || hipMemcpyAsync(base, weights, len, hipMemcpyHostToDevice, s) != hipSuccess)
+        if (len > LAYER_BYTES)
+            return false;
+        // The pack is mapped read-only. Overlap the CPU copy with the previous
+        // layer's compute, then fence H2D before this host layer is reused.
+        std::memcpy(staging, weights, len);
+        if (hipMemcpyAsync(base, staging, len, hipMemcpyHostToDevice, s) != hipSuccess ||
+            hipStreamSynchronize(s) != hipSuccess)
             return false;
         weights += len;
         return true;

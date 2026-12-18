@@ -7,7 +7,27 @@ VegaRT is split into two layers:
 
 ## Target Hardware & Model
 
-Targets **2× AMD Radeon Instinct MI50 32GB** (`Vega 20` / `gfx906`, 60 CUs, native wave64, 1,024 GB/s HBM2 per card, 64 GiB total HBM2) in a fixed 2-stage pipeline (`PP=2`) over pinned host bounce buffers, with 100% of model weights resident in HBM2.
+Targets **2× AMD Radeon Instinct MI50 32GB** (`Vega 20` / `gfx906`, 60 CUs, native wave64, 1,024 GB/s HBM2 per card, 64 GiB total HBM2) in a fixed 2-stage pipeline (`PP=2`) over pinned host bounce buffers, with the text trunk resident in HBM2.
+
+### Native Nano backend
+
+The [Nano pack](README.md#nemochonk-nano-95b-a7b) has a 4 KiB header and four
+sections for the embedding, stage 0, stage 1 with MTP, and vision. The
+loader checks the section lengths against the kernel layout. The text
+pipeline runs 21 steps on GPU 0 and 19 on GPU 1. Stage 1 also loads the
+embedding when drafting is enabled. The stages share one logical block
+pool and store their own local KV and index data for each token.
+
+The pack stays mapped read-only. Each stage copies its weights through one
+64 MiB pinned host buffer, waiting for the stream before reuse. These buffers
+are released after startup. The elastic vision tower pairs GPU 0 scratch
+with one 128 MiB pinned host buffer. Each layer is copied into that buffer
+while the preceding kernels can run, then uploaded on the compute stream.
+The upload completes before the next CPU overwrite. Both allocations are
+released on vision unload. This keeps read-only file pages out of host DMA
+registration and bounds pinned memory independently of the pack size.
+
+### Qwen backend
 
 The default geometry targets hybrid sparse-attention + recurrent MoE models (`Qwen3.8-Flash-Next IQ3_S` + `DFlash2`):
 

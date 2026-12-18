@@ -4,7 +4,7 @@
 mod device;
 
 use crate::backend::*;
-use crate::{DeviceBuf, PinnedBuf, ffi};
+use crate::{PinnedBuf, ffi};
 use device::{Stage, Tower, Transfer};
 use std::sync::{Arc, Mutex, MutexGuard};
 use vegart_core::sampling::guard_no_nan_inf;
@@ -682,7 +682,7 @@ impl StageBackend for NemoBackend {
         let mut state = self.lock();
         let n = state.tower.bytes;
         if state.tower.scratch.is_none() {
-            state.tower.scratch = Some(DeviceBuf::alloc_uninit(StageId::Stage0, n)?);
+            state.tower.scratch = Some(device::VisionScratch::new(n)?);
         }
         state.stats.vision_loaded = true;
         state.stats.vision_vram_bytes = n as u64;

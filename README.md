@@ -1,10 +1,12 @@
 # VegaRT
 
-A Rust + HIP (`gfx906`) LLM inference engine for dual AMD Radeon Instinct MI50 32GB (64 GiB HBM2) GPUs. Model weights stay resident in HBM2 across a 2-stage pipeline (`PP=2`).
+A Rust + HIP (`gfx906`) LLM inference engine for dual AMD Radeon Instinct MI50 32GB (64 GiB HBM2) GPUs. Text weights stay resident in HBM2 across a 2-stage pipeline (`PP=2`).
 
 ## Model & Quantization
 
-Built for **[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** using the **`IQ3_S`** GSQ-RCO GGUF quantization with a `k8v4` KV cache:
+### Qwen3.8-Flash-Next
+
+VegaRT runs **[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** with **`IQ3_S`** GSQ-RCO GGUF weights and a `k8v4` KV cache.
 
 - **Quantized weights & vision:** [ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) (`IQ3_S/` shard 1 + shard 2 PLE, and `mmproj-Qwen3.8-Flash-Next-BF16.gguf`).
 - **Tokenizer & chat template:** `tokenizer.json` and `chat_template.jinja` from [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next).
@@ -27,12 +29,14 @@ Thinking is off by default. The model ID and its aliases accept the same native 
 
 `/health` reports the usable token limit after both GPUs are sized, up to 1,048,576 tokens **shared across slots**, including the requested output budget. Set `cache.l1_blocks_override = 16384` to require the entire window at startup rather than permit automatic downsizing. Long-context admission does not imply constant prefill latency.
 
+Use a separate L3 directory for each model. See [the Nano memory layout](ARCHITECTURE.md#native-nano-backend) for the lifetime of pinned host buffers at startup and during image encoding.
+
 ## Features
 
 - **Wave64 `gfx906` HIP kernels:** Custom HIP C++20 kernels with `0 B` scratch spill, tuned `rocBLAS` GEMMs, and per-stage HIP graphs behind a C ABI.
 - **2-stage pipeline (`PP=2`):** Splits layers across 2× MI50 over pinned host bounce buffers, with prefill/decode interleaving and batch-invariant coalesced burst prefill.
-- **Speculative decoding:** DFlash2 block-diffusion drafter (solo `pw=2` and batched multi-slot drafting) with GPU-resident ReplaySSM GDN rollback and fused GPU sampling.
-- **3-tier prefix cache:** 64-cell Copy-on-Write paged `k8v4` KV and paged sparse indexer in L1 VRAM (up to 262K physical tokens), idle-slot state parking, pinned host RAM in L2, and async `blake3` block-deduplicated NVMe storage in L3.
+- **Speculative decoding:** Native MTP for Nano. Qwen uses a DFlash2 block-diffusion drafter (solo `pw=2` and batched multi-slot drafting) with GPU-resident ReplaySSM GDN rollback and fused GPU sampling.
+- **3-tier prefix cache:** 64-cell Copy-on-Write paged `k8v4` KV and paged sparse indexer in L1 VRAM (up to 262K physical tokens on Qwen), idle-slot state parking, pinned host RAM in L2, and async `blake3` block-deduplicated NVMe storage in L3.
 - **HTTP server:** OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`) and Anthropic (`/v1/messages`, `/v1/messages/count_tokens`) SSE APIs, HuggingFace `tokenizers`, `minijinja` chat templates, incremental `<tool_call>` streaming, `llguidance` structured JSON/CFG outputs, on-demand BF16 vision, and a built-in monitor UI at `/`.
 
 ## Workspace
@@ -72,6 +76,8 @@ cargo build --release -p vegart-cli --features hip
 
 ### 3. Serve
 
+For Nano use the [native pack command](#nemochonk-nano-95b-a7b). The following example loads Qwen.
+
 ```bash
 ./target/release/vegart serve \
   --bind 127.0.0.1:8080 \
@@ -99,6 +105,8 @@ cargo run -p vegart-cli -- serve --mock --bind 127.0.0.1:8080
 ```
 
 ## Dual-MI50 Performance
+
+The figures below apply to the Qwen backend.
 
 Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.95`, `top_k = 20`, thinking + tools):
 

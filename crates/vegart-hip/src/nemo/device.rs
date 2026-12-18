@@ -5,7 +5,7 @@ use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
 use super::{BATCH, Batch, H, ROW_WORDS, STATE, STRIDE, TAP, VOCAB};
 use crate::ffi::{self, VegaStreamHandle, check_status};
 use crate::l1_sizing::{L1GpuBudget, plan_l1_auto_blocks};
-use crate::{DeviceBuf, HipStream, HostFileMap, PodZeroable, StreamKind};
+use crate::{DeviceBuf, HipStream, HostFileMap, PinnedBuf, PodZeroable, StreamKind};
 
 #[repr(C)]
 struct Step {
@@ -33,8 +33,10 @@ struct Step {
 unsafe extern "C" {
     fn vegart_nemo_sizes(sizes: *mut u64) -> i32;
     fn vegart_nemo_forward(step: *const Step, stream: VegaStreamHandle) -> i32;
-    fn vegart_nemo_vision(
+    fn vegart_nemo_vision_staged(
         weights: *const u8,
+        staging: *mut u8,
+        staging_bytes: usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -144,11 +146,27 @@ impl Transfer for DeviceBuf<u8> {
 }
 
 #[derive(Debug)]
+pub(super) struct VisionScratch {
+    device: DeviceBuf<u8>,
+    staging: PinnedBuf<u8>,
+}
+
+impl VisionScratch {
+    pub(super) fn new(bytes: usize) -> Result<Self> {
+        Ok(Self {
+            device: DeviceBuf::alloc_uninit(StageId::Stage0, bytes)?,
+            // One layer, shared by every image until elastic unload.
+            staging: PinnedBuf::alloc_zeroed(128 << 20)?,
+        })
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Tower {
     file: HostFileMap,
     offset: usize,
     pub bytes: usize,
-    pub scratch: Option<DeviceBuf<u8>>,
+    pub scratch: Option<VisionScratch>,
 }
 impl Tower {
     pub(super) fn encode(
@@ -161,13 +179,15 @@ impl Tower {
             .scratch
             .as_mut()
             .ok_or_else(|| VegaError::InvalidRequest("vision is not loaded".into()))?;
-        region(scratch, 0, self.bytes)?;
+        region(&scratch.device, 0, self.bytes)?;
         // SAFETY: fixed projector section and scratch validated at load, image dimensions
         // checked by encode_image; the C entry point synchronizes its D2H before returning.
         let code = unsafe {
-            vegart_nemo_vision(
+            vegart_nemo_vision_staged(
                 self.file.as_slice()[self.offset..].as_ptr(),
-                scratch.as_mut_device_ptr(),
+                scratch.staging.as_mut_ptr(),
+                scratch.staging.len(),
+                scratch.device.as_mut_device_ptr(),
                 img.chw_f32.as_ptr(),
                 img.width,
                 img.height,
@@ -230,12 +250,14 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
         let i = id.index();
         let stream = HipStream::new(id, StreamKind::Compute)?;
         let alloc = |len| DeviceBuf::alloc_uninit(id, len);
-        let upload = |offset: usize, len: usize| -> Result<DeviceBuf<u8>> {
+        // Never ask the driver to pin pages of the read-only pack. Each
+        // upload worker owns one host buffer; put fences it before reuse.
+        let mut staging = PinnedBuf::alloc_zeroed(64 << 20)?;
+        let mut upload = |offset: usize, len: usize| -> Result<DeviceBuf<u8>> {
             let mut buf = alloc(len)?;
-            const CHUNK: usize = 64 << 20;
-            for (j, chunk) in data[offset..offset + len].chunks(CHUNK).enumerate() {
-                buf.put(&stream, j * CHUNK, chunk)?;
-            }
+            staging.stage_chunks(&data[offset..offset + len], |off, bytes| {
+                buf.put(&stream, off, bytes)
+            })?;
             Ok(buf)
         };
         // Keep the seed lookup local to the MTP head. No S0 round trip is

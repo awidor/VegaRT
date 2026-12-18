@@ -81,8 +81,10 @@ typedef struct VegaNemoStep {
 /* Sizes: embedding, trunk0, trunk1 + MTP, vision, forward scratch, vision scratch. */
 VegaStatus vegart_nemo_sizes(uint64_t sizes[6]);
 VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
-VegaStatus vegart_nemo_vision(const uint8_t *host_weights, void *scratch, const float *host_pixels,
-                              uint32_t width, uint32_t height, float *host_output, VegaStreamHandle stream);
+/* staging is a caller-owned pinned host layer (128 MiB), distinct from device scratch. */
+VegaStatus vegart_nemo_vision_staged(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
+                                    void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
+                                    float *host_output, VegaStreamHandle stream);
 
 typedef enum VegaMemcpyKind {
     VEGA_MEMCPY_H2D = 0,
