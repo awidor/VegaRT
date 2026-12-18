@@ -993,6 +993,12 @@ impl SpecController {
                     );
                 }
                 self.stats.batch_steps += 1;
+                if self.cfg.nemo_batch_mode != 0 && backend.supports_nano_decode_policy() {
+                    let prep = self.prepare_spec_group(
+                        backend, hicache, active, &decoding_indices, draft_per_slot, false, max_batch_tokens,
+                    )?;
+                    return self.exec_and_finish_decode(backend, hicache, active, prep);
+                }
                 let (group_a, group_b) = decoding_indices.split_at(group_a_slots);
                 let mut combined = StepDecodeOutcome::default();
                 for grp in [group_a, group_b] {
@@ -1931,7 +1937,16 @@ impl SpecController {
                 latency_samples: Vec::new(),
             });
         }
-        let outputs = match backend.execute_decode_batch(&prepared.inputs) {
+        let result = if self.cfg.nemo_batch_mode == 2 && backend.supports_nano_decode_policy()
+            && prepared.is_speculative && prepared.inputs.len() >= 2
+            && prepared.drafted_per_seq.iter().any(|d| !d.is_empty())
+            && !target_only_batch(self.cfg.nemo_target_only_at, prepared.inputs.len())
+        {
+            backend.execute_decode_pipeline(&prepared.inputs)
+        } else {
+            backend.execute_decode_batch(&prepared.inputs)
+        };
+        let outputs = match result {
             Ok(out) => out,
             Err(e) => {
                 // Quiesce hardware BEFORE failing participants & recycling slots/L1 pins!
@@ -2026,11 +2041,13 @@ impl SpecController {
                     let seed = seq.last_token.expect("decoding seq has seed token");
                     let pt = seq.sync_page_table().to_vec();
                     let gpu_sample_rows = if self.use_device_sampler(backend, seq) {
-                        Some(vec![build_gpu_row_sample_req(
-                            &seq.sampling,
-                            pos as u32,
-                            pre_mask.as_ref(),
-                        )])
+                        let mut rows = vec![build_gpu_row_sample_req(
+                            &seq.sampling, pos as u32, pre_mask.as_ref(),
+                        )];
+                        if backend.supports_nano_decode_policy() && !seq.sampling.is_greedy() {
+                            preview_nano_draws(seq, &mut rows);
+                        }
+                        Some(rows)
                     } else {
                         None
                     };
@@ -2088,15 +2105,19 @@ impl SpecController {
             latency_samples: Vec::with_capacity(prepared.runnable_indices.len()),
         };
 
-        for ((&idx, out), mask) in prepared
+        for (g_i, ((&idx, out), mask)) in prepared
             .runnable_indices
             .iter()
             .zip(outputs.iter())
             .zip(prepared.precomputed_mask0)
+            .enumerate()
         {
             let seq = &mut active[idx];
             let res: Result<(Option<f64>, Option<f64>, bool)> = (|| {
                 let sampled = if let Some(gpu_rows) = out.gpu_sampled.as_ref() {
+                    if prepared.inputs[g_i].gpu_sample_rows.as_ref().is_some_and(|r| r[0].nano_draw.is_some()) {
+                        seq.sampler.next_uniform_f64();
+                    }
                     SampledToken {
                         token_id: gpu_rows[0].token_id,
                         logprob: f64::from(gpu_rows[0].logprob),
@@ -2283,7 +2304,12 @@ impl SpecController {
                 continue;
             }
 
-            desired_k[g_i] = max_draft_per_slot.min(rem_extra);
+            let cap = max_draft_per_slot.min(rem_extra);
+            desired_k[g_i] = if self.cfg.nemo_adaptive_mtp && backend.supports_nano_decode_policy() {
+                seq.nano_feedback.begin(group.len(), seq.spec_acceptance_ema, cap)
+            } else {
+                cap
+            };
         }
 
         // Enforce hard `max_total_tokens` cap by trimming speculative widths evenly across slots!
@@ -2464,7 +2490,7 @@ impl SpecController {
                 } else {
                     // Draft rows carry the proposal each draft was sampled from (exact Leviathan
                     // accept/residual on GPU); the trailing bonus row samples `p` directly.
-                    let rows = (0..=drafts.len())
+                    let mut rows: Vec<_> = (0..=drafts.len())
                         .map(|i| {
                             let mut req =
                                 build_gpu_row_sample_req(&seq.sampling, (pos + i) as u32, None);
@@ -2477,6 +2503,9 @@ impl SpecController {
                             req
                         })
                         .collect();
+                    if backend.supports_nano_decode_policy() && !seq.sampling.is_greedy() {
+                        preview_nano_draws(seq, &mut rows);
+                    }
                     Some(rows)
                 }
             } else {
@@ -2578,6 +2607,9 @@ impl SpecController {
                 let (accepted, committed_tokens) = if let Some(gpu_rows) = out.gpu_sampled.as_ref()
                 {
                     let (acc, comm) = verify_gpu_sampled_rows(gpu_rows, drafts);
+                    if prepared.inputs[g_i].gpu_sample_rows.as_ref().is_some_and(|r| r[0].nano_draw.is_some()) {
+                        for _ in &comm { seq.sampler.next_uniform_f64(); }
+                    }
                     self.stats
                         .telemetry
                         .record_verify_rows(gpu_rows, 0, (acc + 1).min(gpu_rows.len()));
@@ -2616,6 +2648,7 @@ impl SpecController {
                 };
 
                 let n_committed = committed_tokens.len();
+                seq.nano_feedback.finish(k, n_committed);
                 self.record_spec_telemetry(seq, accepted, k, used_ff, prepared.is_solo_spec);
 
                 // Stage token mutations FIRST (WITHOUT publishing SSE `Token`/`Finished` yet!)
@@ -2811,7 +2844,9 @@ impl SpecController {
     }
 
     fn use_device_sampler(&self, backend: &dyn StageBackend, seq: &Sequence) -> bool {
-        (backend.supports_gpu_sampling() && is_gpu_sample_eligible(&seq.sampling))
+        (self.cfg.nemo_gpu_sampling && backend.supports_nano_decode_policy()
+            && seq.grammar.is_none() && nano_draw_eligible(&seq.sampling))
+            || (backend.supports_gpu_sampling() && is_gpu_sample_eligible(&seq.sampling))
             || (self.cfg.nemo_gpu_greedy
                 && backend.supports_unmasked_gpu_greedy()
                 && (seq.grammar.is_none()
@@ -3028,6 +3063,22 @@ fn nano_greedy_eligible(params: &SamplingParams) -> bool {
     params.is_greedy() && params.logprob_token_ids.is_empty() && plain_device_row(params)
 }
 
+fn nano_draw_eligible(p: &SamplingParams) -> bool {
+    !p.is_greedy() && p.logprob_token_ids.is_empty() && plain_device_row(p)
+        && (0.01..=10.0).contains(&p.temperature)
+        && ((2..=64).contains(&p.top_k) || (p.top_k == 0 && p.min_p > 0.0))
+}
+
+// Preview the exact ChaCha draw for each verification row. A rejected
+// suffix consumes no random numbers. Dense fallback advances the real RNG
+// in the CPU sampler, just as before.
+fn preview_nano_draws(seq: &Sequence, rows: &mut [GpuRowSampleRequest]) {
+    let mut rng = seq.sampler.clone();
+    for row in rows {
+        row.nano_draw = Some((rng.next_uniform_f64(), seq.sampling.min_p));
+    }
+}
+
 fn target_only_batch(threshold: usize, active_decoders: usize) -> bool {
     threshold >= 2 && active_decoders >= threshold
 }
@@ -3070,6 +3121,7 @@ fn build_gpu_row_sample_req(
     mask: Option<&GrammarBitmask>,
 ) -> GpuRowSampleRequest {
     GpuRowSampleRequest {
+        nano_draw: None,
         temperature: if params.is_greedy() {
             0.0
         } else {
@@ -3307,6 +3359,28 @@ pub fn commit_one_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_draws_reject_modified_logits_and_unbounded_support() {
+        let mut p = SamplingParams { temperature: 1.0, top_p: 0.95, top_k: 20,
+            min_p: 0.005, ..SamplingParams::default() };
+        assert!(nano_draw_eligible(&p));
+        p.top_k = 0;
+        assert!(nano_draw_eligible(&p));
+        p.min_p = 0.0;
+        assert!(!nano_draw_eligible(&p));
+        p.top_k = 65;
+        assert!(!nano_draw_eligible(&p));
+        p.top_k = 20;
+        p.logprobs = true;
+        assert!(!nano_draw_eligible(&p));
+        p.logprobs = false;
+        p.frequency_penalty = 0.1;
+        assert!(!nano_draw_eligible(&p));
+        p.frequency_penalty = 0.0;
+        p.logprob_token_ids.push(TokenId::new(1));
+        assert!(!nano_draw_eligible(&p));
+    }
 
     #[test]
     fn nano_batch_policy_follows_current_decoder_count() {

@@ -27,6 +27,21 @@ The upload completes before the next CPU overwrite. Both allocations are
 released on vision unload. This keeps read-only file pages out of host DMA
 registration and bounds pinned memory independently of the pack size.
 
+With tiled vision the two host and device layer buffers alternate.
+A ready event fences the host copy before its staging buffer can be reused.
+The transfer stream waits for the previous reader's consumed event before
+overwriting a device layer. Both device layers fit in the original scratch.
+
+In Nano batch mode 2, both disjoint slot groups reserve their windows
+before dispatch. Once group A's link has reached stage 1, stage 0 can launch
+group B. Group A's sampling and host transfers finish before the shared
+stage 1 metadata and logits are reused. The executor validates the entire
+result set before committing either group. For graph replay the captured
+device addresses remain fixed. Short-context grids round up to 256, 1,024
+or 2,048 positions and use per-row validity bounds. Sparse selection and
+changing draft offsets stay on direct launches.
+[Options and comparison](README.md#optional-native-nano-optimizations)
+
 ### Qwen backend
 
 The default geometry targets hybrid sparse-attention + recurrent MoE models (`Qwen3.8-Flash-Next IQ3_S` + `DFlash2`):

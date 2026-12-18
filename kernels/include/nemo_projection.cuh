@@ -286,11 +286,12 @@ __device__ __forceinline__ Group32 unpack(int4 q) {
     return {make_int4(a.x, a.y, b.x, b.y), make_int4(c.x, c.y, d.x, d.y)};
 }
 struct Pair {
-    int rank[2];
+    int rank[4];
 };
-// One CTA groups the (token, rank) list into pairs. Order within an expert
+// One CTA groups the (token, rank) list into pairs or groups of four. Order within an expert
 // is immaterial: both projections scatter back to the original rank, and the
 // weighted sum still walks the ten ranks in order. At most `count` pairs.
+template <int width = 2>
 __global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) {
     __shared__ int cursor, base[512];
     int l = threadIdx.x;
@@ -312,10 +313,12 @@ __global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) 
     for (int i = l; i < 512; i += 256) {
         int n = base[i];
         if (n) {
-            int first = atomicAdd(&cursor, (n + 1) / 2);
+            int first = atomicAdd(&cursor, (n + width - 1) / width);
             base[i] = first;
-            if (n & 1)
-                pairs[first + n / 2].rank[1] = -1;
+            // Mark only unused lanes in the final group. Every live
+            // lane is assigned below, after the block-wide barrier.
+            for (int j = n; j % width; ++j)
+                pairs[first + n / width].rank[j % width] = -1;
         }
     }
     __syncthreads();
@@ -325,23 +328,28 @@ __global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) 
     for (int j = 0; j < items; ++j) {
         int i = l + j * 256;
         if (i < count)
-            pairs[base[id[j]] + rank[j] / 2].rank[rank[j] & 1] = i;
+            pairs[base[id[j]] + rank[j] / width].rank[rank[j] % width] = i;
     }
 }
 // W1 has 24 blocks: fold the otherwise idle lanes' XOR-16 and XOR-8
 // additions locally, without contracting either addition with a multiply.
 // W2 has 128 blocks and needs two successive FMAs per wave lane.
-template <bool up, bool paired, int threads>
+template <bool up, bool paired, int threads, int width = 2>
 __global__ void __launch_bounds__(threads, 1)
     expert_tile(float *__restrict__ out, Matrix w, Act a, const int *__restrict__ ids, const Pair *pairs,
                 const int *size, bool activate) {
     constexpr int blocks = up ? 24 : 128, lanes = up ? 8 : 64, parts = blocks / lanes;
-    constexpr int tokens = paired ? 2 : 1, rows = up ? 2 : 1, groups = threads / lanes;
+    constexpr int tokens = paired ? width : 1, rows = up ? 2 : 1, groups = threads / lanes;
     int row = blockIdx.x * groups * rows + threadIdx.x / lanes, lane = threadIdx.x % lanes;
     int job = blockIdx.y;
     if (paired && job >= *size)
         return;
-    Pair pair = paired ? pairs[job] : Pair{{job, -1}};
+    Pair pair{{job, -1, -1, -1}};
+    if constexpr (paired) {
+#pragma unroll
+        for (int i = 0; i < width; ++i)
+            pair.rank[i] = pairs[job].rank[i];
+    }
     int base = (ids[pair.rank[0]] * w.rows + row) * blocks;
     auto *q = reinterpret_cast<const int4 *>(w.data);
     auto *exponents = w.data + 512 * w.rows * (w.cols / 2);
@@ -382,10 +390,20 @@ __global__ void __launch_bounds__(threads, 1)
     }
 }
 inline void experts(Stream s, int count, float *out, Matrix w, const float *x, float *work, const int *ids,
-                    const Pair *pairs, const int *size, bool activate) {
+                    const Pair *pairs, const int *size, bool activate, bool quad = false) {
     bool up = w.cols == 768;
     Act a = pack(s, work, x, (up ? count / 10 : count) * w.cols, true);
-    if (pairs) {
+    if (pairs && quad) {
+        // At most 512 incomplete groups. Four ranks share each MXFP4
+        // weight load and unpack, preserving each rank's reduction order.
+        int jobs = std::min(count, (count + 3 * 512) / 4);
+        if (up)
+            expert_tile<true, true, 128, 4>
+                <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
+        else
+            expert_tile<false, true, 256, 4>
+                <<<dim3(w.rows / 4, jobs), 256, 0, s>>>(out, w, a, ids, pairs, size, activate);
+    } else if (pairs) {
         int jobs = std::min(count, (count + 512) / 2);
         if (up)
             expert_tile<true, true, 128>

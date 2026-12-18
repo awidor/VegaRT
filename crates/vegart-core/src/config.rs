@@ -74,6 +74,12 @@ pub struct PipelineConfig {
     pub enable_w16_dense_cache: bool,
     /// Enable monolithic per-stage HIP graph capture (`T=1..=max_verify_window`).
     pub enable_hip_graphs: bool,
+    /// Reuse expert weights for up to four prompt rows per workgroup.
+    pub nemo_prefill_quads: bool,
+    /// Double-buffered Pixtral layers and 64x64 dense tiles.
+    pub nemo_tiled_vision: bool,
+    /// Capture bounded short-context Nano decode graphs after warmup.
+    pub nemo_decode_graphs: bool,
     /// PLE shard 2 I/O strategy (`ram` default for zero NVMe page faults; `mmap` for low-RAM hosts).
     pub ple_io: PleIoMode,
     /// Keep the main GGUF's pages in the OS page cache after the GPU upload instead of evicting
@@ -204,6 +210,12 @@ pub struct SpeculativeConfig {
     /// Use a single target-only decode batch at or above this many simultaneous
     /// Nano decoders. Zero keeps fixed-depth MTP.
     pub nemo_target_only_at: usize,
+    /// Per-request MTP cost and acceptance feedback on the native Nano path.
+    pub nemo_adaptive_mtp: bool,
+    /// Native Nano speculative groups: 0 serial, 1 combined, 2 PP overlap.
+    pub nemo_batch_mode: u8,
+    /// Stage 1 top-k/min-p sampling using the sequence's own random stream.
+    pub nemo_gpu_sampling: bool,
     /// Enable DFlash2 or native MTP speculative decoding.
     pub enabled: bool,
     /// Enable solo intra-request pipelined `pw=2` (`A/B` split-window + bonus-fork `B`).
@@ -404,6 +416,9 @@ impl Default for PipelineConfig {
             vision_max_tokens: crate::vision::DEFAULT_VISION_MAX_TOKENS,
             enable_w16_dense_cache: false,
             enable_hip_graphs: true,
+            nemo_prefill_quads: false,
+            nemo_tiled_vision: false,
+            nemo_decode_graphs: false,
             ple_io: PleIoMode::Ram,
             retain_weight_page_cache: true,
         }
@@ -500,6 +515,9 @@ impl Default for SpeculativeConfig {
             nemo_gpu_greedy: false,
             nemo_gpu_grammar: false,
             nemo_target_only_at: 0,
+            nemo_adaptive_mtp: false,
+            nemo_batch_mode: 0,
+            nemo_gpu_sampling: false,
             solo_pw2: false,
             solo_rank2_fork_b: false,
             solo_draft_tokens: 7,
@@ -637,6 +655,9 @@ impl RuntimeConfig {
             return Err(VegaError::InvalidConfig(
                 "model.model_id must not be empty".to_string(),
             ));
+        }
+        if self.speculative.nemo_batch_mode > 2 {
+            return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1 or 2".into()));
         }
         let threshold = self.speculative.nemo_target_only_at;
         if threshold != 0 && !(2..=usize::from(self.pipeline.max_active_slots)).contains(&threshold) {

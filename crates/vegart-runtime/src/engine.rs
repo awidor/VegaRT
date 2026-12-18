@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
@@ -16,12 +16,30 @@ use crate::sequence::{InferenceRequest, SequenceEvent};
 
 pub type EngineStatus = ExecutorStatus;
 
+// The command owns the lease: a disconnected HTTP client must not
+// make in-flight GPU work appear idle.
+struct ImageLease(Arc<AtomicUsize>);
+
+impl ImageLease {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for ImageLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 enum EngineCommand {
     Submit {
         req: Box<InferenceRequest>,
         reply: oneshot::Sender<Result<SeqId>>,
     },
     EncodeImage {
+        lease: ImageLease,
         prepared: Box<PreparedImage>,
         reply: oneshot::Sender<Result<EncodedImage>>,
     },
@@ -124,6 +142,7 @@ pub struct EngineHandle {
     vision_min_tokens: u32,
     vision_max_tokens: u32,
     image_cache: Arc<ImageEmbeddingCache>,
+    encoding: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for EngineHandle {
@@ -198,6 +217,7 @@ impl EngineHandle {
 
         let (tx, rx) = oneshot::channel();
         self.send_cmd(EngineCommand::EncodeImage {
+            lease: ImageLease::new(&self.encoding),
             prepared: Box::new(prepared),
             reply: tx,
         })?;
@@ -267,6 +287,7 @@ impl EngineHandle {
             st.backend.prefill_sweeps = st.backend.prefill_sweeps.max(live_sweeps);
             st.backend.prefill_tokens_total = st.backend.prefill_tokens_total.max(live_tokens);
         }
+        st.vision.encoding = self.encoding.load(Ordering::Acquire);
         st.extend_busy_clocks(std::time::Instant::now());
         Ok(st)
     }
@@ -291,7 +312,7 @@ impl EngineHandle {
         let deadline = tokio::time::Instant::now() + drain_timeout;
         loop {
             match self.status().await {
-                Ok(st) if st.active_sequences == 0 && st.waiting_sequences == 0 => break,
+                Ok(st) if st.active_sequences == 0 && st.waiting_sequences == 0 && st.vision.encoding == 0 => break,
                 Err(_) => return,
                 Ok(_) => {
                     if tokio::time::Instant::now() >= deadline {
@@ -403,6 +424,7 @@ impl VegaEngine {
                 vision_min_tokens,
                 vision_max_tokens,
                 image_cache: Arc::new(ImageEmbeddingCache::new(64)),
+                encoding: Arc::default(),
             },
         })
     }
@@ -424,8 +446,9 @@ fn handle_cmd<B: StageBackend>(
             let _ = reply.send(res);
             false
         }
-        EngineCommand::EncodeImage { prepared, reply } => {
+        EngineCommand::EncodeImage { prepared, reply, lease } => {
             let res = executor.encode_image(&prepared);
+            drop(lease);
             executor.publish_status_snapshot();
             let _ = reply.send(res);
             false
@@ -451,4 +474,16 @@ fn handle_cmd<B: StageBackend>(
             true
         }
     }
+}
+
+#[test]
+fn image_work_remains_visible_until_the_command_completes() {
+    let count = Arc::default();
+    let first = ImageLease::new(&count);
+    let second = ImageLease::new(&count);
+    assert_eq!(count.load(Ordering::Acquire), 2);
+    drop(first);
+    assert_eq!(count.load(Ordering::Acquire), 1);
+    drop(second);
+    assert_eq!(count.load(Ordering::Acquire), 0);
 }

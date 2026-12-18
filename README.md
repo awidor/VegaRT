@@ -253,9 +253,9 @@ Set `speculative.nemo_gpu_greedy = true` to opt in to device-side token
 selection on Stage 1. This covers greedy Nano decode (`temperature=0` or
 `top_k=1`) without output probabilities, grammar, bias, token restrictions,
 penalties or an EOS override. It preserves the CPU tie break by lowest
-token ID and checks non-finite logits across the whole row. A sweep that
-also needs dense logits takes the original path. Prefill, decisions with
-logprobs and stochastic draws retain their existing sampling behavior.
+token ID and checks non-finite logits across the whole row. Greedy-only
+sweeps that also need dense logits take the original path. Prefill and
+decisions with logprobs retain their existing sampling behavior.
 The default is off. This setting is independent of MTP depth.
 
 For greedy structured responses, also enable `speculative.nemo_gpu_grammar`.
@@ -270,6 +270,43 @@ usual draft policy. Zero disables this switch. The spec counter
 Compare alternating profiles and check identical outputs on an isolated
 host with `python3 scripts/compare_nano_policy.py --config /path/to/nano.toml`
 using the trial binary described above.
+
+### Optional native Nano optimizations
+
+All six controls below default to off (or zero). Enable them independently
+in the corresponding TOML sections. The GPU path remains limited to native
+Nano. The model pack, context geometry and public sampling defaults are
+unchanged.
+
+| Section | Key | Effect |
+| --- | --- | --- |
+| `speculative` | `nemo_adaptive_mtp` | Measure direct and speculative wall time per committed token within each request and decode group size. Select zero to three drafts using these measurements and acceptance history. Periodically probe for recovery. |
+| `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
+| `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. The target-only cutoff still takes precedence. |
+| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. Each result scatters to the original rank. |
+| `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
+| `pipeline` | `nemo_decode_graphs` | Cache up to twelve single-sequence target graphs per stage, after three warmup launches for each shape. Direct dispatch remains available for sparse attention, images, draft passes and other shapes. |
+
+Stochastic GPU sampling supports temperatures from 0.01 to 10 and
+`top_k=2..64`, or `top_k=0` with positive `min_p`. A broader surviving
+support or an ambiguous probability boundary causes the entire affected
+verification window to use the original CPU sampler. Only consumed draws
+advance the request RNG. Logprob requests, penalties, bias, token
+allowlists, EOS overrides and stochastic grammars stay on the CPU.
+The initial prefill distribution is unchanged. On `/v1/status`, inspect
+`backend.nemo_sample_rows` (compact rows in stochastic batches, including
+greedy neighbours), `nemo_sample_fallbacks` (windows), `nemo_pipelined_pairs`,
+`nemo_graph_captures` and `nemo_graph_replays`. The separate
+`vision.encoding` gauge counts queued or executing image encodes, including
+work before slot admission.
+
+On a dedicated host with Pillow and the eight-slot profile described below,
+retain a baseline `prefill_trials` binary from before these changes. Run
+`python3 scripts/compare_nano_engine.py --config /path/to/nano.toml --reference /path/to/baseline`.
+The [driver](scripts/compare_nano_engine.py) records ordered digests with
+the old binary, then reverses the order of the new binary's profiles each
+round. Add `--large` for the 1280×720 probe. Compare wall time and transfer
+counters against the off arm and check the independent reference digest.
 
 ### Paired Nano load trials
 

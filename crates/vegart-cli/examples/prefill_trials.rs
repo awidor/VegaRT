@@ -53,6 +53,12 @@ struct Profile {
     gpu_greedy: Option<bool>,
     gpu_grammar: Option<bool>,
     target_only_at: Option<usize>,
+    adaptive_mtp: Option<bool>,
+    batch_mode: Option<u8>,
+    quads: Option<bool>,
+    tiled_vision: Option<bool>,
+    graphs: Option<bool>,
+    gpu_sampling: Option<bool>,
 }
 
 impl Profile {
@@ -107,6 +113,24 @@ impl Profile {
         if let Some(threshold) = self.target_only_at {
             cfg.speculative.nemo_target_only_at = threshold;
         }
+        if let Some(enabled) = self.graphs {
+            cfg.pipeline.nemo_decode_graphs = enabled;
+        }
+        if let Some(enabled) = self.tiled_vision {
+            cfg.pipeline.nemo_tiled_vision = enabled;
+        }
+        if let Some(enabled) = self.quads {
+            cfg.pipeline.nemo_prefill_quads = enabled;
+        }
+        if let Some(mode) = self.batch_mode {
+            cfg.speculative.nemo_batch_mode = mode;
+        }
+        if let Some(enabled) = self.adaptive_mtp {
+            cfg.speculative.nemo_adaptive_mtp = enabled;
+        }
+        if let Some(enabled) = self.gpu_sampling {
+            cfg.speculative.nemo_gpu_sampling = enabled;
+        }
         if let Some(k) = self.cap {
             if self.mtp.is_some() || !(1..=3).contains(&k) || !base.speculative.enabled {
                 return Err(VegaError::InvalidConfig(
@@ -127,6 +151,7 @@ impl Profile {
             cfg.speculative.enabled = k != 0;
             cfg.speculative.nemo_target_only_at = 0;
             cfg.speculative.adaptive_spec_backoff = false;
+            cfg.speculative.nemo_adaptive_mtp = false;
             cfg.scheduler.enable_grammar_jump_forward = false;
             if k > 0 {
                 cfg.speculative.min_draft_tokens = k;
@@ -145,6 +170,7 @@ async fn trials<B: StageBackend + 'static>(
     backend: Arc<B>,
     tokenizer: Arc<VegaTokenizer>,
     template: ChatTemplateEngine,
+    configure: fn(&B, &RuntimeConfig) -> Result<()>,
 ) -> Result<()> {
     let grammar_factory = Arc::new(LlguidanceFactory::from_tokenizer_for_vocab(
         &tokenizer,
@@ -168,6 +194,7 @@ async fn trials<B: StageBackend + 'static>(
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
+        configure(&backend, &cfg)?;
         let engine = VegaEngine::spawn(cfg.clone(), backend.clone())?;
         let handle = engine.handle();
         let state = AppState {
@@ -225,7 +252,7 @@ async fn main() -> Result<()> {
             draft_mismatch_period: 0,
             probes: vec![],
         })?);
-        return trials(cfg, backend, tokenizer, ChatTemplateEngine::qwen_default()).await;
+        return trials(cfg, backend, tokenizer, ChatTemplateEngine::qwen_default(), |_, _| Ok(())).await;
     }
     #[cfg(feature = "hip")]
     {
@@ -241,7 +268,7 @@ async fn main() -> Result<()> {
             return Err(VegaError::InvalidConfig("expected Tekken".into()));
         }
         let backend = Arc::new(vegart_hip::NemoBackend::new(&cfg)?);
-        trials(cfg, backend, tokenizer, ChatTemplateEngine::nemo()).await
+        trials(cfg, backend, tokenizer, ChatTemplateEngine::nemo(), vegart_hip::NemoBackend::set_trial_profile).await
     }
     #[cfg(not(feature = "hip"))]
     Err(VegaError::InvalidConfig("build with --features hip or use --mock".into()))
@@ -267,6 +294,12 @@ mod tests {
             gpu_greedy: None,
             gpu_grammar: None,
             target_only_at: None,
+            adaptive_mtp: None,
+            batch_mode: None,
+            quads: None,
+            tiled_vision: None,
+            graphs: None,
+            gpu_sampling: None,
         }
     }
 

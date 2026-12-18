@@ -225,6 +225,7 @@ pub struct Sequence {
     pub spec_acceptance_ema: f64,
     pub spec_backed_off: bool,
     pub spec_probe_countdown: u8,
+    pub(crate) nano_feedback: NanoFeedback,
     /// Per-sequence adaptive solo `pw=2` window tier.
     pub solo_window: SoloWindowState,
 
@@ -293,6 +294,7 @@ impl Sequence {
             spec_acceptance_ema: 0.75,
             spec_backed_off: false,
             spec_probe_countdown: 0,
+            nano_feedback: NanoFeedback::default(),
             solo_window: SoloWindowState::default(),
             preempt_handle: None,
             preempt_resume_phase: None,
@@ -447,6 +449,76 @@ impl Sequence {
         self.phase = SequencePhase::Finished(FinishReason::Cancelled);
         let _ = self.event_tx.send(SequenceEvent::Error(msg));
     }
+}
+
+/// Keep time samples local to one request and one decode width. A cheap
+/// target probe establishes a baseline. Periodic probes can resume drafting
+/// even after a long, unpredictable passage. Grammar jumps bypass this.
+#[derive(Debug, Default)]
+pub(crate) struct NanoFeedback {
+    start: Option<Instant>,
+    lanes: usize,
+    direct: f64,
+    draft: f64,
+    windows: usize,
+    skip: u8,
+}
+
+impl NanoFeedback {
+    pub(crate) fn begin(&mut self, lanes: usize, acceptance: f64, cap: usize) -> usize {
+        if self.lanes != lanes {
+            *self = Self { lanes, ..Self::default() };
+        }
+        self.start = Some(Instant::now());
+        if self.direct == 0.0 {
+            return 0;
+        }
+        if self.windows < 3 {
+            return cap;
+        }
+        if self.skip != 0 {
+            self.skip -= 1;
+            return 0;
+        }
+        if acceptance < 0.32 || (self.draft > self.direct * 1.10 && acceptance < 0.65) {
+            self.skip = 5;
+            return cap.min(1);
+        }
+        if acceptance < 0.48 && self.draft > self.direct * 0.90 {
+            return cap.min(2);
+        }
+        cap
+    }
+
+    pub(crate) fn finish(&mut self, drafted: usize, committed: usize) {
+        if let Some(t) = self.start.take() {
+            let elapsed = t.elapsed().as_secs_f64() / committed.max(1) as f64;
+            let avg = if drafted == 0 {
+                &mut self.direct
+            } else {
+                self.windows += 1;
+                &mut self.draft
+            };
+            *avg = if *avg == 0.0 { elapsed } else { 0.75 * *avg + 0.25 * elapsed };
+        }
+    }
+}
+
+#[test]
+fn nano_feedback_is_bounded_and_recovers() {
+    let mut f = NanoFeedback::default();
+    assert_eq!(f.begin(1, 0.75, 3), 0);
+    f.direct = 1.0;
+    f.draft = 1.3;
+    f.windows = 3;
+    assert_eq!(f.begin(1, 0.4, 3), 1);
+    for _ in 0..5 { assert_eq!(f.begin(1, 0.9, 3), 0); }
+    assert_eq!(f.begin(1, 0.9, 3), 3);
+    f.draft = 1.0;
+    assert_eq!(f.begin(1, 0.4, 3), 2);
+    assert_eq!(f.begin(1, 0.4, 1), 1);
+    assert_eq!(f.begin(3, 0.9, 3), 0);
+    assert_eq!(f.windows, 0);
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+use crate::graph::{GraphCache, GraphKey};
 use std::ffi::c_void;
 use std::mem::size_of_val;
 use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
@@ -32,7 +33,18 @@ struct Step {
 
 unsafe extern "C" {
     fn vegart_nemo_sizes(sizes: *mut u64) -> i32;
-    fn vegart_nemo_forward(step: *const Step, stream: VegaStreamHandle) -> i32;
+    fn vegart_nemo_forward_profile(step: *const Step, quad: u32, stream: VegaStreamHandle) -> i32;
+    fn vegart_nemo_vision_tiled(
+        weights: *const u8,
+        staging: *mut u8,
+        staging_bytes: usize,
+        scratch: *mut u8,
+        pixels: *const f32,
+        width: u32,
+        height: u32,
+        output: *mut f32,
+        stream: VegaStreamHandle,
+    ) -> i32;
     fn vegart_nemo_vision_staged(
         weights: *const u8,
         staging: *mut u8,
@@ -48,7 +60,12 @@ unsafe extern "C" {
 
 #[derive(Debug)]
 pub(super) struct Stage {
+    // Destroy graphs before dropping the stream and their fixed buffers.
+    pub graphs: GraphCache,
+    pub use_graphs: bool,
+    warmup: [[u8; 4]; 3],
     pub stream: HipStream,
+    pub quad: bool,
     weights: DeviceBuf<u8>,
     embedding: Option<DeviceBuf<u8>>,
     meta: DeviceBuf<u8>,
@@ -152,11 +169,11 @@ pub(super) struct VisionScratch {
 }
 
 impl VisionScratch {
-    pub(super) fn new(bytes: usize) -> Result<Self> {
+    pub(super) fn new(bytes: usize, tiled: bool) -> Result<Self> {
         Ok(Self {
             device: DeviceBuf::alloc_uninit(StageId::Stage0, bytes)?,
-            // One layer, shared by every image until elastic unload.
-            staging: PinnedBuf::alloc_zeroed(128 << 20)?,
+            // The alternate copy stream needs a distinct host layer.
+            staging: PinnedBuf::alloc_zeroed(if tiled { 256 << 20 } else { 128 << 20 })?,
         })
     }
 }
@@ -167,6 +184,7 @@ pub(super) struct Tower {
     offset: usize,
     pub bytes: usize,
     pub scratch: Option<VisionScratch>,
+    pub tiled: bool,
 }
 impl Tower {
     pub(super) fn encode(
@@ -182,8 +200,9 @@ impl Tower {
         region(&scratch.device, 0, self.bytes)?;
         // SAFETY: fixed projector section and scratch validated at load, image dimensions
         // checked by encode_image; the C entry point synchronizes its D2H before returning.
+        let encode = if self.tiled { vegart_nemo_vision_tiled } else { vegart_nemo_vision_staged };
         let code = unsafe {
-            vegart_nemo_vision_staged(
+            encode(
                 self.file.as_slice()[self.offset..].as_ptr(),
                 scratch.staging.as_mut_ptr(),
                 scratch.staging.len(),
@@ -271,7 +290,11 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
         let weights = upload(start, sizes[i + 1])?;
         tracing::info!(stage = i, bytes = sizes[i + 1], "NemoChonk stage uploaded");
         Ok(Stage {
+            graphs: GraphCache::new(),
+            use_graphs: cfg.pipeline.nemo_decode_graphs,
+            warmup: [[0; 4]; 3],
             stream,
+            quad: cfg.pipeline.nemo_prefill_quads,
             weights,
             embedding,
             meta: alloc(BATCH * ROW_WORDS * 4 + slots * 1_048_576)?,
@@ -339,6 +362,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             offset,
             bytes: sizes[5],
             scratch: None,
+            tiled: cfg.pipeline.nemo_tiled_vision,
         },
         blocks,
     ))
@@ -380,7 +404,7 @@ impl Stage {
 
     fn launch(&mut self, b: &Batch, mode: u32, rows: usize, draft_offset: usize) -> Result<()> {
         let i = self.stream.stage().index();
-        let params = Step {
+        let mut params = Step {
             stage: i as u32,
             rows: rows as u32,
             mode,
@@ -411,12 +435,47 @@ impl Stage {
                 .as_mut_device_ptr()
                 .wrapping_add(draft_offset * 4),
         };
-        // SAFETY: Batch::append validates bounds before any launch. All buffers are held
-        // under the execution lock through the stream-ordered link/logit download.
-        check_status("nemo_forward", unsafe {
-            vegart_nemo_forward(&params, self.stream.raw())
-        })
+        // Below the sparse indexer's 2048-token threshold, max_end
+        // only sets the attention grid. Unused rows exit via valid(meta).
+        // Positions, slot IDs and page tables are read from device memory.
+        let graph = if self.use_graphs {
+            graph_bucket(&params, !b.images.is_empty())
+        } else {
+            None
+        };
+        let mut replay = None;
+        if let Some((bucket, limit)) = graph {
+            let hits = &mut self.warmup[bucket][rows - 1];
+            if *hits >= 3 {
+                params.max_end = limit;
+                replay = Some(GraphKey::new(self.stream.stage(), rows as u32, false, bucket as u8));
+            } else {
+                *hits += 1;
+            }
+        }
+        let quad = self.quad;
+        // SAFETY: Batch::append validates bounds before any launch. All
+        // tensor addresses are fixed for the lifetime of the stage.
+        let launch = |stream: &HipStream| check_status("nemo_forward", unsafe {
+            vegart_nemo_forward_profile(&params, quad.into(), stream.raw())
+        });
+        if let Some(key) = replay {
+            self.graphs.replay_or_capture(key, &self.stream, launch)
+        } else {
+            launch(&self.stream)
+        }
     }
+}
+
+// At most 12 graphs per stage. Draft offsets, multiple slots, images,
+// partial output rows and sparse attention always use direct dispatch.
+fn graph_bucket(step: &Step, images: bool) -> Option<(usize, u32)> {
+    if images || step.mode != 0 || step.sequences != 1
+        || !(1..=4).contains(&step.rows) || step.rows != step.outputs
+    {
+        return None;
+    }
+    [256, 1024, 2048].into_iter().enumerate().find(|&(_, end)| step.max_end <= end)
 }
 
 /// One compact, stream-ordered response per greedy decode sweep. The first
@@ -424,6 +483,8 @@ impl Stage {
 #[derive(Debug)]
 pub(super) struct Greedy {
     zeros: DeviceBuf<u64>,
+    params: DeviceBuf<u8>,
+    staging: PinnedBuf<u32>,
     output: DeviceBuf<u8>,
     host: PinnedBuf<u32>,
     masks: Option<(PinnedBuf<u32>, DeviceBuf<u8>)>,
@@ -433,6 +494,8 @@ impl Greedy {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             zeros: DeviceBuf::alloc_zeroed(StageId::Stage1, BATCH)?,
+            params: DeviceBuf::alloc_uninit(StageId::Stage1, BATCH * 7 * 4)?,
+            staging: PinnedBuf::alloc_zeroed(BATCH * 7)?,
             output: DeviceBuf::alloc_zeroed(StageId::Stage1, (BATCH + 1) * 4)?,
             host: PinnedBuf::alloc_zeroed(BATCH + 1)?,
             masks: None,
@@ -446,6 +509,81 @@ impl Greedy {
     ) -> Result<Vec<crate::GpuSampledRow>> {
         let masks: Vec<_> = requests.iter().map(|r| r.grammar_mask.as_deref()).collect();
         self.reduce(&stage.stream, &stage.logits, &mut stage.work, &masks)
+    }
+
+    /// Mixed greedy and stochastic windows. No masks or probability
+    /// requests here. The original logits stay intact for dense retries.
+    pub(super) fn draw(
+        &mut self,
+        stage: &mut Stage,
+        requests: &[Option<&crate::GpuRowSampleRequest>],
+    ) -> Result<Vec<u32>> {
+        let n = requests.len();
+        if !(1..=BATCH).contains(&n) {
+            return Err(VegaError::InvalidLayout("invalid Nano draw count".into()));
+        }
+        let src = &mut self.staging.as_mut_slice()[..7 * n];
+        src.fill(0);
+        for (i, request) in requests.iter().enumerate() {
+            // A dense neighbour gets a harmless unused argmax.
+            let Some(r) = request else { continue };
+            let (u, min_p) = r.nano_draw.unwrap_or((0.0, 0.0));
+            if r.compute_logprob || r.draft.is_some() || r.grammar_mask.is_some()
+                || !(0.0..1.0).contains(&u) || !(0.0..=1.0).contains(&min_p)
+                || (r.temperature != 0.0 && (r.nano_draw.is_none() || r.top_k > 64
+                    || !(0.01..=10.0).contains(&r.temperature) || !(0.0..=1.0).contains(&r.top_p)))
+            {
+                return Err(VegaError::InvalidRequest("invalid Nano GPU draw".into()));
+            }
+            src[i] = r.temperature.to_bits();
+            src[n + i] = r.top_p.to_bits();
+            src[2 * n + i] = if r.top_k == 0 { 64 } else { r.top_k };
+            src[3 * n + i] = min_p.to_bits();
+            src[4 * n + i] = u32::from(r.top_k == 0);
+            src[5 * n + i] = u.to_bits() as u32;
+            src[6 * n + i] = (u.to_bits() >> 32) as u32;
+        }
+        let bytes = n * (64 * 32 + 64 * 128 * 8);
+        region(&stage.work, 0, bytes)?;
+        region(&stage.logits, 0, n * VOCAB * 4)?;
+        self.params.put(&stage.stream, 0, src)?;
+        let p = self.params.as_device_ptr().cast::<u32>();
+        let base = self.output.as_mut_device_ptr().cast::<u32>();
+        let desc = ffi::VegaSampleDesc {
+            abi_version: ffi::VEGART_FFI_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::VegaSampleDesc>() as u32,
+            num_rows: n as u32,
+            vocab_size: VOCAB as u32,
+            logits_stride: VOCAB as u32,
+            reserved: 0,
+            logits: stage.logits.as_device_ptr().cast(),
+            grammar_bitmasks: std::ptr::null(),
+            temperatures: p.cast(),
+            top_ps: p.wrapping_add(n).cast(),
+            top_ks: p.wrapping_add(2 * n),
+            philox_seeds: std::ptr::null(),
+            logical_positions: std::ptr::null(),
+            out_tokens: base.wrapping_add(1),
+            out_token_logprobs: std::ptr::null_mut(),
+            device_error_mailbox: base,
+            draft_tokens: std::ptr::null(),
+            draft_q_toks: std::ptr::null(),
+            draft_q_probs: std::ptr::null(),
+            out_verify_stats: std::ptr::null_mut(),
+        };
+        // SAFETY: all seven parameter planes, output and scratch are sized
+        // above and live until the ordered download completes.
+        check_status("nemo_sample", unsafe {
+            ffi::vegart_nemo_sample(&desc, p.wrapping_add(3 * n),
+                stage.work.as_mut_device_ptr().cast(), bytes, stage.stream.raw())
+        })?;
+        let data = &mut self.host.as_mut_slice()[..=n];
+        self.output.get(&stage.stream, 0, data)?;
+        if data[0] != 0 {
+            self.output.clear(0, 4)?;
+            check_status("nemo_sample_mailbox", data[0] as i32)?;
+        }
+        Ok(data[1..].to_vec())
     }
 
     fn reduce(

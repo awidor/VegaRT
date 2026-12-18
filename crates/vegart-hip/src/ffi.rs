@@ -854,6 +854,13 @@ unsafe extern "C" {
         desc: *const VegaSampleDesc,
         stream: VegaStreamHandle,
     ) -> VegaStatus;
+    pub fn vegart_nemo_sample(
+        desc: *const VegaSampleDesc,
+        params: *const u32,
+        scratch: *mut c_void,
+        scratch_bytes: usize,
+        stream: VegaStreamHandle,
+    ) -> VegaStatus;
     pub fn vegart_gpu_sample_batch_fast(
         desc: *const VegaSampleDesc,
         scratch: *mut c_void,

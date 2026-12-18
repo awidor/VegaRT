@@ -90,6 +90,8 @@ pub struct GpuDraftVerify {
 /// `1 MiB/row` FP32 logits D2H + 248K-vocab CPU scans on greedy / Philox-stochastic decode rows.
 #[derive(Clone, Debug)]
 pub struct GpuRowSampleRequest {
+    /// Nano only: (uniform drawn from a cloned request RNG, min_p).
+    pub nano_draw: Option<(f64, f32)>,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
@@ -718,6 +720,16 @@ pub struct BackendStats {
     /// Nano target rows reduced to token IDs on Stage 1 (excluding MTP proposals).
     #[serde(default)]
     pub nemo_greedy_rows: u64,
+    #[serde(default)]
+    pub nemo_sample_rows: u64,
+    #[serde(default)]
+    pub nemo_sample_fallbacks: u64,
+    #[serde(default)]
+    pub nemo_pipelined_pairs: u64,
+    #[serde(default)]
+    pub nemo_graph_captures: u64,
+    #[serde(default)]
+    pub nemo_graph_replays: u64,
     /// Number of compact ID downloads, each including one status word.
     #[serde(default)]
     pub nemo_greedy_batches: u64,
@@ -797,6 +809,12 @@ pub trait StageBackend: Send + Sync {
 
     /// Execute a unified decode or speculative-verify batch across `1..N` active sequences.
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>>;
+
+    /// Two independent groups, with stage 0 of the second issued while
+    /// stage 1 of the first runs. Both groups finish before returning.
+    fn execute_decode_pipeline(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
+        self.execute_decode_batch(inputs)
+    }
 
     /// Execute a Sarathi-style piggybacked mixed batch combining active decode/verify slices and
     /// fair-share prefill slices inside ONE shared MoE weight sweep (`VEGA_BATCH_MIXED`).

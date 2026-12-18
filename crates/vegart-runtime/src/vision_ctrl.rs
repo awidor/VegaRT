@@ -9,6 +9,9 @@ use vegart_hip::StageBackend;
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionStatus {
     pub enabled: bool,
+    /// Outstanding encoder commands, independent of sequence admission.
+    #[serde(default)]
+    pub encoding: usize,
     pub loaded: bool,
     pub vram_bytes: u64,
     pub load_count: u64,
@@ -92,6 +95,7 @@ impl ElasticVisionController {
     pub fn status(&self, backend: &dyn StageBackend) -> VisionStatus {
         VisionStatus {
             enabled: self.enabled,
+            encoding: 0,
             loaded: backend.is_vision_loaded(),
             vram_bytes: if backend.is_vision_loaded() {
                 self.vram_bytes

@@ -88,7 +88,8 @@ def wait_idle(url):
     for _ in range(250):
         st = status(url)
         l3 = st["cache"]["l3_nvme"] or {}
-        if not (st["active_sequences"] or st["waiting_sequences"] or l3.get("async_writes_pending")
+        if not (st["active_sequences"] or st["waiting_sequences"] or st["vision"].get("encoding")
+                or l3.get("async_writes_pending")
                 or l3.get("async_reads_inflight") or l3.get("reserved_write_bytes")):
             break
         time.sleep(.02)

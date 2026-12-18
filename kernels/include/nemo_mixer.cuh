@@ -68,7 +68,7 @@ __global__ void add(float *a, const float *b) {
     int i = blockDim.x * blockIdx.x + threadIdx.x;
     a[i] += b[i];
 }
-inline void moe(Stream s, Scratch a, const Moe &w, const float *x, const float *shortcut, float *out) {
+inline void moe(Stream s, Scratch a, const Moe &w, const float *x, const float *shortcut, float *out, bool quad = false) {
     int n = a.n;
     auto *logits = a.take(512), *latent = a.take(768), *weights = a.take(10);
     auto *ids = reinterpret_cast<int *>(a.take(10));
@@ -78,13 +78,16 @@ inline void moe(Stream s, Scratch a, const Moe &w, const float *x, const float *
     Pair *pairs = nullptr;
     int *size = nullptr;
     if (n >= 16) {
-        pairs = reinterpret_cast<Pair *>(a.take(20));
+        pairs = reinterpret_cast<Pair *>(a.take(40));
         size = reinterpret_cast<int *>(a.p);
-        group_routes<<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
+        if (quad)
+            group_routes<4><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
+        else
+            group_routes<2><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
     }
     linear(s, n, latent, w.reduce, shortcut, temp);
-    experts(s, n * 10, mid, w.w1, latent, temp, ids, pairs, size, true);
-    experts(s, n * 10, down, w.w2, mid, temp, ids, pairs, size, false);
+    experts(s, n * 10, mid, w.w1, latent, temp, ids, pairs, size, true, quad);
+    experts(s, n * 10, down, w.w2, mid, temp, ids, pairs, size, false, quad);
     combine<<<n * 3, 256, 0, s>>>(latent, down, weights);
     norm(s, n, latent, latent, w.norm);
     linear(s, n, out, w.expand, latent, temp);

@@ -192,11 +192,65 @@ void paired_experts() {
     ids.push();
     Matrix weights{w.gpu, rows, cols, Mx};
     experts(nullptr, count, ref.gpu, weights, x.gpu, temp.gpu, ids.gpu, nullptr, nullptr, true);
-    group_routes<<<1, 256>>>(pairs.gpu, size.gpu, ids.gpu, count);
+    group_routes<2><<<1, 256>>>(pairs.gpu, size.gpu, ids.gpu, count);
     experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, true);
     ref.pull();
     out.pull();
     require(out.host == ref.host, "odd expert groups or rank scatter changed activations");
+    group_routes<4><<<1, 256>>>(pairs.gpu, size.gpu, ids.gpu, count);
+    experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, true, true);
+    out.pull();
+    require(out.host == ref.host, "quad rank scatter changed activations");
+}
+void nano_draws() {
+    constexpr unsigned n = 6;
+    Array<float> logits(n * VOCAB), temps(n), tops(n);
+    Array<unsigned> ks(n), params(n * 4), ids(n), mailbox(1);
+    Array<uint8_t> scratch(n * (64 * 32 + 64 * 128 * 8));
+    std::fill(logits.host.begin(), logits.host.end(), -30.f);
+    for (unsigned r = 0; r < n; ++r) {
+        auto *v = logits.host.data() + r * VOCAB;
+        v[7] = 0.f;
+        v[200000] = (r == 1 || r == 2) ? 1.f : 0.f;
+        double u = r == 3 ? .5 : .15;
+        uint64_t bits;
+        std::memcpy(&bits, &u, sizeof(bits));
+        params.host[2 * n + r] = unsigned(bits);
+        params.host[3 * n + r] = unsigned(bits >> 32);
+        temps.host[r] = r == 5 ? 0.f : 1.f;
+        tops.host[r] = r == 2 ? .6f : 1.f;
+        ks.host[r] = r == 4 ? 64 : 2;
+    }
+    // A broad unbounded distribution must never be silently truncated.
+    std::fill_n(logits.host.data() + 4 * VOCAB, 100, 0.f);
+    params.host[n + 4] = 1;
+    float min_p = .005f;
+    std::memcpy(&params.host[4], &min_p, sizeof(float));
+    logits.push(); temps.push(); tops.push(); ks.push(); params.push(); mailbox.push();
+    VegaSampleDesc desc{};
+    desc.abi_version = VEGART_FFI_ABI_VERSION;
+    desc.struct_size = sizeof(desc);
+    desc.num_rows = n;
+    desc.vocab_size = desc.logits_stride = VOCAB;
+    desc.logits = logits.gpu;
+    desc.temperatures = temps.gpu;
+    desc.top_ps = tops.gpu;
+    desc.top_ks = ks.gpu;
+    desc.out_tokens = ids.gpu;
+    desc.device_error_mailbox = mailbox.gpu;
+    auto sample = [&]() {
+        require(vegart_nemo_sample(&desc, params.gpu, scratch.gpu, scratch.host.size(), nullptr) == VEGA_OK,
+                "Nano draw launch");
+        ids.pull(); mailbox.pull();
+    };
+    sample();
+    require(mailbox.host[0] == 0 &&
+            ids.host == std::vector<unsigned>{7, 7, 200000, UINT32_MAX, UINT32_MAX, 7},
+            "Nano CDF order, top-p, ties, boundary fallback or greedy neighbour");
+    logits.host.back() = NAN;
+    logits.push();
+    sample();
+    require(mailbox.host[0] != 0, "Nano stochastic sampler missed invalid losing logit");
 }
 void draft_reduction() {
     constexpr unsigned n = 5;
@@ -302,6 +356,7 @@ int main() {
     rms_rounding();
     projection_tiles();
     paired_experts();
+    nano_draws();
     draft_reduction();
     recurrence_and_rollback();
     std::puts("PASS Nano selection (through 1048576), routing, RMS, tiled projections, MXFP4, MTP and GDP");

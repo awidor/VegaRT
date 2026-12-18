@@ -138,9 +138,13 @@ struct Inner {
 }
 impl Inner {
     fn forward(&mut self, b: &Batch) -> Result<()> {
+        self.stages[0].upload(b)?;
+        self.stages[0].target(b)?;
+        self.handoff(b)
+    }
+
+    fn handoff(&mut self, b: &Batch) -> Result<()> {
         let [a, z] = &mut self.stages;
-        a.upload(b)?;
-        a.target(b)?;
         // S1's input upload is ordered after its preceding sweep and can
         // complete while S0 is processing this one.
         z.upload(b)?;
@@ -152,18 +156,107 @@ impl Inner {
         z.target(b)
     }
 
-    fn read_logits(&mut self, b: &Batch) -> Result<Vec<Vec<f32>>> {
+    fn collect_rows(
+        &mut self, b: &Batch, dec: &[DecodeSeqInput], decode_rows: usize, pure_decode: bool,
+        decoded: &mut Vec<DecodeSeqOutput>,
+    ) -> Result<std::vec::IntoIter<Vec<f32>>> {
+        // Prefill keeps its original dense outputs. A stochastic Nano
+        // sweep may mix compact windows and full-logprob neighbours.
+        let stochastic = decode_rows > 0 && pure_decode && dec.iter()
+            .flat_map(|d| d.gpu_sample_rows.iter().flatten())
+            .any(|r| r.nano_draw.is_some());
+        let greedy = decode_rows > 0 && pure_decode && dec.iter().all(|d| {
+            d.gpu_sample_rows.as_ref().is_some_and(|requests| {
+                requests.len() == d.tokens.len()
+                    && requests.iter().all(|r| {
+                        r.temperature == 0.0 && !r.compute_logprob
+                            && r.draft.is_none()
+                    })
+            })
+        });
+
+        let mut ids = Vec::new().into_iter();
+        let mut draws = Vec::new();
+        let mut logits = if stochastic {
+            let mut requests = Vec::with_capacity(decode_rows);
+            for d in dec {
+                let window = d.gpu_sample_rows.as_ref().filter(|rs| {
+                    rs.len() == d.tokens.len() && rs.iter().all(|r| r.grammar_mask.is_none())
+                });
+                requests.extend((0..d.tokens.len()).map(|i| window.map(|rs| &rs[i])));
+            }
+            let Inner { greedy, stages, .. } = self;
+            draws = greedy.draw(&mut stages[1], &requests)?;
+            Vec::new().into_iter()
+        } else if greedy {
+            let Inner { greedy, stages, stats, .. } = self;
+            let z = &mut stages[1];
+            let requests: Vec<_> = dec.iter()
+                .flat_map(|d| d.gpu_sample_rows.iter().flatten())
+                .collect();
+            let masked = requests.iter().filter(|r| r.grammar_mask.is_some()).count();
+            ids = greedy.select(z, &requests)?.into_iter();
+            if masked != 0 {
+                stats.nemo_grammar_rows += masked as u64;
+                stats.nemo_grammar_h2d_bytes += (decode_rows * (VOCAB / 8)) as u64;
+            }
+            stats.nemo_greedy_rows += decode_rows as u64;
+            stats.nemo_greedy_batches += 1;
+            Vec::new().into_iter()
+        } else {
+            self.read_logits(0, b.outputs as usize)?.into_iter()
+        };
+
+        if !dec.is_empty() {
+            self.stats.decode_sweeps += 1;
+            self.stats.decode_tokens_total += decode_rows as u64;
+            let mut offset = 0;
+            for d in dec {
+                let len = d.tokens.len();
+                let (dense, sampled) = if stochastic {
+                    let span = &draws[offset..offset + len];
+                    let eligible = d.gpu_sample_rows.as_ref().is_some_and(|rs| {
+                        rs.len() == len && rs.iter().all(|r| r.grammar_mask.is_none())
+                    });
+                    if eligible && !span.contains(&u32::MAX) {
+                        self.stats.nemo_sample_rows += len as u64;
+                        let samples = span.iter().map(|&id| GpuSampledRow {
+                            token_id: TokenId::new(id), logprob: 0.0, verify_stats: None,
+                        }).collect();
+                        (Vec::new(), Some(samples))
+                    } else {
+                        self.stats.nemo_sample_fallbacks += u64::from(eligible);
+                        (self.read_logits(offset, len)?, None)
+                    }
+                } else {
+                    (logits.by_ref().take(len).collect(), greedy.then(|| ids.by_ref().take(len).collect()))
+                };
+                offset += len;
+                decoded.push(DecodeSeqOutput {
+                    seq_id: d.seq_id,
+                    logits_per_token: dense,
+                    gpu_sampled: sampled,
+                    post_token_gdn: vec![],
+                    post_token_taps: vec![],
+                    post_token_tail_idx: vec![],
+                });
+            }
+        }
+        Ok(logits)
+    }
+
+    fn read_logits(&mut self, start: usize, rows: usize) -> Result<Vec<Vec<f32>>> {
         let z = &self.stages[1];
         let bounce = self.bounce.as_mut_slice();
-        self.stats.nemo_logits_d2h_bytes += b.outputs as u64 * VOCAB as u64 * 4;
+        self.stats.nemo_logits_d2h_bytes += rows as u64 * VOCAB as u64 * 4;
         // No readback on an intermediate prompt tile: overlap S1[k] with
         // S0[k+1]. Otherwise reuse the now-idle pinned link buffer for a
         // whole verification window, not a blocking copy per vocabulary row.
-        let mut logits = Vec::with_capacity(b.outputs as usize);
-        while logits.len() < b.outputs as usize {
-            let count = (b.outputs as usize - logits.len()).min(bounce.len() / VOCAB);
+        let mut logits = Vec::with_capacity(rows);
+        while logits.len() < rows {
+            let count = (rows - logits.len()).min(bounce.len() / VOCAB);
             let data = &mut bounce[..count * VOCAB];
-            z.logits.get(&z.stream, logits.len() * VOCAB * 4, data)?;
+            z.logits.get(&z.stream, (start + logits.len()) * VOCAB * 4, data)?;
             guard_no_nan_inf(data)?;
             logits.extend(data.chunks_exact(VOCAB).map(<[f32]>::to_vec));
         }
@@ -250,10 +343,37 @@ impl NemoBackend {
             }),
         })
     }
+    /// Switch kernel profiles between quiescent loopback trials without
+    /// reloading weights. The serving API exposes no reconfiguration route.
+    pub fn set_trial_profile(&self, cfg: &RuntimeConfig) -> Result<()> {
+        self.quiesce()?;
+        let mut state = self.lock();
+        // A fresh trial must measure the first image as a cold load.
+        state.tower.scratch = None;
+        state.tower.tiled = cfg.pipeline.nemo_tiled_vision;
+        state.stats.vision_loaded = false;
+        state.stats.vision_vram_bytes = 0;
+        for stage in &mut state.stages {
+            stage.quad = cfg.pipeline.nemo_prefill_quads;
+            stage.use_graphs = cfg.pipeline.nemo_decode_graphs;
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner
             .lock()
             .expect("NemoChonk execution lock poisoned")
+    }
+
+    fn append_decode(&self, batch: &mut Batch, inputs: &[DecodeSeqInput]) -> Result<()> {
+        for d in inputs {
+            batch.append(self, Span {
+                slot: d.slot_id, pos: d.start_pos, tokens: &d.tokens, pages: &d.page_table,
+                images: &[], verify: true, last: true, draft_steps: 0,
+            })?;
+        }
+        Ok(())
     }
 
     fn execute(
@@ -292,21 +412,7 @@ impl NemoBackend {
             b.outputs = 0;
             b.slots = 0;
             if first {
-                for d in dec {
-                    b.append(
-                        self,
-                        Span {
-                            slot: d.slot_id,
-                            pos: d.start_pos,
-                            tokens: &d.tokens,
-                            pages: &d.page_table,
-                            images: &[],
-                            verify: true,
-                            last: true,
-                            draft_steps: 0,
-                        },
-                    )?;
-                }
+                self.append_decode(&mut b, dec)?;
             }
             let decode_rows = b.rows;
             let mut members = Vec::new();
@@ -352,52 +458,11 @@ impl NemoBackend {
             if b.rows == 0 {
                 break;
             }
-            // Keep mixed and heterogeneous sweeps on the dense path so a
-            // neighbour requesting logprobs never loses its vocabulary rows.
-            let greedy = decode_rows > 0 && members.is_empty() && dec.iter().all(|d| {
-                d.gpu_sample_rows.as_ref().is_some_and(|requests| {
-                    requests.len() == d.tokens.len()
-                        && requests.iter().all(|r| {
-                            r.temperature == 0.0 && !r.compute_logprob
-                                && r.draft.is_none()
-                        })
-                })
-            });
             state.forward(&b)?;
-            let mut ids = Vec::new().into_iter();
-            let mut logits = if greedy {
-                let Inner { greedy, stages, stats, .. } = &mut *state;
-                let z = &mut stages[1];
-                let requests: Vec<_> = dec.iter()
-                    .flat_map(|d| d.gpu_sample_rows.iter().flatten())
-                    .collect();
-                let masked = requests.iter().filter(|r| r.grammar_mask.is_some()).count();
-                ids = greedy.select(z, &requests)?.into_iter();
-                if masked != 0 {
-                    stats.nemo_grammar_rows += masked as u64;
-                    stats.nemo_grammar_h2d_bytes += (decode_rows * (VOCAB / 8)) as u64;
-                }
-                stats.nemo_greedy_rows += decode_rows as u64;
-                stats.nemo_greedy_batches += 1;
-                Vec::new().into_iter()
-            } else {
-                state.read_logits(&b)?.into_iter()
-            };
+            let mut logits = state.collect_rows(
+                &b, if first { dec } else { &[] }, decode_rows, members.is_empty(), &mut decoded,
+            )?;
             pending_stage1 = b.outputs == 0;
-            if first && !dec.is_empty() {
-                state.stats.decode_sweeps += 1;
-                state.stats.decode_tokens_total += decode_rows as u64;
-                for d in dec {
-                    decoded.push(DecodeSeqOutput {
-                        seq_id: d.seq_id,
-                        logits_per_token: logits.by_ref().take(d.tokens.len()).collect(),
-                        gpu_sampled: greedy.then(|| ids.by_ref().take(d.tokens.len()).collect()),
-                        post_token_gdn: vec![],
-                        post_token_taps: vec![],
-                        post_token_tail_idx: vec![],
-                    });
-                }
-            }
             first = false;
             if members.is_empty() {
                 break;
@@ -500,6 +565,31 @@ impl StageBackend for NemoBackend {
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
         Ok(self.execute(inputs, &[])?.decode_outputs)
     }
+    fn execute_decode_pipeline(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
+        if inputs.len() < 2 {
+            return self.execute_decode_batch(inputs);
+        }
+        let (left, right) = inputs.split_at(inputs.len() / 2);
+        let (mut a, mut b) = (Batch::default(), Batch::default());
+        self.append_decode(&mut a, left)?;
+        self.append_decode(&mut b, right)?;
+        if a.slots & b.slots != 0 {
+            return Err(VegaError::InvalidLayout("overlapping Nano pipeline slots".into()));
+        }
+        let mut state = self.lock();
+        let mut outputs = Vec::with_capacity(inputs.len());
+        state.forward(&a)?;
+        // The link upload has completed. S0 buffers can now be reused,
+        // but S1 metadata, work and logits remain owned by group A.
+        state.stages[0].upload(&b)?;
+        state.stages[0].target(&b)?;
+        drop(state.collect_rows(&a, left, a.rows, true, &mut outputs)?);
+        state.handoff(&b)?;
+        drop(state.collect_rows(&b, right, b.rows, true, &mut outputs)?);
+        state.stats.nemo_pipelined_pairs += 1;
+        Ok(outputs)
+    }
+
     fn execute_mixed_batch(&self, batch: &MixedBatchInput) -> Result<MixedBatchOutput> {
         self.execute(&batch.decode_slices, &batch.prefill_slices)
     }
@@ -726,7 +816,7 @@ impl StageBackend for NemoBackend {
         let mut state = self.lock();
         let n = state.tower.bytes;
         if state.tower.scratch.is_none() {
-            state.tower.scratch = Some(device::VisionScratch::new(n)?);
+            state.tower.scratch = Some(device::VisionScratch::new(n, state.tower.tiled)?);
         }
         state.stats.vision_loaded = true;
         state.stats.vision_vram_bytes = n as u64;
@@ -783,6 +873,12 @@ impl StageBackend for NemoBackend {
         })
     }
     fn stats(&self) -> BackendStats {
-        self.lock().stats.clone()
+        let state = self.lock();
+        let mut stats = state.stats.clone();
+        for stage in &state.stages {
+            stats.nemo_graph_captures += stage.graphs.captures();
+            stats.nemo_graph_replays += stage.graphs.hits();
+        }
+        stats
     }
 }

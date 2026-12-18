@@ -80,7 +80,12 @@ typedef struct VegaNemoStep {
 
 /* Sizes: embedding, trunk0, trunk1 + MTP, vision, forward scratch, vision scratch. */
 VegaStatus vegart_nemo_sizes(uint64_t sizes[6]);
+VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *step, uint32_t quad, VegaStreamHandle stream);
 VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
+/* Optimized Pixtral uses two 128 MiB pinned host layers and a private copy stream. */
+VegaStatus vegart_nemo_vision_tiled(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
+                                    void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
+                                    float *host_output, VegaStreamHandle stream);
 /* staging is a caller-owned pinned host layer (128 MiB), distinct from device scratch. */
 VegaStatus vegart_nemo_vision_staged(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
                                     void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
@@ -458,6 +463,12 @@ VegaStatus vegart_dflash2_draft_batch_graph_body(
 VegaStatus vegart_gpu_sample_batch(
     const VegaSampleDesc* desc,
     VegaStreamHandle stream
+);
+/* Device params: min_p float bits, uncapped flag, uniform low/high words.
+ * An output of UINT32_MAX requests dense CPU sampling for that sequence. */
+VegaStatus vegart_nemo_sample(
+    const VegaSampleDesc* desc, const uint32_t* params,
+    void* scratch, size_t scratch_bytes, VegaStreamHandle stream
 );
 VegaStatus vegart_gpu_sample_batch_fast(
     const VegaSampleDesc* desc,

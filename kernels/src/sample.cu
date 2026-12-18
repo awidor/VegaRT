@@ -750,9 +750,11 @@ __device__ __forceinline__ int walk_cdf_f64(const double* w, int n, double targe
  * nucleus does not close inside the top 64 are left unhandled for the fallback kernel.
  * With `out_verify_stats`, verified rows also get `VegaSpecVerifyStats` (phase S + end of phase C);
  * phase S only reads LDS that phases A/B finished writing and writes `s_qrank` / `s_vstat`. */
+template <bool nano>
 __global__ void __launch_bounds__(128)
 gpu_sample_topk_merge_kernel(VegaSampleDesc desc, SamplePartEntry* __restrict__ parts,
-                             const float* __restrict__ top_v, const uint32_t* __restrict__ top_i) {
+                             const float* __restrict__ top_v, const uint32_t* __restrict__ top_i,
+                             const uint32_t* nano_params) {
     __shared__ float s_v[kTopKMax];
     __shared__ uint32_t s_i[kTopKMax];
     __shared__ double s_w[kTopKMax];
@@ -863,6 +865,68 @@ gpu_sample_topk_merge_kernel(VegaSampleDesc desc, SamplePartEntry* __restrict__ 
         s_qp[tid] = desc.draft_q_probs[static_cast<size_t>(r) * kVegaQCands + tid];
     }
     __syncthreads();
+
+    // Native Nano verifies greedy drafts using the CPU sampler's ChaCha
+    // uniforms, not a second generator. The common full-vocabulary softmax
+    // denominator cancels in min-p, top-p and the normalized draw. Close
+    // decisions, or a min-p tail beyond 64 ranks, request dense CPU replay.
+    if constexpr (nano) {
+        if (tid != 0) return;
+        desc.out_tokens[r] = kInvalidTok;
+        if (!n_valid) return;
+        const double floor = __uint_as_float(nano_params[r]);
+        const bool uncapped = nano_params[desc.num_rows + r] != 0;
+        const double u = __longlong_as_double(
+            static_cast<unsigned long long>(nano_params[2 * desc.num_rows + r]) |
+            (static_cast<unsigned long long>(nano_params[3 * desc.num_rows + r]) << 32));
+        constexpr double guard = 1e-10;
+        int count = 0;
+        double total = 0;
+        for (int j = 0; j < n_valid; ++j) {
+            double w = s_w[j];
+            if (floor > 0 && fabs(w - floor) < guard) return;
+            if (w < floor) break;
+            total += w;
+            ++count;
+        }
+        if (!count || (uncapped && count == kTopKMax)) return;
+        if (top_p < 1.f) {
+            const double cutoff = total * double(top_p);
+            double prefix = 0;
+            for (int j = 0; j < count; ++j) {
+                prefix += s_w[j];
+                if (fabs(prefix - cutoff) < guard * total) return;
+                if (prefix >= cutoff) {
+                    count = j + 1;
+                    total = prefix;
+                    break;
+                }
+            }
+        }
+        // SequenceSampler walks the surviving candidates by token ID.
+        for (int j = 1; j < count; ++j) {
+            const unsigned id = s_i[j];
+            const double w = s_w[j];
+            int i = j;
+            while (i > 0 && s_i[i - 1] > id) {
+                s_i[i] = s_i[i - 1];
+                s_w[i] = s_w[i - 1];
+                --i;
+            }
+            s_i[i] = id;
+            s_w[i] = w;
+        }
+        double cum = 0;
+        for (int j = 0; j < count; ++j) {
+            cum += s_w[j] / total;
+            if (fabs(cum - u) < guard) return;
+            if (u < cum) {
+                desc.out_tokens[r] = s_i[j];
+                return;
+            }
+        }
+        return;
+    }
 
     /* Phase A (1 thread): top_p nucleus + normalization, sequential FP64 in rank order. */
     if (tid == 0) {
@@ -1442,8 +1506,8 @@ VegaStatus launch_gpu_sample_batch_fast(const VegaSampleDesc* desc, void* scratc
             if (st != VEGA_OK) return st;
         }
 
-        hipLaunchKernelGGL(gpu_sample_topk_merge_kernel,
-                           dim3(desc->num_rows), dim3(128), 0, stream, *desc, parts, top_v, top_i);
+        hipLaunchKernelGGL(gpu_sample_topk_merge_kernel<false>,
+                           dim3(desc->num_rows), dim3(128), 0, stream, *desc, parts, top_v, top_i, nullptr);
         st = status_from_hip(hipGetLastError());
         if (st != VEGA_OK) return st;
     } else {
@@ -1494,4 +1558,34 @@ extern "C" VegaStatus vegart_gpu_sample_batch_fast(
 ) {
     return vegart::kernels::launch_gpu_sample_batch_fast(
         desc, scratch, scratch_bytes, reinterpret_cast<hipStream_t>(stream));
+}
+
+// params consists of four device planes: min_p as float bits, uncapped
+// flag, and low/high words of the previewed double-precision uniform.
+extern "C" VegaStatus vegart_nemo_sample(
+    const VegaSampleDesc* desc, const uint32_t* params,
+    void* scratch, size_t scratch_bytes, VegaStreamHandle stream
+) {
+    using namespace vegart::kernels;
+    if (!desc || !params || !scratch || desc->abi_version != VEGART_FFI_ABI_VERSION ||
+        desc->struct_size != sizeof(VegaSampleDesc) || !desc->num_rows || desc->num_rows > 128 ||
+        desc->vocab_size != 262144 || desc->logits_stride != desc->vocab_size ||
+        !desc->logits || !desc->temperatures || !desc->top_ks || !desc->top_ps ||
+        !desc->out_tokens || !desc->device_error_mailbox || desc->draft_tokens ||
+        desc->out_token_logprobs || desc->out_verify_stats)
+        return VEGA_ERR_INVALID_ARG;
+    auto s = reinterpret_cast<hipStream_t>(stream);
+    const auto rows = desc->num_rows;
+    const size_t off = rows * kSampleParts * sizeof(SamplePartEntry);
+    const size_t elems = rows * kTopKMax * kTopKParts;
+    if (scratch_bytes < off + elems * 8) return VEGA_ERR_INVALID_ARG;
+    auto* parts = static_cast<SamplePartEntry*>(scratch);
+    auto* v = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch) + off);
+    auto* ids = reinterpret_cast<uint32_t*>(v + elems);
+    gpu_sample_fast_max_topk_kernel<<<dim3(rows, kTopKParts), 256, 0, s>>>(*desc, parts, v, ids);
+    if (hipGetLastError() != hipSuccess) return VEGA_ERR_HIP_RUNTIME;
+    gpu_sample_fast_max_merge_128_kernel<<<rows, 128, 0, s>>>(*desc, parts, v, ids);
+    if (hipGetLastError() != hipSuccess) return VEGA_ERR_HIP_RUNTIME;
+    gpu_sample_topk_merge_kernel<true><<<rows, 128, 0, s>>>(*desc, parts, v, ids, params);
+    return vegart::status_from_hip(hipGetLastError());
 }
