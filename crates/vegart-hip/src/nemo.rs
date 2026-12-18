@@ -1,0 +1,744 @@
+//! Native Nano 95B-A7B backend. Physical token records contain all local
+//! attention keys/values and index keys, including the draft cache on stage 1.
+//! No state from a rejected token participates in a shorter causal read.
+mod device;
+
+use crate::backend::*;
+use crate::{DeviceBuf, PinnedBuf, ffi};
+use device::{Stage, Tower, Transfer};
+use std::sync::{Arc, Mutex, MutexGuard};
+use vegart_core::sampling::guard_no_nan_inf;
+use vegart_core::{
+    BlockId, EncodedImage, ImageSpanEmbed, PageId, PreparedImage, Result, RuntimeConfig, SlotId,
+    StageId, TokenId, VegaError, VitGeometry,
+};
+
+const BATCH: usize = 128;
+const ROW_WORDS: usize = 9;
+const H: usize = 3072;
+const VOCAB: usize = 262_144;
+const TAP: usize = H * 4;
+const GDP: usize = (24 * 128 * 64 + 3 * (3072 + 9216 + 4608)) * 4;
+const STATE: [usize; 2] = [17 * GDP, 15 * GDP];
+const STRIDE: [usize; 2] = [4 * 660, 4 * 660 + 1156];
+
+#[derive(Default)]
+struct Batch {
+    // Fixed row header followed by consecutive per-sequence page tables.
+    // Page offsets are word offsets in this same upload.
+    table: Vec<u32>,
+    rows: usize,
+    images: Vec<f32>,
+    end: usize,
+    outputs: u32,
+    slots: u64,
+}
+struct Span<'a> {
+    slot: SlotId,
+    pos: usize,
+    tokens: &'a [TokenId],
+    pages: &'a [PageId],
+    images: &'a [ImageSpanEmbed],
+    verify: bool,
+    last: bool,
+    draft_steps: usize,
+}
+impl Batch {
+    fn append(&mut self, model: &NemoBackend, span: Span<'_>) -> Result<()> {
+        let first = self.rows;
+        let n = span.tokens.len();
+        let slot = span.slot.as_usize();
+        let end = span.pos.saturating_add(n.max(span.draft_steps));
+        if n == 0
+            || first + n > BATCH
+            || (span.verify && n > 4)
+            || slot >= usize::from(model.slots)
+            || self.slots & (1 << slot) != 0
+            || end > model.blocks as usize * 64
+            || span.pages.len() < end.div_ceil(4)
+        {
+            return Err(VegaError::InvalidLayout(
+                "invalid NemoChonk batch, slot or context range".into(),
+            ));
+        }
+        self.slots |= 1 << slot;
+        if self.table.is_empty() {
+            self.table.reserve(BATCH * ROW_WORDS + end.div_ceil(4));
+            self.table.resize(BATCH * ROW_WORDS, 0);
+        }
+        let page_base = self.table.len();
+        for page in &span.pages[..end.div_ceil(4)] {
+            if page.as_u32() >= model.blocks * 16 {
+                return Err(VegaError::InvalidLayout("page outside KV pool".into()));
+            }
+            self.table.push(page.as_u32());
+        }
+        self.end = self.end.max(end);
+        for (i, &token) in span.tokens.iter().enumerate() {
+            if token.as_usize() >= VOCAB {
+                return Err(VegaError::InvalidRequest(format!(
+                    "token {token} outside Tekken vocabulary"
+                )));
+            }
+            let pos = span.pos + i;
+            let mut image = u32::MAX;
+            for embed in span.images {
+                let Some(index) = pos.checked_sub(embed.meta.token_offset) else {
+                    continue;
+                };
+                if index >= embed.meta.token_len() {
+                    continue;
+                }
+                let values = embed
+                    .embeddings
+                    .get(index * H..(index + 1) * H)
+                    .filter(|_| embed.out_dim as usize == H)
+                    .ok_or_else(|| VegaError::InvalidLayout("invalid Pixtral image row".into()))?;
+                image = (self.images.len() / H) as u32;
+                self.images.extend_from_slice(values);
+                break;
+            }
+            let output = if span.verify || (span.last && i + 1 == n) {
+                self.outputs += 1;
+                self.outputs - 1
+            } else {
+                u32::MAX
+            };
+            // Live state is bank 0. Only non-final verify rows need a rollback bank.
+            let save = if span.verify && i + 1 < n {
+                (i + 1) as u32
+            } else {
+                0
+            };
+            let row = self.rows * ROW_WORDS;
+            self.table[row..row + ROW_WORDS].copy_from_slice(&[
+                token.as_u32(),
+                pos as u32,
+                slot as u32,
+                first as u32,
+                n as u32,
+                page_base as u32,
+                image,
+                output,
+                save,
+            ]);
+            self.rows += 1;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    stages: [Stage; 2],
+    tower: Tower,
+    bounce: PinnedBuf<f32>,
+    stats: BackendStats,
+}
+impl Inner {
+    fn forward(&mut self, b: &Batch) -> Result<Vec<Vec<f32>>> {
+        let [a, z] = &mut self.stages;
+        a.upload(b)?;
+        a.target(b)?;
+        // S1's input upload is ordered after its preceding sweep and can
+        // complete while S0 is processing this one.
+        z.upload(b)?;
+        let bounce = self.bounce.as_mut_slice();
+        let link = &mut bounce[..b.rows * H * 4];
+        a.link.get(&a.stream, 0, link)?;
+        z.link.put(&z.stream, 0, link)?;
+        self.stats.stage_link_transfers += 1;
+        z.target(b)?;
+        // No readback on an intermediate prompt tile: overlap S1[k] with
+        // S0[k+1]. Otherwise reuse the now-idle pinned link buffer for a
+        // whole verification window, not a blocking copy per vocabulary row.
+        let mut logits = Vec::with_capacity(b.outputs as usize);
+        while logits.len() < b.outputs as usize {
+            let count = (b.outputs as usize - logits.len()).min(bounce.len() / VOCAB);
+            let data = &mut bounce[..count * VOCAB];
+            z.logits.get(&z.stream, logits.len() * VOCAB * 4, data)?;
+            guard_no_nan_inf(data)?;
+            logits.extend(data.chunks_exact(VOCAB).map(<[f32]>::to_vec));
+        }
+        Ok(logits)
+    }
+    fn snapshot(&mut self, slot: SlotId, tap: bool) -> Result<Vec<u8>> {
+        let mut data = vec![0u8; if tap { TAP } else { STATE.iter().sum() }];
+        if tap {
+            let z = &self.stages[1];
+            z.taps
+                .get(&z.stream, slot.as_usize() * 5 * TAP, &mut data)?;
+        } else {
+            let [a, z] = &self.stages;
+            let (left, right) = data.split_at_mut(STATE[0]);
+            let base = slot.as_usize() * 4;
+            device::both(
+                || a.state.get(&a.stream, base * STATE[0], left),
+                || z.state.get(&z.stream, base * STATE[1], right),
+            )?;
+            self.stats.gdn_d2h_bytes += data.len() as u64;
+        }
+        Ok(data)
+    }
+    fn restore(&mut self, slot: SlotId, tap: bool, data: &[u8]) -> Result<()> {
+        if data.len() != if tap { TAP } else { STATE.iter().sum() } {
+            return Err(VegaError::InvalidLayout(
+                "invalid Nano checkpoint byte count".into(),
+            ));
+        }
+        if tap {
+            let z = &mut self.stages[1];
+            z.taps.put(&z.stream, slot.as_usize() * 5 * TAP, data)?;
+        } else {
+            let [a, z] = &mut self.stages;
+            let (left, right) = data.split_at(STATE[0]);
+            let base = slot.as_usize() * 4;
+            device::both(
+                || a.state.put(&a.stream, base * STATE[0], left),
+                || z.state.put(&z.stream, base * STATE[1], right),
+            )?;
+            self.stats.gdn_h2d_bytes += data.len() as u64;
+        }
+        Ok(())
+    }
+    fn copy_state(&mut self, src: SlotId, bank: usize, dst: SlotId) -> Result<()> {
+        for (s, len) in self.stages.iter_mut().zip(STATE) {
+            s.state.copy(
+                &s.stream,
+                (src.as_usize() * 4 + bank) * len,
+                dst.as_usize() * 4 * len,
+                len,
+            )?;
+        }
+        let z = &mut self.stages[1];
+        z.taps.copy(
+            &z.stream,
+            (src.as_usize() * 5 + bank) * TAP,
+            dst.as_usize() * 5 * TAP,
+            TAP,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct NemoBackend {
+    slots: u16,
+    blocks: u32,
+    inner: Mutex<Inner>,
+}
+impl NemoBackend {
+    pub fn new(cfg: &RuntimeConfig) -> Result<Self> {
+        cfg.validate()?;
+        let (stages, tower, blocks) = device::load(cfg)?;
+        let bounce = PinnedBuf::alloc_zeroed(BATCH * 4 * H)?;
+        Ok(Self {
+            slots: cfg.pipeline.max_active_slots,
+            blocks,
+            inner: Mutex::new(Inner {
+                stages,
+                tower,
+                bounce,
+                stats: BackendStats::default(),
+            }),
+        })
+    }
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .expect("NemoChonk execution lock poisoned")
+    }
+
+    fn execute(
+        &self,
+        dec: &[DecodeSeqInput],
+        prefill: &[SeqExecutionSlice],
+    ) -> Result<MixedBatchOutput> {
+        let mut state = self.lock();
+        let mut decoded = Vec::with_capacity(dec.len());
+        let mut prompts: Vec<_> = prefill
+            .iter()
+            .map(|p| PrefillStepOutput {
+                seq_id: p.seq_id,
+                final_logits: None,
+                checkpoints: Vec::new(),
+            })
+            .collect();
+        let mut done = vec![0; prefill.len()];
+        let mut first = true;
+        let mut pending_stage1 = false;
+        // A short solo prompt otherwise spends half its wall time with one
+        // device idle. Give both stages work without splitting decode rows or
+        // breaking coalescing for multi-prompt batches.
+        let capacity = match prefill {
+            [p] if dec.is_empty() && p.tokens.len() <= 2 * BATCH => {
+                p.tokens.len().div_ceil(3).next_multiple_of(16).max(32)
+            }
+            _ => BATCH,
+        };
+        let mut b = Batch::default();
+        loop {
+            b.table.clear();
+            b.images.clear();
+            b.rows = 0;
+            b.end = 0;
+            b.outputs = 0;
+            b.slots = 0;
+            if first {
+                for d in dec {
+                    b.append(
+                        self,
+                        Span {
+                            slot: d.slot_id,
+                            pos: d.start_pos,
+                            tokens: &d.tokens,
+                            pages: &d.page_table,
+                            images: &[],
+                            verify: true,
+                            last: true,
+                            draft_steps: 0,
+                        },
+                    )?;
+                }
+            }
+            let decode_rows = b.rows;
+            let mut members = Vec::new();
+            for (j, p) in prefill.iter().enumerate() {
+                if b.rows == capacity {
+                    break;
+                }
+                let off = done[j];
+                if off == p.tokens.len() {
+                    continue;
+                }
+                let pos = p
+                    .start_pos
+                    .checked_add(off)
+                    .ok_or_else(|| VegaError::InvalidLayout("prefill position overflow".into()))?;
+                let next = p
+                    .checkpoint_lengths
+                    .iter()
+                    .copied()
+                    .filter(|&v| v > pos)
+                    .min()
+                    .unwrap_or(usize::MAX);
+                let n = (next - pos)
+                    .min(capacity - b.rows)
+                    .min(p.tokens.len() - off);
+                done[j] += n;
+                let last = done[j] == p.tokens.len() && p.compute_final_logits;
+                b.append(
+                    self,
+                    Span {
+                        slot: p.slot_id,
+                        pos,
+                        tokens: &p.tokens[off..off + n],
+                        pages: &p.page_table,
+                        images: &p.image_embeds,
+                        verify: false,
+                        last,
+                        draft_steps: 0,
+                    },
+                )?;
+                members.push((j, last, next == pos + n));
+            }
+            if b.rows == 0 {
+                break;
+            }
+            let mut logits = state.forward(&b)?.into_iter();
+            pending_stage1 = b.outputs == 0;
+            if first && !dec.is_empty() {
+                state.stats.decode_sweeps += 1;
+                state.stats.decode_tokens_total += decode_rows as u64;
+                for d in dec {
+                    decoded.push(DecodeSeqOutput {
+                        seq_id: d.seq_id,
+                        logits_per_token: logits.by_ref().take(d.tokens.len()).collect(),
+                        gpu_sampled: None,
+                        post_token_gdn: vec![],
+                        post_token_taps: vec![],
+                        post_token_tail_idx: vec![],
+                    });
+                }
+            }
+            first = false;
+            if members.is_empty() {
+                break;
+            }
+            let rows = (b.rows - decode_rows) as u64;
+            state.stats.prefill_sweeps += 1;
+            state.stats.prefill_tokens_total += rows;
+            if members.len() > 1 {
+                state.stats.coalesced_multi_prompt_sweeps += 1;
+                state.stats.coalesced_multi_prompt_tokens += rows;
+            }
+            if decode_rows > 0 {
+                state.stats.mixed_batch_sweeps += 1;
+                state.stats.mixed_decode_tokens += decode_rows as u64;
+                state.stats.mixed_prefill_tokens += rows;
+            }
+            for (j, last, capture) in members {
+                let p = &prefill[j];
+                if last {
+                    prompts[j].final_logits = logits.next();
+                }
+                if capture {
+                    let prefix_len = p.start_pos + done[j];
+                    let parked_slot = p
+                        .park_checkpoint
+                        .filter(|v| v.prefix_len == prefix_len)
+                        .map(|v| v.slot);
+                    if let Some(slot) = parked_slot {
+                        if slot.as_u16() >= self.slots || b.slots & (1 << slot.as_usize()) != 0 {
+                            return Err(VegaError::InvalidLayout("invalid parking slot".into()));
+                        }
+                        state.copy_state(p.slot_id, 0, slot)?;
+                        state.stats.checkpoint_parks += 1;
+                        state.stats.checkpoint_park_d2d_bytes +=
+                            (self.gdn_snapshot_bytes() + TAP) as u64;
+                    }
+                    prompts[j].checkpoints.push(PrefillCheckpointCapture {
+                        prefix_len,
+                        parked_slot,
+                        gdn_state: state.snapshot(p.slot_id, false)?,
+                        tap_state: state.snapshot(p.slot_id, true)?,
+                    });
+                }
+            }
+        }
+        if pending_stage1 {
+            state.stages[1].stream.sync()?;
+        }
+        Ok(MixedBatchOutput {
+            decode_outputs: decoded,
+            prefill_outputs: prompts,
+        })
+    }
+}
+
+impl StageBackend for NemoBackend {
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn max_slots(&self) -> u16 {
+        self.slots
+    }
+    fn l1_block_capacity(&self) -> u32 {
+        self.blocks
+    }
+    fn kv_block_bytes_stage(&self, s: StageId) -> usize {
+        STRIDE[s.index()] * 64
+    }
+    fn idx_page_bytes(&self) -> usize {
+        0
+    } // Index keys are in each token, not a pooled page tail.
+    fn gdn_snapshot_bytes(&self) -> usize {
+        STATE.iter().sum()
+    }
+    fn tap_snapshot_bytes(&self) -> usize {
+        TAP
+    }
+    fn quiesce(&self) -> Result<()> {
+        let mut state = self.lock();
+        state.stats.quiesce_calls += 1;
+        let [a, b] = StageId::ALL.map(|s| {
+            ffi::check_status("nemo_quiesce", unsafe {
+                ffi::vegart_stage_quiesce(s.device_ordinal())
+            })
+        });
+        a.and(b)
+    }
+    fn execute_prefill_batch(
+        &self,
+        slices: &[SeqExecutionSlice],
+    ) -> Result<Vec<PrefillStepOutput>> {
+        Ok(self.execute(&[], slices)?.prefill_outputs)
+    }
+    fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
+        Ok(self.execute(inputs, &[])?.decode_outputs)
+    }
+    fn execute_mixed_batch(&self, batch: &MixedBatchInput) -> Result<MixedBatchOutput> {
+        self.execute(&batch.decode_slices, &batch.prefill_slices)
+    }
+    fn draft_dflash2_batch(&self, req: &DraftBatchInput) -> Result<DraftBatchOutput> {
+        let mut state = self.lock();
+        let mut results: Vec<_> = req
+            .slots
+            .iter()
+            .map(|d| DraftSlotResult {
+                seq_id: d.seq_id,
+                draft_tokens: Vec::with_capacity(3),
+                used_warm_taps: d.next_pos > 0,
+                proposals: None,
+            })
+            .collect();
+        // A descending length order makes each subsequent pass a prefix
+        // of the first batch. Keep rows and pages resident on S1; the GPU
+        // advances the seed and position after each independent argmax.
+        let mut b = Batch::default();
+        let mut indices = Vec::with_capacity(req.slots.len());
+        let mut active = [0; 3];
+        for steps in (1..=3).rev() {
+            for (i, d) in req.slots.iter().enumerate() {
+                if d.draft_tokens.min(3) != steps {
+                    continue;
+                }
+                b.append(
+                    self,
+                    Span {
+                        slot: d.slot_id,
+                        pos: d.next_pos,
+                        tokens: &[d.seed_token],
+                        pages: &d.page_table,
+                        images: &[],
+                        verify: false,
+                        last: true,
+                        draft_steps: steps,
+                    },
+                )?;
+                indices.push(i);
+            }
+            active[steps - 1] = indices.len();
+        }
+        if b.rows != 0 {
+            let tokens = state.stages[1].draft(&b, active)?;
+            let mut offset = 0;
+            for count in active.into_iter().take_while(|&n| n != 0) {
+                for (&i, &token) in indices[..count].iter().zip(&tokens[offset..offset + count]) {
+                    results[i].draft_tokens.push(TokenId::new(token));
+                }
+                offset += count;
+                state.stats.draft_passes += 1;
+            }
+        }
+        state.stats.warm_tap_drafts += results.iter().filter(|r| r.used_warm_taps).count() as u64;
+        state.stats.cold_tap_drafts += results.iter().filter(|r| !r.used_warm_taps).count() as u64;
+        Ok(DraftBatchOutput { results })
+    }
+    fn reset_slot(&self, slot: SlotId) -> Result<()> {
+        let mut state = self.lock();
+        for (s, n) in state.stages.iter_mut().zip(STATE) {
+            s.state.clear(slot.as_usize() * 4 * n, n)?;
+        }
+        state.stages[1].taps.clear(slot.as_usize() * 5 * TAP, TAP)
+    }
+    fn readmit_parked_slot(&self, slot: SlotId, expected_gdn: Option<&[u8]>) -> Result<()> {
+        if slot.as_u16() >= self.slots
+            || expected_gdn.is_none_or(|bytes| bytes.len() != self.gdn_snapshot_bytes())
+        {
+            return Err(VegaError::InvalidLayout(
+                "invalid parked Nano checkpoint".into(),
+            ));
+        }
+        // HiCache owns the slot/checkpoint identity. Bank zero is the entire live
+        // state, including the MTP tap; verify banks are overwritten before use.
+        // Unlike Qwen there is no host-side draft ring or PLE window to rebuild.
+        let state = self.lock();
+        for stage in &state.stages {
+            stage.stream.sync()?;
+        }
+        Ok(())
+    }
+    fn snapshot_slot_gdn(&self, slot: SlotId) -> Result<Vec<u8>> {
+        self.lock().snapshot(slot, false)
+    }
+    fn snapshot_slot_taps(&self, slot: SlotId) -> Result<Vec<u8>> {
+        self.lock().snapshot(slot, true)
+    }
+    fn restore_slot_gdn(&self, slot: SlotId, data: &[u8]) -> Result<()> {
+        self.lock().restore(slot, false, data)
+    }
+    fn restore_slot_taps(&self, slot: SlotId, data: &[u8]) -> Result<()> {
+        self.lock().restore(slot, true, data)
+    }
+    fn uses_host_rollback_snapshots(&self) -> bool {
+        false
+    }
+    fn rollback_slot_device_verify(
+        &self,
+        slot: SlotId,
+        last: usize,
+        _len: usize,
+        _page: PageId,
+    ) -> Result<()> {
+        if last >= 3 {
+            return Err(VegaError::InvalidLayout(
+                "MTP rollback outside verify banks".into(),
+            ));
+        }
+        self.lock().copy_state(slot, last + 1, slot)
+    }
+    fn rollback_slot_state(
+        &self,
+        slot: SlotId,
+        gdn: &[u8],
+        tap: &[u8],
+        tail: Option<(PageId, &[Vec<u8>; 2])>,
+    ) -> Result<()> {
+        if tail.is_some_and(|(_, data)| data.iter().any(|b| !b.is_empty())) {
+            return Err(VegaError::InvalidLayout(
+                "NemoChonk has no pooled index tail".into(),
+            ));
+        }
+        let mut state = self.lock();
+        state.restore(slot, false, gdn)?;
+        state.restore(slot, true, tap)
+    }
+    fn copy_kv_block_d2h(&self, block: BlockId) -> Result<[Vec<u8>; 2]> {
+        let mut state = self.lock();
+        let mut data = STRIDE.map(|n| vec![0u8; n * 64]);
+        for (s, bytes) in state.stages.iter().zip(&mut data) {
+            s.kv.get(&s.stream, block.as_usize() * bytes.len(), bytes)?;
+        }
+        state.stats.kv_d2h_bytes += data.iter().map(|v| v.len() as u64).sum::<u64>();
+        Ok(data)
+    }
+    fn copy_kv_block_h2d(&self, block: BlockId, data: &[Vec<u8>; 2]) -> Result<()> {
+        if data.iter().zip(STRIDE).any(|(b, n)| b.len() != 64 * n) {
+            return Err(VegaError::InvalidLayout("invalid Nano KV block".into()));
+        }
+        let mut state = self.lock();
+        for (s, bytes) in state.stages.iter_mut().zip(data) {
+            s.kv.put(&s.stream, block.as_usize() * bytes.len(), bytes)?;
+        }
+        state.stats.kv_h2d_bytes += data.iter().map(|v| v.len() as u64).sum::<u64>();
+        Ok(())
+    }
+    fn copy_kv_blocks_d2h(&self, blocks: &[BlockId]) -> Result<Vec<[Vec<u8>; 2]>> {
+        if blocks.len() < 2 {
+            return blocks
+                .iter()
+                .map(|&id| self.copy_kv_block_d2h(id))
+                .collect();
+        }
+        if blocks.iter().any(|id| id.as_u32() >= self.blocks) {
+            return Err(VegaError::InvalidLayout(
+                "Nano KV spill outside pool".into(),
+            ));
+        }
+        let mut state = self.lock();
+        let read = |s: &Stage| -> Result<Vec<Vec<u8>>> {
+            let size = STRIDE[s.stream.stage().index()] * 64;
+            blocks
+                .iter()
+                .map(|id| {
+                    let mut bytes = vec![0; size];
+                    s.kv.get(&s.stream, id.as_usize() * size, &mut bytes)?;
+                    Ok(bytes)
+                })
+                .collect()
+        };
+        let [a, z] = &state.stages;
+        let [left, right] = device::both(|| read(a), || read(z))?;
+        state.stats.kv_d2h_bytes += (blocks.len() * 64 * (STRIDE[0] + STRIDE[1])) as u64;
+        Ok(left.into_iter().zip(right).map(|(a, z)| [a, z]).collect())
+    }
+    fn copy_kv_blocks_h2d(&self, transfers: &[(BlockId, &[Vec<u8>; 2])]) -> Result<()> {
+        match transfers {
+            [] => return Ok(()),
+            [(id, bytes)] => return self.copy_kv_block_h2d(*id, bytes),
+            _ => {}
+        }
+        if transfers.iter().any(|(id, data)| {
+            id.as_u32() >= self.blocks
+                || data
+                    .iter()
+                    .zip(STRIDE)
+                    .any(|(bytes, n)| bytes.len() != 64 * n)
+        }) {
+            return Err(VegaError::InvalidLayout(
+                "invalid Nano KV restore batch".into(),
+            ));
+        }
+        let mut state = self.lock();
+        let write = |s: &mut Stage| -> Result<()> {
+            let i = s.stream.stage().index();
+            for &(id, bytes) in transfers {
+                s.kv.put(&s.stream, id.as_usize() * STRIDE[i] * 64, &bytes[i])?;
+            }
+            Ok(())
+        };
+        let [a, z] = &mut state.stages;
+        device::both(|| write(a), || write(z))?;
+        state.stats.kv_h2d_bytes += (transfers.len() * 64 * (STRIDE[0] + STRIDE[1])) as u64;
+        Ok(())
+    }
+    fn cow_copy_partial_block(&self, src: BlockId, dst: BlockId, valid: usize) -> Result<()> {
+        if !(1..64).contains(&valid) || src == dst {
+            return Err(VegaError::InvalidLayout("invalid Nano KV fork".into()));
+        }
+        let mut state = self.lock();
+        for (s, n) in state.stages.iter_mut().zip(STRIDE) {
+            s.kv.copy(
+                &s.stream,
+                src.as_usize() * 64 * n,
+                dst.as_usize() * 64 * n,
+                valid * n,
+            )?;
+        }
+        state.stats.cow_partial_copies += 1;
+        Ok(())
+    }
+    fn load_elastic_vision(&self) -> Result<u64> {
+        let mut state = self.lock();
+        let n = state.tower.bytes;
+        if state.tower.scratch.is_none() {
+            state.tower.scratch = Some(DeviceBuf::alloc_uninit(StageId::Stage0, n)?);
+        }
+        state.stats.vision_loaded = true;
+        state.stats.vision_vram_bytes = n as u64;
+        Ok(n as u64)
+    }
+    fn unload_elastic_vision(&self) -> Result<()> {
+        let mut state = self.lock();
+        state.tower.scratch = None;
+        state.stats.vision_loaded = false;
+        state.stats.vision_vram_bytes = 0;
+        Ok(())
+    }
+    fn is_vision_loaded(&self) -> bool {
+        self.lock().tower.scratch.is_some()
+    }
+    fn vision_geometry(&self) -> Option<VitGeometry> {
+        Some(VitGeometry {
+            layers: 30,
+            width: 2048,
+            heads: 16,
+            head_dim: 128,
+            ffn: 6144,
+            patch: 14,
+            merge: 2,
+            image_size: 1540,
+            pos_grid: 110,
+            merger_hidden: 8192,
+            out_dim: H as u32,
+            eps: 1e-5,
+            rope_theta: 10000.,
+            mean: [0.48145466, 0.4578275, 0.40821073],
+            std: [0.26862954, 0.2613026, 0.2757771],
+            patch_taps: 0,
+        })
+    }
+    fn encode_image(&self, img: &PreparedImage) -> Result<EncodedImage> {
+        if !(1..=55).contains(&img.nx)
+            || !(1..=55).contains(&img.ny)
+            || img.width != img.nx * 28
+            || img.height != img.ny * 28
+            || img.chw_f32.len() != (img.width * img.height * 3) as usize
+        {
+            return Err(VegaError::InvalidRequest("invalid Pixtral grid".into()));
+        }
+        let mut out = vec![0.; img.n_tokens() * H];
+        let Inner { tower, stages, .. } = &mut *self.lock();
+        tower.encode(&stages[0].stream, img, &mut out)?;
+        Ok(EncodedImage {
+            nx: img.nx,
+            ny: img.ny,
+            out_dim: H as u32,
+            hash: img.hash,
+            embeddings: Arc::new(out),
+        })
+    }
+    fn stats(&self) -> BackendStats {
+        self.lock().stats.clone()
+    }
+}

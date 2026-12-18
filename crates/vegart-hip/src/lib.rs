@@ -13,6 +13,10 @@ pub mod host_map;
 pub mod l1_sizing;
 pub mod mem;
 pub mod mock_backend;
+#[cfg(feature = "hip")]
+mod nemo;
+#[cfg(feature = "hip")]
+pub use nemo::NemoBackend;
 pub mod pipe_plan;
 pub mod stage_link;
 pub mod stream;

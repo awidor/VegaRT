@@ -267,13 +267,9 @@ fn with_description(label: String, description: Option<String>) -> String {
 impl Read {
     fn parse(question: Question) -> Result<Self> {
         let (name, instructions, kind, values, options) = match question {
-            Question::Predicate { name, instructions } => (
-                name,
-                instructions,
-                Kind::Predicate,
-                vec![],
-                vec!["True".into(), "False".into()],
-            ),
+            Question::Predicate { name, instructions } => {
+                (name, instructions, Kind::Predicate, vec![], vec![])
+            }
             Question::Choice {
                 name,
                 instructions,
@@ -331,18 +327,18 @@ impl Read {
                 criteria,
             } => {
                 let c = criteria.unwrap_or_default();
-                let yes = c
-                    .yes
-                    .as_ref()
-                    .map(describe)
-                    .transpose()?
-                    .unwrap_or("True".into());
-                let no =
-                    c.no.as_ref()
-                        .map(describe)
-                        .transpose()?
-                        .unwrap_or("False".into());
-                (instructions, Kind::Predicate, vec![], vec![yes, no])
+                let options = match (c.yes.as_ref(), c.no.as_ref()) {
+                    (None, None) => vec![],
+                    (yes, no) => vec![
+                        yes.map(describe)
+                            .transpose()?
+                            .unwrap_or_else(|| "True".into()),
+                        no.map(describe)
+                            .transpose()?
+                            .unwrap_or_else(|| "False".into()),
+                    ],
+                };
+                (instructions, Kind::Predicate, vec![], options)
             }
             SystemQuestion::Choice {
                 instructions,
@@ -436,10 +432,27 @@ impl Read {
                 }
             }
         }
-        if labels.len() != self.options.len() {
+        let expected = if self.kind == Kind::Predicate {
+            2
+        } else {
+            self.options.len()
+        };
+        if labels.len() != expected {
             return Err(invalid(
                 "tokenizer lacks enough distinct single-token labels",
             ));
+        }
+        if self.kind == Kind::Predicate && self.options.is_empty() {
+            // Nano overpredicts Yes when given a redundant Yes/True, No/False legend.
+            // Keep explicit System One criteria and the Qwen prompt intact.
+            if tokenizer.is_tekken() {
+                self.instructions.text.push_str(&format!(
+                    "\nAnswer with only {} or {}.",
+                    labels[0], labels[1]
+                ));
+                return Ok(());
+            }
+            self.options = vec!["True".into(), "False".into()];
         }
         for (label, option) in labels.iter().zip(&self.options) {
             self.instructions

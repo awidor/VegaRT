@@ -565,6 +565,9 @@ pub fn prepare_image_bytes(
     let hash = ImageHash::from_bytes(bytes);
     let (w, h, rgb) = decode_image_to_rgb8(bytes)?;
     let align = geom.align();
+    if geom.patch == 14 && geom.merge == 2 && geom.image_size == 1540 {
+        return Ok(prepare_pixtral(hash, w, h, &rgb, geom, max_tokens));
+    }
     let patch_area = geom.patch_area();
     let min_px = min_tokens.saturating_mul(patch_area);
     let max_px = max_tokens.saturating_mul(patch_area);
@@ -595,6 +598,48 @@ pub fn prepare_image_bytes(
         hash,
         chw_f32: chw,
     })
+}
+
+// Tekken v15 covers the entire image with a ceil-rounded grid. Area resampling
+// is done in float before CLIP normalization, without ChatML's center padding.
+fn prepare_pixtral(hash: ImageHash, w: u32, h: u32, rgb: &[u8], g: &VitGeometry, max_tokens: u32) -> PreparedImage {
+    let align = g.align();
+    let ratio = (f64::from(w.max(h)) / f64::from(g.image_size)).max(1.0);
+    let grid = |n| ((f64::from(n) / ratio).round_ties_even() as u32).max(1).div_ceil(align);
+    let (mut nx, mut ny) = (grid(w), grid(h));
+    while nx * ny > max_tokens.max(1) {
+        if nx > 1 && (ny == 1 || u64::from(nx)*u64::from(h) > u64::from(ny)*u64::from(w)) {
+            nx -= 1;
+        } else {
+            ny -= 1;
+        }
+    }
+    let (width, height) = (nx * align, ny * align);
+    let plane = (width * height) as usize;
+    let mut chw_f32 = vec![0.0; 3 * plane];
+    let sx = f64::from(w) / f64::from(width);
+    let sy = f64::from(h) / f64::from(height);
+    for y in 0..height {
+        let y0 = f64::from(y)*sy;
+        let y1 = f64::from(y+1)*sy;
+        for x in 0..width {
+            let x0 = f64::from(x)*sx;
+            let x1 = f64::from(x+1)*sx;
+            let mut sum = [0.0; 3];
+            for j in y0 as u32..(y1.ceil() as u32).min(h) {
+                let dy = y1.min(f64::from(j+1))-y0.max(f64::from(j));
+                for i in x0 as u32..(x1.ceil() as u32).min(w) {
+                    let dx = x1.min(f64::from(i+1))-x0.max(f64::from(i));
+                    for c in 0..3 { sum[c] += f64::from(rgb[(j*w+i) as usize*3+c])*dx*dy; }
+                }
+            }
+            for c in 0..3 {
+                let v = (sum[c]/(sx*sy)) as f32;
+                chw_f32[c*plane+(y*width+x) as usize] = (v/255.0-g.mean[c])/g.std[c];
+            }
+        }
+    }
+    PreparedImage { width, height, nx, ny, hash, chw_f32 }
 }
 
 /// Thread-safe bounded LRU cache of encoded vision embeddings keyed by `(ImageHash, min_tokens, max_tokens)`.

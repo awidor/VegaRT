@@ -119,6 +119,11 @@ pub struct AnthropicThinking {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct AnthropicOutputConfig {
+    pub effort: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct AnthropicMessagesRequest {
     #[serde(default)]
     pub model: Option<String>,
@@ -146,6 +151,7 @@ pub struct AnthropicMessagesRequest {
     pub stream: bool,
     #[serde(default)]
     pub thinking: Option<AnthropicThinking>,
+    pub output_config: Option<AnthropicOutputConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -163,6 +169,7 @@ pub struct AnthropicCountTokensRequest {
     pub stable_tools: bool,
     #[serde(default)]
     pub thinking: Option<AnthropicThinking>,
+    pub output_config: Option<AnthropicOutputConfig>,
 }
 
 enum AnthStreamOutcome {
@@ -199,8 +206,12 @@ pub async fn messages_handler(
         Err(e) => return anthropic_error_response(e),
     };
 
-    let enable_thinking = match resolve_anthropic_thinking(req.thinking.as_ref()) {
-        Ok(enabled) => enabled,
+    let (enable_thinking, effort) = match resolve_anthropic_thinking(
+        req.thinking.as_ref(),
+        req.output_config.as_ref(),
+        state.tokenizer.is_tekken(),
+    ) {
+        Ok(options) => options,
         Err(e) => return anthropic_error_response(e),
     };
 
@@ -218,11 +229,12 @@ pub async fn messages_handler(
     let effective_tools = plan.tools;
     let tool_schema = plan.policy;
 
-    let rendered = match state.template.render_and_tokenize(
+    let rendered = match state.template.render_and_tokenize_with_options(
         &normalized,
         effective_tools.as_deref(),
         true,
         enable_thinking,
+        effort,
         &state.tokenizer,
     ) {
         Ok(r) => r,
@@ -235,6 +247,7 @@ pub async fn messages_handler(
     };
 
     let sampling = match build_sampling_params(
+        state.engine.is_nemo(),
         Some(req.max_tokens),
         req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,
@@ -694,8 +707,12 @@ pub async fn count_tokens_handler(
         Err(e) => return anthropic_error_response(e),
     };
 
-    let enable_thinking = match resolve_anthropic_thinking(req.thinking.as_ref()) {
-        Ok(enabled) => enabled,
+    let (enable_thinking, effort) = match resolve_anthropic_thinking(
+        req.thinking.as_ref(),
+        req.output_config.as_ref(),
+        state.tokenizer.is_tekken(),
+    ) {
+        Ok(options) => options,
         Err(e) => return anthropic_error_response(e),
     };
 
@@ -712,11 +729,12 @@ pub async fn count_tokens_handler(
     };
     let effective_tools = plan.tools;
 
-    let rendered = match state.template.render_and_tokenize(
+    let rendered = match state.template.render_and_tokenize_with_options(
         &normalized,
         effective_tools.as_deref(),
         true,
         enable_thinking,
+        effort,
         &state.tokenizer,
     ) {
         Ok(r) => r,
@@ -746,11 +764,22 @@ pub async fn count_tokens_handler(
         .into_response()
 }
 
-fn resolve_anthropic_thinking(thinking: Option<&AnthropicThinking>) -> vegart_core::Result<bool> {
-    match thinking.map(|t| t.kind.to_ascii_lowercase()).as_deref() {
-        None | Some("disabled") => Ok(false),
-        Some("enabled" | "adaptive") => Ok(true),
-        _ => Err(VegaError::InvalidRequest("unsupported thinking type".into())),
+fn resolve_anthropic_thinking<'a>(
+    thinking: Option<&AnthropicThinking>,
+    output: Option<&'a AnthropicOutputConfig>,
+    tekken: bool,
+) -> vegart_core::Result<(bool, Option<&'a str>)> {
+    let Some(thinking) = thinking else {
+        return Ok((false, None));
+    };
+    let kind = thinking.kind.as_str();
+    if kind.eq_ignore_ascii_case("disabled") {
+        Ok((false, None))
+    } else if kind.eq_ignore_ascii_case("enabled") || kind.eq_ignore_ascii_case("adaptive") {
+        let effort = output.filter(|_| tekken).and_then(|cfg| cfg.effort.as_deref());
+        Ok((true, effort))
+    } else {
+        Err(VegaError::InvalidRequest("unsupported thinking type".into()))
     }
 }
 

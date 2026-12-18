@@ -1,0 +1,398 @@
+use std::ffi::c_void;
+use std::mem::size_of_val;
+use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
+
+use super::{BATCH, Batch, H, ROW_WORDS, STATE, STRIDE, TAP, VOCAB};
+use crate::ffi::{self, VegaStreamHandle, check_status};
+use crate::l1_sizing::{L1GpuBudget, plan_l1_auto_blocks};
+use crate::{DeviceBuf, HipStream, HostFileMap, PodZeroable, StreamKind};
+
+#[repr(C)]
+struct Step {
+    stage: u32,
+    rows: u32,
+    mode: u32,
+    max_end: u32,
+    outputs: u32,
+    stride: u32,
+    sequences: u32,
+    embedding: *const u8,
+    weights: *const u8,
+    meta: *mut u8,
+    pages: *const u8,
+    images: *const u8,
+    kv: *mut u8,
+    state: *mut u8,
+    taps: *mut u8,
+    link: *mut u8,
+    work: *mut u8,
+    logits: *mut u8,
+    draft_tokens: *mut u8,
+}
+
+unsafe extern "C" {
+    fn vegart_nemo_sizes(sizes: *mut u64) -> i32;
+    fn vegart_nemo_forward(step: *const Step, stream: VegaStreamHandle) -> i32;
+    fn vegart_nemo_vision(
+        weights: *const u8,
+        scratch: *mut u8,
+        pixels: *const f32,
+        width: u32,
+        height: u32,
+        output: *mut f32,
+        stream: VegaStreamHandle,
+    ) -> i32;
+}
+
+#[derive(Debug)]
+pub(super) struct Stage {
+    pub stream: HipStream,
+    weights: DeviceBuf<u8>,
+    embedding: Option<DeviceBuf<u8>>,
+    meta: DeviceBuf<u8>,
+    draft_tokens: DeviceBuf<u8>,
+    images: DeviceBuf<u8>,
+    pub state: DeviceBuf<u8>,
+    pub taps: DeviceBuf<u8>,
+    pub link: DeviceBuf<u8>,
+    pub logits: DeviceBuf<u8>,
+    pub kv: DeviceBuf<u8>,
+    work: DeviceBuf<u8>,
+}
+
+// A Buffer transfer always fences the borrowed host slice before returning.
+// The backend mutex serializes all access to a stage, including CoW and spills.
+pub(super) trait Transfer {
+    fn put<T: PodZeroable>(&mut self, stream: &HipStream, off: usize, src: &[T]) -> Result<()>;
+    fn get<T: PodZeroable>(&self, stream: &HipStream, off: usize, dst: &mut [T]) -> Result<()>;
+    fn copy(&mut self, stream: &HipStream, src: usize, dst: usize, len: usize) -> Result<()>;
+    fn clear(&mut self, off: usize, len: usize) -> Result<()>;
+}
+fn region(buf: &DeviceBuf<u8>, off: usize, n: usize) -> Result<()> {
+    if n > buf.len() || off > buf.len() - n {
+        return Err(VegaError::InvalidLayout(
+            "NemoChonk transfer out of bounds".into(),
+        ));
+    }
+    check_status("set_device", unsafe {
+        ffi::vegart_set_device(buf.stage().device_ordinal())
+    })
+}
+unsafe fn transfer(
+    s: &HipStream,
+    dst: *mut c_void,
+    src: *const c_void,
+    n: usize,
+    kind: i32,
+) -> Result<()> {
+    // SAFETY: Transfer methods validate both endpoints; neither lease expires before sync.
+    check_status("nemo_copy", unsafe {
+        ffi::vegart_memcpy_async(dst, src, n, kind, s.raw())
+    })?;
+    s.sync()
+}
+impl Transfer for DeviceBuf<u8> {
+    fn put<T: PodZeroable>(&mut self, s: &HipStream, off: usize, src: &[T]) -> Result<()> {
+        let n = size_of_val(src);
+        region(self, off, n)?;
+        unsafe {
+            transfer(
+                s,
+                self.as_mut_device_ptr().add(off).cast(),
+                src.as_ptr().cast(),
+                n,
+                ffi::VEGA_MEMCPY_H2D,
+            )
+        }
+    }
+    fn get<T: PodZeroable>(&self, s: &HipStream, off: usize, dst: &mut [T]) -> Result<()> {
+        let n = size_of_val(dst);
+        region(self, off, n)?;
+        unsafe {
+            transfer(
+                s,
+                dst.as_mut_ptr().cast(),
+                self.as_device_ptr().add(off).cast(),
+                n,
+                ffi::VEGA_MEMCPY_D2H,
+            )
+        }
+    }
+    fn copy(&mut self, s: &HipStream, src: usize, dst: usize, n: usize) -> Result<()> {
+        region(self, src, n)?;
+        region(self, dst, n)?;
+        unsafe {
+            transfer(
+                s,
+                self.as_mut_device_ptr().add(dst).cast(),
+                self.as_device_ptr().add(src).cast(),
+                n,
+                ffi::VEGA_MEMCPY_D2D,
+            )
+        }
+    }
+    fn clear(&mut self, off: usize, len: usize) -> Result<()> {
+        region(self, off, len)?;
+        check_status("nemo_reset", unsafe {
+            ffi::vegart_memset_zero(
+                self.stage().device_ordinal(),
+                self.as_mut_device_ptr().add(off).cast(),
+                len,
+            )
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Tower {
+    file: HostFileMap,
+    offset: usize,
+    pub bytes: usize,
+    pub scratch: Option<DeviceBuf<u8>>,
+}
+impl Tower {
+    pub(super) fn encode(
+        &mut self,
+        s: &HipStream,
+        img: &PreparedImage,
+        out: &mut [f32],
+    ) -> Result<()> {
+        let scratch = self
+            .scratch
+            .as_mut()
+            .ok_or_else(|| VegaError::InvalidRequest("vision is not loaded".into()))?;
+        region(scratch, 0, self.bytes)?;
+        // SAFETY: fixed projector section and scratch validated at load, image dimensions
+        // checked by encode_image; the C entry point synchronizes its D2H before returning.
+        let code = unsafe {
+            vegart_nemo_vision(
+                self.file.as_slice()[self.offset..].as_ptr(),
+                scratch.as_mut_device_ptr(),
+                img.chw_f32.as_ptr(),
+                img.width,
+                img.height,
+                out.as_mut_ptr(),
+                s.raw(),
+            )
+        };
+        if code != 0 {
+            s.sync()?;
+        }
+        check_status("nemo_vision", code)
+    }
+}
+
+// Two independent PCIe links. Join the worker even if the second copy
+// fails, before either host slice or the mapped model can be released.
+pub(super) fn both<T: Send>(
+    first: impl FnOnce() -> Result<T> + Send,
+    second: impl FnOnce() -> Result<T>,
+) -> Result<[T; 2]> {
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(first);
+        let second = second();
+        let first = worker
+            .join()
+            .map_err(|_| VegaError::Internal("NemoChonk S0 transfer panicked".into()))?;
+        Ok([first?, second?])
+    })
+}
+
+pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
+    let path = cfg
+        .model
+        .nemo_path
+        .as_deref()
+        .ok_or_else(|| VegaError::InvalidConfig("missing model.nemo_path".into()))?;
+    // SAFETY: like the GGUF backend this maps an immutable artifact. The converter publishes
+    // by rename, never truncates an active mapping. Keep the vision view for on-demand uploads.
+    let file = unsafe { HostFileMap::open_mmap_unchecked(path, false)? }
+        .with_retained_page_cache(cfg.pipeline.retain_weight_page_cache);
+    let mut sizes = [0u64; 6];
+    check_status("nemo_sizes", unsafe {
+        vegart_nemo_sizes(sizes.as_mut_ptr())
+    })?;
+    let sizes = sizes.map(|n| n as usize);
+    let data = file.as_slice();
+    if data.len() != 4096 + sizes[..4].iter().sum::<usize>()
+        || &data[..8] != b"VEGANMO1"
+        || data[8..40]
+            .chunks_exact(8)
+            .zip(sizes)
+            .any(|(b, n)| b != n.to_le_bytes())
+    {
+        return Err(VegaError::PackParse(
+            "expected a complete VEGANMO1 Nano 95B-A7B pack".into(),
+        ));
+    }
+    let slots = cfg.pipeline.max_active_slots as usize;
+    let create = |id: StageId| -> Result<Stage> {
+        let i = id.index();
+        let stream = HipStream::new(id, StreamKind::Compute)?;
+        let alloc = |len| DeviceBuf::alloc_uninit(id, len);
+        let upload = |offset: usize, len: usize| -> Result<DeviceBuf<u8>> {
+            let mut buf = alloc(len)?;
+            const CHUNK: usize = 64 << 20;
+            for (j, chunk) in data[offset..offset + len].chunks(CHUNK).enumerate() {
+                buf.put(&stream, j * CHUNK, chunk)?;
+            }
+            Ok(buf)
+        };
+        // Keep the seed lookup local to the MTP head. No S0 round trip is
+        // needed between draft steps; the on-disk embedding is still shared.
+        let embedding = if i == 0 || cfg.speculative.enabled {
+            Some(upload(4096, sizes[0])?)
+        } else {
+            None
+        };
+        let start = 4096 + sizes[..=i].iter().sum::<usize>();
+        let weights = upload(start, sizes[i + 1])?;
+        tracing::info!(stage = i, bytes = sizes[i + 1], "NemoChonk stage uploaded");
+        Ok(Stage {
+            stream,
+            weights,
+            embedding,
+            meta: alloc(BATCH * ROW_WORDS * 4 + slots * 1_048_576)?,
+            draft_tokens: alloc(if i == 1 && cfg.speculative.enabled {
+                slots * 3 * 4
+            } else {
+                0
+            })?,
+            images: alloc(if i == 0 { BATCH * H * 4 } else { 0 })?,
+            state: DeviceBuf::alloc_zeroed(id, slots * 4 * STATE[i])?,
+            taps: DeviceBuf::alloc_zeroed(id, if i == 1 { slots * 5 * TAP } else { 0 })?,
+            link: alloc(BATCH * 4 * H * 4)?,
+            logits: alloc(if i == 1 { slots * 4 * VOCAB * 4 } else { 0 })?,
+            kv: alloc(0)?,
+            work: alloc(sizes[4])?,
+        })
+    };
+    let mut stages = both(|| create(StageId::Stage0), || create(StageId::Stage1))?;
+    let mut budgets = Vec::with_capacity(2);
+    for id in StageId::ALL {
+        let (mut free, mut total) = (0, 0);
+        check_status("nemo_mem_info", unsafe {
+            ffi::vegart_device_mem_info(id.device_ordinal(), &mut free, &mut total)
+        })?;
+        let vision = if id == StageId::Stage0 && cfg.pipeline.elastic_vision {
+            sizes[5] as u64
+        } else {
+            0
+        };
+        budgets.push(L1GpuBudget {
+            free_bytes: free as u64,
+            block_bytes: 64 * STRIDE[id.index()] as u64,
+            keep_free_bytes: cfg
+                .cache
+                .l1_auto_min_free_vram_mib
+                .saturating_mul(1 << 20)
+                .saturating_add(vision),
+        });
+    }
+    let cap = cfg
+        .cache
+        .l1_blocks_override
+        .unwrap_or(cfg.cache.l1_auto_max_blocks);
+    let blocks = plan_l1_auto_blocks(0, cap, &budgets);
+    if blocks == 0 || cfg.cache.l1_blocks_override.is_some_and(|n| n > blocks) {
+        return Err(VegaError::CapacityExhausted(format!(
+            "NemoChonk: {blocks} blocks available, requested {cap}; {budgets:?}"
+        )));
+    }
+    for id in StageId::ALL {
+        stages[id.index()].kv =
+            DeviceBuf::alloc_zeroed(id, blocks as usize * 64 * STRIDE[id.index()])?;
+    }
+    let offset = data.len() - sizes[3];
+    tracing::info!(
+        blocks,
+        context = blocks * 64,
+        ?budgets,
+        "NemoChonk shared KV pool"
+    );
+    Ok((
+        stages,
+        Tower {
+            file,
+            offset,
+            bytes: sizes[5],
+            scratch: None,
+        },
+        blocks,
+    ))
+}
+
+impl Stage {
+    pub(super) fn upload(&mut self, b: &Batch) -> Result<()> {
+        self.meta.put(&self.stream, 0, &b.table)?;
+        if !b.images.is_empty() && self.stream.stage() == StageId::Stage0 {
+            self.images.put(&self.stream, 0, &b.images)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn target(&mut self, b: &Batch) -> Result<()> {
+        self.launch(b, 0, b.rows, 0)
+    }
+
+    pub(super) fn draft(&mut self, b: &Batch, active: [usize; 3]) -> Result<Vec<u32>> {
+        if self.embedding.is_none() {
+            return Err(VegaError::InvalidConfig("MTP disabled".into()));
+        }
+        self.upload(b)?;
+        let mut total = 0;
+        for (depth, rows) in active.into_iter().enumerate() {
+            if rows == 0 {
+                break;
+            }
+            self.launch(b, if depth == 0 { 1 } else { 2 }, rows, total)?;
+            total += rows;
+        }
+        let mut tokens = vec![0; total];
+        self.draft_tokens.get(&self.stream, 0, &mut tokens)?;
+        if tokens.iter().any(|&id| id >= VOCAB as u32) {
+            return Err(VegaError::Internal("non-finite Nano draft logits".into()));
+        }
+        Ok(tokens)
+    }
+
+    fn launch(&mut self, b: &Batch, mode: u32, rows: usize, draft_offset: usize) -> Result<()> {
+        let i = self.stream.stage().index();
+        let params = Step {
+            stage: i as u32,
+            rows: rows as u32,
+            mode,
+            max_end: b.end as u32,
+            outputs: if mode == 0 { b.outputs } else { rows as u32 },
+            stride: STRIDE[i] as u32,
+            sequences: if mode == 0 {
+                b.slots.count_ones()
+            } else {
+                rows as u32
+            },
+            embedding: self
+                .embedding
+                .as_ref()
+                .map_or(std::ptr::null(), DeviceBuf::as_device_ptr),
+            weights: self.weights.as_device_ptr(),
+            meta: self.meta.as_mut_device_ptr(),
+            pages: self.meta.as_device_ptr(),
+            images: self.images.as_device_ptr(),
+            kv: self.kv.as_mut_device_ptr(),
+            state: self.state.as_mut_device_ptr(),
+            taps: self.taps.as_mut_device_ptr(),
+            link: self.link.as_mut_device_ptr(),
+            work: self.work.as_mut_device_ptr(),
+            logits: self.logits.as_mut_device_ptr(),
+            draft_tokens: self
+                .draft_tokens
+                .as_mut_device_ptr()
+                .wrapping_add(draft_offset * 4),
+        };
+        // SAFETY: Batch::append validates bounds before any launch. All buffers are held
+        // under the execution lock through the stream-ordered link/logit download.
+        check_status("nemo_forward", unsafe {
+            vegart_nemo_forward(&params, self.stream.raw())
+        })
+    }
+}

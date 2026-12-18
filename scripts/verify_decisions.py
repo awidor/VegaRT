@@ -1,4 +1,4 @@
-"""Check both decision APIs against a running Qwen server using synthetic inputs."""
+"""Check both decision APIs against a running VegaRT server using synthetic inputs."""
 import argparse
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -50,6 +50,20 @@ def verify(base: str) -> None:
     print("System One", system["answers"], flush=True)
     assert system["answers"]["team"]["choice"] == "billing"
     assert abs(system["answers"]["billing"]["noul"] - answers[0]["probability"]) < .01
+    # Swap the evidence and question order. A constant Yes or a positional
+    # preference must fail on the same pair of questions in both APIs.
+    damage = "My phone fell on the floor, now the screen is broken."
+    screen, billing = ask(damage, [questions[1], questions[0]])
+    assert screen["probability"] > .95 and billing["probability"] < .05, (screen, billing)
+    for evidence, expected in ((text, answers[1]), (damage, screen)):
+        result, _ = http_json(base, "/v1/systemone", {
+            "state": evidence, "model": model, "questions": {
+                "screen": {"type": "noul", "instructions": questions[1]["instructions"]},
+            }})
+        answer = result["answers"]["screen"]
+        assert abs(answer["noul"] - expected["probability"]) < .01, answer
+        assert math.isclose(sum(answer["probabilities"].values()), 1.0), answer
+    print("Reversed predicates", screen, billing, flush=True)
     levels = ["cosmetic", "workaround available", "fully blocked"]
     text = "The service is down. Nobody can sign in."
     prompt = "How severe is the issue?"

@@ -43,6 +43,8 @@ set(VEGART_KERNEL_HIP_SOURCES
     src/sample.cu
     src/stage_forward.cu
     src/vision.cu
+    src/nemo.cu
+    src/nemo_vision.cu
 )
 
 set(VEGART_KERNEL_CXX_SOURCES
@@ -126,6 +128,7 @@ if(VEGART_BUILD_TESTS)
         test_mmvq_router_hc_parity
         test_moe_qsa_gdn_sample_parity
         test_vision_parity
+        test_nemo_parity
     )
 
     foreach(tname IN LISTS VEGART_PARITY_TESTS)

@@ -79,6 +79,31 @@ pub const DEFAULT_QWEN_CHAT_TEMPLATE: &str = r##"{%- if tools %}
 {%- endif %}
 {%- endif %}"##;
 
+// Tekken v15: the MTP and target share the same control tokens. This model
+// has no ChatML assistant preamble, nor a tool-call closing marker.
+const NEMO_TEMPLATE: &str = r#"<s>
+{%- for m in messages if m.role in ['system', 'developer'] -%}
+{%- if loop.first %}[SYSTEM_PROMPT]{% else %}{{ '\n\n' }}{% endif -%}
+{{- m.content -}}
+{%- if loop.last %}[/SYSTEM_PROMPT]{% endif -%}
+{%- endfor -%}
+{%- if tools %}[AVAILABLE_TOOLS]{{ tools|tojson }}[/AVAILABLE_TOOLS]{% endif -%}
+[MODEL_SETTINGS]{"reasoning_effort": "{{ reasoning_effort|default('high' if enable_thinking else 'low') }}"}[/MODEL_SETTINGS]
+{%- for m in messages -%}
+{%- if m.role == 'user' %}[INST]{{ m.content }}[/INST]
+{%- elif m.role == 'assistant' -%}
+{{- m.content -}}
+{%- for call in m.tool_calls|default([]) -%}
+{%- set f = call.function|default(call) -%}
+[TOOL_CALLS]{{ f.name }}[ARGS]
+{%- if f.arguments is string %}{{ f.arguments or '{}' }}{% else %}{{ f.arguments|default({})|tojson }}{% endif -%}
+{%- endfor -%}</s>
+{%- elif m.role == 'tool' %}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]
+{%- elif m.role not in ['system','developer'] %}{{ raise_exception('unsupported NemoChonk role') }}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt and not enable_thinking %}[THINK][/THINK]{% endif -%}"#;
+
 /// Normalized chat message consumed by `ChatTemplateEngine` (from either OpenAI or Anthropic APIs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NormalizedMessage {
@@ -119,6 +144,31 @@ pub struct ChatTemplateEngine {
     env: Environment<'static>,
 }
 
+// Translate client effort names before rendering so aliases share identical prompt
+// bytes and cache keys. In particular, low effort still enables reasoning.
+fn nemo_thinking(enabled: bool, effort: Option<&str>) -> Result<(bool, Option<&'static str>)> {
+    if !enabled {
+        return Ok((false, None));
+    }
+    let Some(value) = effort.map(str::trim) else {
+        return Ok((true, None));
+    };
+    let is = |name| value.eq_ignore_ascii_case(name);
+    if is("none") || is("off") || is("disabled") {
+        Ok((false, None))
+    } else if is("low") || is("minimal") {
+        Ok((true, Some("low")))
+    } else if is("medium") || is("high") || is("on") || is("enabled") {
+        Ok((true, Some("high")))
+    } else if is("max") || is("xhigh") || is("x-high") || is("extra_high") {
+        Ok((true, Some("max")))
+    } else {
+        Err(VegaError::InvalidRequest(
+            "unsupported NemoChonk reasoning effort; use none, minimal, low, medium, high, xhigh or max".into(),
+        ))
+    }
+}
+
 impl Default for ChatTemplateEngine {
     fn default() -> Self {
         Self::qwen_default()
@@ -126,6 +176,10 @@ impl Default for ChatTemplateEngine {
 }
 
 impl ChatTemplateEngine {
+    pub fn nemo() -> Self {
+        Self::from_source(NEMO_TEMPLATE).expect("built-in Tekken template")
+    }
+
     pub fn qwen_default() -> Self {
         Self::from_source(DEFAULT_QWEN_CHAT_TEMPLATE).expect("built-in ChatML template")
     }
@@ -199,7 +253,7 @@ impl ChatTemplateEngine {
         )
     }
 
-    /// Render with optional `reasoning_effort` (for upstream Qwen3.8 templates supporting effort).
+    /// Render with an optional `reasoning_effort`, normalized for the loaded model.
     pub fn render_and_tokenize_with_options(
         &self,
         messages: &[NormalizedMessage],
@@ -215,20 +269,33 @@ impl ChatTemplateEngine {
             ));
         }
 
-        let prompt_text = self.render_raw(
+        let nemo = tokenizer.is_tekken();
+        let (enable_thinking, reasoning_effort) = if nemo {
+            nemo_thinking(enable_thinking, reasoning_effort)?
+        } else {
+            (enable_thinking, reasoning_effort)
+        };
+        let mut prompt_text = self.render_raw(
             messages,
             tools,
             add_generation_prompt,
             enable_thinking,
             reasoning_effort,
         )?;
+        if nemo {
+            prompt_text = prompt_text.replace(IMAGE_PLACEHOLDER, "[IMG]");
+        }
         let (prompt_tokens, token_offsets) = tokenizer.encode_with_offsets(&prompt_text, false)?;
 
         // Derive exact turn boundaries from the SINGLE full render and its tokenizer offsets.
         let mut message_boundaries = Vec::new();
+        if nemo {
+            message_boundaries.extend(prompt_tokens.iter().enumerate().filter_map(|(i, t)|
+                matches!(t.as_u32(), 2 | 4 | 8 | 18 | 37).then_some(i+1)));
+        }
         let im_end_marker = "<|im_end|>\n";
         let mut search_from = 0usize;
-        while let Some(rel) = prompt_text[search_from..].find(im_end_marker) {
+        while let Some(rel) = (!nemo).then(|| prompt_text[search_from..].find(im_end_marker)).flatten() {
             let byte_end = search_from + rel + im_end_marker.len();
             if let Some(tok_idx) = byte_end_to_token_boundary(&token_offsets, byte_end) {
                 if tok_idx > 0
@@ -242,7 +309,7 @@ impl ChatTemplateEngine {
         }
 
         // Fallback for non-ChatML custom templates that don't use `<|im_end|>\n`
-        if message_boundaries.is_empty() && !prompt_text.contains("<|im_end|>") {
+        if !nemo && message_boundaries.is_empty() && !prompt_text.contains("<|im_end|>") {
             for i in 0..messages.len() {
                 if let Ok(prefix_text) = self.render_raw(
                     &messages[..=i],
@@ -276,9 +343,10 @@ impl ChatTemplateEngine {
         if !all_payloads.is_empty() {
             let mut placeholder_ranges = Vec::new();
             let mut scan = 0usize;
-            while let Some(rel) = prompt_text[scan..].find(IMAGE_PLACEHOLDER) {
+            let marker = if nemo { "[IMG]" } else { IMAGE_PLACEHOLDER };
+            while let Some(rel) = prompt_text[scan..].find(marker) {
                 let start_b = scan + rel;
-                let end_b = start_b + IMAGE_PLACEHOLDER.len();
+                let end_b = start_b + marker.len();
                 placeholder_ranges.push((start_b, end_b));
                 scan = end_b;
             }
@@ -328,6 +396,9 @@ pub fn expand_rendered_images(
 ) -> Result<RenderedPrompt> {
     if encoded_images.is_empty() {
         return Ok(rendered);
+    }
+    if tokenizer.is_tekken() {
+        return expand_pixtral(rendered, encoded_images);
     }
     let pad_id = tokenizer.token_to_id(IMAGE_PAD_TOKEN).ok_or_else(|| {
         VegaError::Tokenizer(format!(
@@ -414,6 +485,43 @@ pub fn expand_rendered_images(
     rendered.image_embeds = new_embeds;
     rendered.has_images = !rendered.image_spans.is_empty();
     Ok(rendered)
+}
+
+// Each row is a contiguous embedding span. The row terminators are real text
+// embeddings and must remain in both the token sequence and the radix key.
+fn expand_pixtral(mut prompt: RenderedPrompt, images: &[EncodedImage]) -> Result<RenderedPrompt> {
+    if prompt.image_spans.len() != images.len() {
+        return Err(VegaError::InvalidRequest("Pixtral placeholder count mismatch".into()));
+    }
+    let tokens = std::mem::take(&mut prompt.prompt_tokens);
+    let spans = std::mem::take(&mut prompt.image_spans);
+    let mut at = 0;
+    for (span, img) in spans.iter().zip(images) {
+        let width = img.nx as usize;
+        let row = width * img.out_dim as usize;
+        if row == 0 || img.ny == 0 || img.embeddings.len() != row * img.ny as usize
+            || span.token_len != 1 || tokens.get(span.token_offset) != Some(&TokenId::new(10)) {
+            return Err(VegaError::InvalidLayout("invalid Pixtral image span".into()));
+        }
+        prompt.prompt_tokens.extend_from_slice(&tokens[at..span.token_offset]);
+        at = span.token_offset + 1;
+        for (y, data) in img.embeddings.chunks_exact(row).enumerate() {
+            let token_offset = prompt.prompt_tokens.len();
+            prompt.prompt_tokens.extend(std::iter::repeat_n(TokenId::new(10), width));
+            prompt.prompt_tokens.push(TokenId::new(if y+1 == img.ny as usize { 13 } else { 12 }));
+            prompt.image_spans.push(ImageSpanKey { token_offset, token_len:width, hash:img.hash });
+            prompt.image_embeds.push(ImageSpanEmbed {
+                meta:ImageSpanMeta { token_offset, nx:img.nx, ny:1 }, out_dim:img.out_dim,
+                hash:img.hash, embeddings:std::sync::Arc::new(data.to_vec()),
+            });
+        }
+    }
+    prompt.prompt_tokens.extend_from_slice(&tokens[at..]);
+    for boundary in &mut prompt.message_boundaries {
+        *boundary += spans.iter().zip(images).take_while(|(s,_)| s.token_offset < *boundary)
+            .map(|(_,i)| i.n_tokens()+i.ny as usize-1).sum::<usize>();
+    }
+    Ok(prompt)
 }
 
 /// Detect whether the final assistant generation prompt has an unclosed `<think>` tag.
@@ -699,6 +807,38 @@ fn arg_str<'a>(args: &'a [Value], idx: usize, method: &str) -> std::result::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tekken_preserves_the_tool_turn_before_the_next_instruction() {
+        let template = ChatTemplateEngine::nemo();
+        let messages: Vec<NormalizedMessage> = serde_json::from_value(serde_json::json!([
+            {"role":"system","content":"Read files."}, {"role":"user","content":"Show x"},
+            {"role":"assistant","content":"","tool_calls":[{"function":{"name":"read","arguments":{"file":"x"}}}]},
+            {"role":"tool","content":"abc"}, {"role":"user","content":"Again"}
+        ])).unwrap();
+        // Low effort still emits [THINK]. Prefill the empty turn only when reasoning is off,
+        // so a one-token decision reads the answer and not a control token.
+        let direct = template.render_raw(&messages, None, true, false, None).unwrap();
+        assert!(direct.ends_with("[INST]Again[/INST][THINK][/THINK]"));
+        let history = template.render_raw(&messages, None, false, false, None).unwrap();
+        assert!(history.ends_with("[INST]Again[/INST]"));
+        let prompt = template.render_raw(&messages, None, true, true, Some("max")).unwrap();
+        assert_eq!(prompt, r#"<s>[SYSTEM_PROMPT]Read files.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]Show x[/INST][TOOL_CALLS]read[ARGS]{"file": "x"}</s>[TOOL_RESULTS]abc[/TOOL_RESULTS][INST]Again[/INST]"#);
+    }
+
+    #[test]
+    fn pixtral_row_breaks_do_not_consume_embeddings() {
+        let hash = hash_image_payload(b"image");
+        let image = EncodedImage { nx:2, ny:2, out_dim:1, hash, embeddings:std::sync::Arc::new(vec![1.,2.,3.,4.]) };
+        let prompt = RenderedPrompt { prompt_text:String::new(),prompt_tokens:vec![TokenId(3),TokenId(10),TokenId(4)],
+            message_boundaries:vec![3],image_spans:vec![ImageSpanKey{token_offset:1,token_len:1,hash}],
+            image_embeds:vec![],has_images:true,starts_in_thinking:false };
+        let result=expand_pixtral(prompt,&[image]).unwrap();
+        assert_eq!(result.prompt_tokens, [3,10,10,12,10,10,13,4].map(TokenId));
+        assert_eq!(result.message_boundaries, [8]);
+        assert_eq!(result.image_embeds[1].meta.token_offset,4);
+        assert_eq!(*result.image_embeds[1].embeddings,[3.,4.]);
+    }
 
     #[test]
     fn qwen_chat_template_handles_developer_later_system_openai_tool_unwrap_and_grouped_tools() {

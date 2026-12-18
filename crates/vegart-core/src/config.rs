@@ -25,6 +25,8 @@ pub struct ModelPathsConfig {
     pub model_id: String,
     /// Optional additional model ID aliases listed in `/v1/models`.
     pub model_aliases: Vec<String>,
+    /// Native NemoChonk pack, including its MTP head and vision tower.
+    pub nemo_path: Option<PathBuf>,
     /// Path to main model `.gguf` file.
     pub gguf_path: Option<PathBuf>,
     /// Path to RAM-mapped PLE binary table.
@@ -370,6 +372,7 @@ impl Default for ModelPathsConfig {
         Self {
             model_id: "qwen3.8-flash-next".to_string(),
             model_aliases: Vec::new(),
+            nemo_path: None,
             gguf_path: None,
             ple_path: None,
             dflash2_path: None,
@@ -531,13 +534,14 @@ impl RuntimeConfig {
         h.update(b"VEGART_ARTIFACT_FP_V1\0");
         h.update(self.model.model_id.as_bytes());
         h.update(&self.pipeline.layer_split.to_le_bytes());
-        for (tag, opt_path) in [
+        let nemo = self.model.nemo_path.as_ref().map(|_| ("nemo-v1", &self.model.nemo_path));
+        for (tag, opt_path) in nemo.into_iter().chain([
             ("gguf", &self.model.gguf_path),
             ("ple", &self.model.ple_path),
             ("dflash2", &self.model.dflash2_path),
             ("draft_vocab", &self.model.draft_vocab_path),
             ("vision", &self.model.vision_path),
-        ] {
+        ]) {
             h.update(tag.as_bytes());
             if let Some(p) = opt_path {
                 let ps = p.to_string_lossy();
@@ -558,10 +562,44 @@ impl RuntimeConfig {
         h.finalize().to_hex()[..32].to_string()
     }
 
+    /// Select the fixed 21/19 Nano split and its shared three-step MTP head.
+    pub fn configure_nemo(&mut self, path: PathBuf) {
+        if self.model.model_id == "qwen3.8-flash-next" {
+            self.model.model_id = "NemoChonk-Nano-95B-A7B-Uncensored".into();
+        }
+        self.model.tokenizer_path.get_or_insert_with(|| path.with_file_name("tokenizer.json"));
+        self.model.nemo_path = Some(path);
+        self.pipeline.layer_split = 21;
+        self.pipeline.vision_min_tokens = 1;
+        self.pipeline.vision_max_tokens = 3025;
+        self.pipeline.enable_hip_graphs = false;
+        self.cache.l1_auto_max_blocks = 16_384;
+        self.speculative.max_draft_tokens = self.speculative.max_draft_tokens.min(3);
+        self.speculative.min_draft_tokens = self.speculative.min_draft_tokens.min(3);
+        self.speculative.solo_draft_tokens = self.speculative.solo_draft_tokens.min(3);
+        self.speculative.batch_draft_tokens_per_slot = self.speculative.batch_draft_tokens_per_slot.min(3);
+    }
+
     /// Parse a `RuntimeConfig` from TOML text.
     pub fn from_toml_str(src: &str) -> Result<Self> {
-        let cfg: Self =
+        let mut cfg: Self =
             toml::from_str(src).map_err(|e| VegaError::InvalidConfig(e.to_string()))?;
+        if let Some(path) = cfg.model.nemo_path.take() {
+            let raw: toml::Table = toml::from_str(src).map_err(|e| VegaError::InvalidConfig(e.to_string()))?;
+            let max_blocks = cfg.cache.l1_auto_max_blocks;
+            let split = cfg.pipeline.layer_split;
+            let max_visual = cfg.pipeline.vision_max_tokens;
+            cfg.configure_nemo(path);
+            if raw.get("cache").and_then(|v| v.get("l1_auto_max_blocks")).is_some() {
+                cfg.cache.l1_auto_max_blocks = max_blocks;
+            }
+            if raw.get("pipeline").and_then(|v| v.get("vision_max_tokens")).is_some() {
+                cfg.pipeline.vision_max_tokens = max_visual;
+            }
+            if raw.get("pipeline").and_then(|v| v.get("layer_split")).is_some() {
+                cfg.pipeline.layer_split = split;
+            }
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -574,6 +612,14 @@ impl RuntimeConfig {
 
     /// Validate all invariants across pipeline, cache, scheduler, and speculative settings.
     pub fn validate(&self) -> Result<()> {
+        if self.model.nemo_path.is_some() && (self.model.gguf_path.is_some() || self.model.ple_path.is_some()
+                || self.model.vision_path.is_some() || self.model.dflash2_path.is_some()
+                || self.model.draft_vocab_path.is_some() || self.speculative.solo_pw2
+                || self.pipeline.layer_split != 21 || self.pipeline.max_active_slots > 16
+                || self.speculative.max_draft_tokens > 3 || self.speculative.batch_draft_tokens_per_slot > 3
+                || self.cache.l1_blocks_override.is_some_and(|n| !(1..=16_384).contains(&n))) {
+            return Err(VegaError::InvalidConfig("NemoChonk uses a self-contained pack, split 21, up to 16 slots, 16384 blocks and 3 MTP drafts (no DFlash2/pw2)".into()));
+        }
         if self.model.model_id.trim().is_empty() {
             return Err(VegaError::InvalidConfig(
                 "model.model_id must not be empty".to_string(),
@@ -678,6 +724,22 @@ impl RuntimeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_context_is_shared_and_rejects_mixed_artifacts() {
+        let src = "[model]\nnemo_path = 'models/nemo.pack'\n";
+        let cfg = RuntimeConfig::from_toml_str(src).unwrap();
+        assert_eq!(cfg.cache.l1_auto_max_blocks * 64, 1_048_576);
+        assert_eq!(cfg.model.tokenizer_path.as_deref(), Some(Path::new("models/tokenizer.json")));
+        let capped = RuntimeConfig::from_toml_str(&format!("{src}[cache]\nl1_auto_max_blocks=3072")).unwrap();
+        assert_eq!(capped.cache.l1_auto_max_blocks, 3072);
+        for extra in ["gguf_path='other.gguf'", "[pipeline]\nlayer_split=25", "[cache]\nl1_blocks_override=16385"] {
+            assert!(RuntimeConfig::from_toml_str(&format!("{src}{extra}")).is_err());
+        }
+        let mut other = cfg.clone();
+        other.model.nemo_path = Some("models/other.pack".into());
+        assert_ne!(other.artifact_fingerprint(), cfg.artifact_fingerprint());
+    }
 
     #[test]
     fn default_config_validates_and_roundtrips_toml() {

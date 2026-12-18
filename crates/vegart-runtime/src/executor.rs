@@ -400,6 +400,9 @@ impl<B: StageBackend> StageExecutor<B> {
         }
         let min_blocks = req.prompt_tokens.len().div_ceil(TOKENS_PER_BLOCK as usize);
         let total_l1 = self.hicache.stats().l1_pool.total_blocks as usize;
+        if self.cfg.model.nemo_path.is_some() && req.prompt_tokens.len().saturating_add(req.sampling.max_tokens) > total_l1.min(16_384) * TOKENS_PER_BLOCK as usize {
+            return Err(VegaError::InvalidRequest(format!("prompt ({} tokens) plus max_tokens ({}) exceeds the {}-token context", req.prompt_tokens.len(), req.sampling.max_tokens, total_l1.min(16_384)*TOKENS_PER_BLOCK as usize)));
+        }
         if min_blocks > total_l1 {
             return Err(VegaError::InvalidRequest(format!(
                 "prompt length {} tokens requires at least {} L1 KV blocks, exceeding total L1 capacity ({} blocks)",

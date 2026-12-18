@@ -33,6 +33,10 @@ pub(crate) struct ServeArgs {
     #[arg(long)]
     pub r#mock: bool,
 
+    /// Native Nano 95B-A7B pack produced by scripts/pack_nemo.py.
+    #[arg(long, conflicts_with = "gguf")]
+    pub nemo_pack: Option<PathBuf>,
+
     /// Path to main model `.gguf` shard 1 (overrides config).
     #[arg(long)]
     pub gguf: Option<PathBuf>,
@@ -129,6 +133,9 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         None => RuntimeConfig::default(),
     };
 
+    if let Some(path) = args.nemo_pack {
+        cfg.configure_nemo(path);
+    }
     if let Some(bind) = args.bind {
         cfg.server.bind_addr = bind;
     }
@@ -212,8 +219,12 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
         Some(path) => Arc::new(VegaTokenizer::from_file(path)?),
         None => Arc::new(VegaTokenizer::mock_byte_bpe()?),
     };
+    if cfg.model.nemo_path.is_some() && !tokenizer.is_tekken() {
+        return Err(vegart_core::VegaError::InvalidConfig("NemoChonk requires the converted Tekken v15 tokenizer".into()));
+    }
     let template = match &cfg.model.chat_template_path {
         Some(path) => Arc::new(ChatTemplateEngine::from_file(path)?),
+        None if cfg.model.nemo_path.is_some() => Arc::new(ChatTemplateEngine::nemo()),
         None => Arc::new(ChatTemplateEngine::qwen_default()),
     };
 
@@ -231,9 +242,15 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     } else {
         #[cfg(feature = "hip")]
         {
-            let hip = Arc::new(vegart_hip::HipStageBackend::new(&cfg)?);
-            let vocab = hip.vocab_size();
-            (VegaEngine::spawn(cfg.clone(), hip)?, vocab, "hip-gfx906")
+            if cfg.model.nemo_path.is_some() {
+                let hip = Arc::new(vegart_hip::NemoBackend::new(&cfg)?);
+                let vocab = hip.vocab_size();
+                (VegaEngine::spawn(cfg.clone(), hip)?, vocab, "nemo-gfx906")
+            } else {
+                let hip = Arc::new(vegart_hip::HipStageBackend::new(&cfg)?);
+                let vocab = hip.vocab_size();
+                (VegaEngine::spawn(cfg.clone(), hip)?, vocab, "hip-gfx906")
+            }
         }
         #[cfg(not(feature = "hip"))]
         {

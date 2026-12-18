@@ -19,7 +19,7 @@ pub async fn health_handler(State(state): State<AppState>) -> impl IntoResponse 
                 "status": "ok",
                 "model": st.model_id,
                 "model_id": st.model_id,
-                "max_context": 262_144,
+                "max_context": state.engine.context_length(),
                 "images": state.engine.has_vision(),
                 "loaded": true,
                 "l3_write_backoff": st.cache.l3_nvme.is_some_and(|l3| l3.write_backoff),
@@ -158,12 +158,13 @@ pub async fn props_handler(State(state): State<AppState>) -> impl IntoResponse {
         StatusCode::OK,
         Json(serde_json::json!({
             "default_generation_settings": {
-                "n_ctx": 262_144,
+                "n_ctx": state.engine.context_length(),
                 "params": {
                     "n_predict": -1,
                     "temperature": 1.0,
-                    "top_p": 0.95,
-                    "top_k": 20
+                    "top_p": if state.engine.is_nemo() { 1.0 } else { 0.95 },
+                    "top_k": if state.engine.is_nemo() { 0 } else { 20 },
+                    "min_p": if state.engine.is_nemo() { 0.005 } else { 0.0 }
                 }
             },
             "total_slots": st.max_active_slots,
@@ -202,7 +203,7 @@ pub async fn slots_handler(State(state): State<AppState>) -> impl IntoResponse {
         .map(|idx| {
             serde_json::json!({
                 "id": idx,
-                "n_ctx": 262_144,
+                "n_ctx": state.engine.context_length(),
                 "is_processing": idx < st.active_sequences,
                 "speculative": true
             })

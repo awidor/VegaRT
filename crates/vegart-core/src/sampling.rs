@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use rand::Rng;
@@ -155,6 +156,12 @@ impl SamplingParams {
         Ok(())
     }
 
+    fn has_penalties(&self) -> bool {
+        (self.repetition_penalty - 1.0).abs() > f32::EPSILON
+            || self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
+    }
+
     #[inline]
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0 || self.top_k == 1
@@ -255,12 +262,13 @@ impl GrammarBitmask {
 
 /// Check that logits contain zero NaN/Inf values; returns error if corrupted (parity gate).
 pub fn guard_no_nan_inf(logits: &[f32]) -> Result<()> {
-    for (idx, &v) in logits.iter().enumerate() {
-        if !v.is_finite() {
-            return Err(VegaError::Internal(format!(
-                "non-finite logit {v} detected at vocab index {idx}"
-            )));
-        }
+    // A non-short-circuit reduction vectorizes on the normal (finite) path.
+    if !logits.iter().fold(true, |ok, v| ok & v.is_finite()) {
+        let idx = logits.iter().position(|v| !v.is_finite()).unwrap();
+        return Err(VegaError::Internal(format!(
+            "non-finite logit {} detected at vocab index {idx}",
+            logits[idx]
+        )));
     }
     Ok(())
 }
@@ -273,17 +281,31 @@ pub fn prepare_logits(
     token_counts: &HashMap<TokenId, u32>,
     grammar_mask: Option<&GrammarBitmask>,
 ) -> Result<Vec<f32>> {
+    Ok(prepare_row(raw_logits, params, token_counts, grammar_mask)?.into_owned())
+}
+
+fn prepare_row<'a>(
+    raw_logits: &'a [f32],
+    params: &SamplingParams,
+    token_counts: &HashMap<TokenId, u32>,
+    grammar_mask: Option<&GrammarBitmask>,
+) -> Result<Cow<'a, [f32]>> {
     if raw_logits.is_empty() {
         return Err(VegaError::Internal("empty logits slice".to_string()));
     }
     guard_no_nan_inf(raw_logits)?;
+    let penalties = params.has_penalties() && !token_counts.is_empty();
+    if !penalties
+        && params.logit_bias.is_empty()
+        && params.allowed_token_ids.is_empty()
+        && grammar_mask.is_none()
+    {
+        return Ok(Cow::Borrowed(raw_logits));
+    }
     let mut logits = raw_logits.to_vec();
 
     // Repetition, frequency, and presence penalties
-    if (params.repetition_penalty - 1.0).abs() > f32::EPSILON
-        || params.frequency_penalty != 0.0
-        || params.presence_penalty != 0.0
-    {
+    if penalties {
         for (&tok, &count) in token_counts {
             if count == 0 {
                 continue;
@@ -319,7 +341,9 @@ pub fn prepare_logits(
     }
 
     // Re-check finiteness after penalties and logit bias (before masks introduce legitimate -inf)
-    guard_no_nan_inf(&logits)?;
+    if penalties || !params.logit_bias.is_empty() {
+        guard_no_nan_inf(&logits)?;
+    }
 
     // Explicit token-ID allowlist (`-inf` for all tokens outside `allowed_token_ids`)
     if !params.allowed_token_ids.is_empty() {
@@ -366,69 +390,87 @@ pub fn prepare_logits(
         }
     }
 
-    Ok(logits)
+    Ok(Cow::Owned(logits))
+}
+
+// Keep the maximum separate from log(sum(exp(shifted))). A chosen token
+// needs the exact FP64 logprob even when no top list is requested, but it
+// does not need a vocabulary-sized array of all the other logprobs.
+struct LogNormalizer {
+    inv_temp: f64,
+    peak: f64,
+    log_sum: f64,
+    best: usize,
+}
+impl LogNormalizer {
+    fn new(logits: &[f32], inv_temp: f64) -> Result<Self> {
+        if logits.is_empty() {
+            return Err(VegaError::Internal(
+                "empty logits in log_softmax_fp64".to_string(),
+            ));
+        }
+        if !inv_temp.is_finite() || inv_temp <= 0.0 {
+            return Err(VegaError::InvalidRequest(format!(
+                "invalid inv_temp={inv_temp} in log_softmax_fp64_scaled"
+            )));
+        }
+        let mut max_val = f64::NEG_INFINITY;
+        let mut best = 0;
+        for (i, &l) in logits.iter().enumerate() {
+            if l.is_nan() || l == f32::INFINITY {
+                return Err(VegaError::Internal(format!(
+                    "invalid logit {l} in log_softmax_fp64"
+                )));
+            }
+            if l == f32::NEG_INFINITY {
+                continue;
+            }
+            let d = f64::from(l) * inv_temp;
+            if !d.is_finite() {
+                return Err(VegaError::Internal(format!(
+                    "scaled logit overflow ({l} * {inv_temp}) in log_softmax_fp64_scaled"
+                )));
+            }
+            if d > max_val {
+                max_val = d;
+                best = i;
+            }
+        }
+        if !max_val.is_finite() {
+            return Err(VegaError::Grammar(
+                "all logits are -inf in log_softmax_fp64".to_string(),
+            ));
+        }
+
+        // Fully shifted log-sum-exp in FP64: `shifted_i - ln(sum(exp(shifted_j)))`
+        // Preserves exact `-ln(2)` even when two equal logits are `f32::MAX`!
+        let mut sum_exp = 0.0f64;
+        for &l in logits {
+            if l == f32::NEG_INFINITY {
+                continue;
+            }
+            let shifted = f64::from(l) * inv_temp - max_val;
+            sum_exp += shifted.exp();
+        }
+        Ok(Self {
+            inv_temp,
+            peak: max_val,
+            log_sum: sum_exp.ln(),
+            best,
+        })
+    }
+    #[inline]
+    fn logprob(&self, logit: f32) -> f64 {
+        (f64::from(logit) * self.inv_temp - self.peak) - self.log_sum
+    }
 }
 
 /// Compute numerically stable shifted exact FP64 `log_softmax` over a logit vector
 /// (supporting `-inf` masked entries and optional temperature division entirely in FP64
 /// without intermediate FP32 cast overflow or catastrophic cancellation at `f32::MAX`).
 pub fn log_softmax_fp64_scaled(logits: &[f32], inv_temp: f64) -> Result<Vec<f64>> {
-    if logits.is_empty() {
-        return Err(VegaError::Internal("empty logits in log_softmax_fp64".to_string()));
-    }
-    if !inv_temp.is_finite() || inv_temp <= 0.0 {
-        return Err(VegaError::InvalidRequest(format!(
-            "invalid inv_temp={inv_temp} in log_softmax_fp64_scaled"
-        )));
-    }
-    let mut max_val = f64::NEG_INFINITY;
-    for &l in logits {
-        if l.is_nan() || l == f32::INFINITY {
-            return Err(VegaError::Internal(format!(
-                "invalid logit {l} in log_softmax_fp64"
-            )));
-        }
-        if l == f32::NEG_INFINITY {
-            continue;
-        }
-        let d = f64::from(l) * inv_temp;
-        if !d.is_finite() {
-            return Err(VegaError::Internal(format!(
-                "scaled logit overflow ({l} * {inv_temp}) in log_softmax_fp64_scaled"
-            )));
-        }
-        if d > max_val {
-            max_val = d;
-        }
-    }
-    if !max_val.is_finite() {
-        return Err(VegaError::Grammar(
-            "all logits are -inf in log_softmax_fp64".to_string(),
-        ));
-    }
-
-    // Fully shifted log-sum-exp in FP64: `shifted_i - ln(sum(exp(shifted_j)))`
-    // Preserves exact `-ln(2)` even when two equal logits are `f32::MAX`!
-    let mut sum_exp = 0.0f64;
-    for &l in logits {
-        if l == f32::NEG_INFINITY {
-            continue;
-        }
-        let shifted = f64::from(l) * inv_temp - max_val;
-        sum_exp += shifted.exp();
-    }
-    let ln_sum_exp = sum_exp.ln();
-
-    let mut out = Vec::with_capacity(logits.len());
-    for &l in logits {
-        if l == f32::NEG_INFINITY {
-            out.push(f64::NEG_INFINITY);
-        } else {
-            let shifted = f64::from(l) * inv_temp - max_val;
-            out.push(shifted - ln_sum_exp);
-        }
-    }
-    Ok(out)
+    let normalizer = LogNormalizer::new(logits, inv_temp)?;
+    Ok(logits.iter().map(|&x| normalizer.logprob(x)).collect())
 }
 
 /// Compute numerically stable shifted exact FP64 `log_softmax` (unit temperature).
@@ -450,9 +492,7 @@ pub fn extract_top_logprobs(logprobs: &[f64], k: usize) -> Vec<TokenLogprob> {
         .enumerate()
         .filter(|(_, lp)| lp.is_finite())
         .collect();
-    let cmp = |a: &(usize, f64), b: &(usize, f64)| {
-        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-    };
+    let cmp = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     if indexed.len() > k {
         indexed.select_nth_unstable_by(k - 1, cmp);
         indexed.truncate(k);
@@ -469,7 +509,10 @@ pub fn extract_top_logprobs(logprobs: &[f64], k: usize) -> Vec<TokenLogprob> {
 }
 
 /// Build the normalized sampling probability distribution (in FP64) after temperature, top_k, top_p, min_p.
-pub fn sampling_distribution_fp64(prepared_logits: &[f32], params: &SamplingParams) -> Result<Vec<f64>> {
+pub fn sampling_distribution_fp64(
+    prepared_logits: &[f32],
+    params: &SamplingParams,
+) -> Result<Vec<f64>> {
     let vocab = prepared_logits.len();
     if params.is_greedy() {
         let best = argmax_deterministic(prepared_logits)?;
@@ -478,47 +521,58 @@ pub fn sampling_distribution_fp64(prepared_logits: &[f32], params: &SamplingPara
         return Ok(probs);
     }
 
-    let inv_temp = 1.0 / f64::from(params.temperature);
-    let lps = log_softmax_fp64_scaled(prepared_logits, inv_temp)?;
-
-    let mut cands: Vec<(usize, f64)> = lps
-        .iter()
-        .enumerate()
-        .filter(|(_, lp)| lp.is_finite())
-        .map(|(i, &lp)| (i, lp.exp()))
-        .collect();
-    if cands.is_empty() {
-        return Err(VegaError::Grammar(
-            "no finite candidates after filtering".to_string(),
-        ));
+    let norm = LogNormalizer::new(prepared_logits, 1.0 / f64::from(params.temperature))?;
+    let mut probs = vec![0.0; vocab];
+    for (idx, p) in candidates(prepared_logits, params, &norm) {
+        probs[idx] = p;
     }
+    Ok(probs)
+}
 
-    let cmp = |a: &(usize, f64), b: &(usize, f64)| {
-        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+// Return just the support, with exactly the same probability rounding and
+// descending-probability summation order as the dense distribution.
+fn candidates(logits: &[f32], params: &SamplingParams, norm: &LogNormalizer) -> Vec<(usize, f64)> {
+    let cmp = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+    let k = params.top_k;
+    let threshold = if params.min_p > 0.0 {
+        (-norm.log_sum).exp() * f64::from(params.min_p)
+    } else {
+        0.0
     };
-
-    // Fast O(V) top_k pre-selection (exact tie-break by lowest TokenId) before sorting.
-    if params.top_k > 0 && cands.len() > params.top_k {
-        cands.select_nth_unstable_by(params.top_k - 1, cmp);
-        cands.truncate(params.top_k);
-    }
-
-    // Fast O(V) min_p pre-filter before sorting when top_k didn't already shrink `cands`.
-    if params.min_p > 0.0 {
-        let max_p = cands
-            .iter()
-            .map(|&(_, p)| p)
-            .fold(f64::NEG_INFINITY, f64::max);
-        let threshold = max_p * f64::from(params.min_p);
-        cands.retain(|&(_, p)| p >= threshold);
-        if cands.is_empty() {
-            // Defensive fallback if rounding excluded max_p
-            let best = argmax_deterministic(prepared_logits)?;
-            cands.push((best.as_usize(), 1.0));
+    // min_p commutes with top_k: the largest probability always survives
+    // top_k. Leave one natural-log unit of slack in the cheap rejection
+    // bound; the exact comparison below still decides every boundary case.
+    let mut floor = threshold.ln() - 1.0;
+    let mut cands = Vec::new();
+    let mut kth = None;
+    for (i, &logit) in logits.iter().enumerate() {
+        let lp = norm.logprob(logit);
+        if lp < floor || !lp.is_finite() {
+            continue;
+        }
+        let p = lp.exp();
+        if p < threshold || kth.is_some_and(|last| p <= last) {
+            continue;
+        }
+        cands.push((i, p));
+        // Bound storage even with min_p disabled. Entries arrive in token
+        // order, so later probability ties cannot displace an earlier ID.
+        if k != 0 && cands.len() == k.saturating_mul(2) {
+            cands.select_nth_unstable_by(k - 1, cmp);
+            cands.truncate(k);
+            let last = cands[k - 1].1;
+            kth = Some(last);
+            floor = floor.max(last.ln() - 1.0);
         }
     }
-
-    cands.sort_by(cmp);
+    if cands.is_empty() {
+        return vec![(norm.best, 1.0)];
+    }
+    if k > 0 && cands.len() > k {
+        cands.select_nth_unstable_by(k - 1, cmp);
+        cands.truncate(k);
+    }
+    cands.sort_unstable_by(cmp);
 
     // top_p (nucleus)
     if params.top_p < 1.0 {
@@ -537,11 +591,10 @@ pub fn sampling_distribution_fp64(prepared_logits: &[f32], params: &SamplingPara
     }
 
     let norm: f64 = cands.iter().map(|(_, p)| *p).sum();
-    let mut probs = vec![0.0f64; vocab];
-    for (idx, p) in cands {
-        probs[idx] = p / norm;
+    for (_, p) in &mut cands {
+        *p /= norm;
     }
-    Ok(probs)
+    cands
 }
 
 /// Deterministic argmax over prepared logits (breaks exact ties by lowest `TokenId`).
@@ -590,19 +643,40 @@ impl SequenceSampler {
         token_counts: &HashMap<TokenId, u32>,
         grammar_mask: Option<&GrammarBitmask>,
     ) -> Result<SampledToken> {
-        let prepared = prepare_logits(raw_logits, params, token_counts, grammar_mask)?;
-        let logprobs = log_softmax_fp64(&prepared)?;
-
+        let prepared = prepare_row(raw_logits, params, token_counts, grammar_mask)?;
+        let norm = LogNormalizer::new(&prepared, 1.0)?;
         let chosen = if params.is_greedy() {
-            argmax_deterministic(&prepared)?
+            TokenId::new(norm.best as u32)
         } else {
-            let probs = sampling_distribution_fp64(&prepared, params)?;
-            sample_from_probs(&probs, self.next_uniform_f64())
+            let scaled;
+            let sampling_norm = if params.temperature == 1.0 {
+                &norm
+            } else {
+                scaled = LogNormalizer::new(&prepared, 1.0 / f64::from(params.temperature))?;
+                &scaled
+            };
+            let mut support = candidates(&prepared, params, sampling_norm);
+            let u = self.next_uniform_f64();
+            // Sampling walks IDs, not probability ranks. Sparse supports can
+            // do that directly; avoid a second large sort for dense ones.
+            if support.len() <= prepared.len() / 8 {
+                support.sort_unstable_by_key(|&(id, _)| id);
+                sample_ordered(support, u)
+            } else {
+                let mut probs = vec![0.0; prepared.len()];
+                for (id, p) in support {
+                    probs[id] = p;
+                }
+                sample_from_probs(&probs, u)
+            }
         };
 
         let top_k = if params.logprobs {
             if !params.allowed_token_ids.is_empty() {
-                params.allowed_token_ids.len().max(params.top_logprobs.max(1))
+                params
+                    .allowed_token_ids
+                    .len()
+                    .max(params.top_logprobs.max(1))
             } else {
                 params.top_logprobs.max(1)
             }
@@ -610,27 +684,47 @@ impl SequenceSampler {
             0
         };
         let top_logprobs = if params.logprob_token_ids.is_empty() {
-            extract_top_logprobs(&logprobs, top_k)
+            if top_k == 0 {
+                Vec::new()
+            } else {
+                let logprobs: Vec<_> = prepared.iter().map(|&v| norm.logprob(v)).collect();
+                extract_top_logprobs(&logprobs, top_k)
+            }
         } else {
-            params.logprob_token_ids.iter().map(|&token_id| {
-                let &logprob = logprobs.get(token_id.as_usize()).ok_or_else(|| {
-                    VegaError::InvalidRequest(format!("logprob token {token_id} outside vocabulary"))
-                })?;
-                Ok(TokenLogprob { token_id, logprob, prob: logprob.exp() })
-            }).collect::<Result<Vec<_>>>()?
+            params
+                .logprob_token_ids
+                .iter()
+                .map(|&token_id| {
+                    let &logit = prepared.get(token_id.as_usize()).ok_or_else(|| {
+                        VegaError::InvalidRequest(format!(
+                            "logprob token {token_id} outside vocabulary"
+                        ))
+                    })?;
+                    let logprob = norm.logprob(logit);
+                    Ok(TokenLogprob {
+                        token_id,
+                        logprob,
+                        prob: logprob.exp(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?
         };
         Ok(SampledToken {
             token_id: chosen,
-            logprob: logprobs[chosen.as_usize()],
+            logprob: norm.logprob(prepared[chosen.as_usize()]),
             top_logprobs,
         })
     }
 }
 
 fn sample_from_probs(probs: &[f64], u: f64) -> TokenId {
+    sample_ordered(probs.iter().copied().enumerate(), u)
+}
+
+fn sample_ordered(probs: impl IntoIterator<Item = (usize, f64)>, u: f64) -> TokenId {
     let mut cum = 0.0f64;
     let mut last_nonzero = 0usize;
-    for (idx, &p) in probs.iter().enumerate() {
+    for (idx, p) in probs {
         if p > 0.0 {
             last_nonzero = idx;
             cum += p;
@@ -691,17 +785,46 @@ pub fn verify_speculative_tokens(
         }
     }
 
-    let mut counts = base_token_counts.clone();
+    let mut counts = Cow::Borrowed(base_token_counts);
     let mut committed = Vec::with_capacity(k + 1);
     let mut accepted = 0usize;
 
     for i in 0..k {
         let mask = grammar_masks.and_then(|m| m[i].as_ref());
-        let prepared = prepare_logits(target_logits[i], params, &counts, mask)?;
+        // A greedy draft or a draft without proposal probabilities is
+        // verified by exact target sampling, including its RNG advancement.
+        let Some(proposals) = draft_probs.filter(|_| !params.is_greedy()) else {
+            let draft = draft_tokens[i];
+            if !params.is_greedy() && draft.as_usize() >= target_logits[i].len() {
+                return Err(VegaError::Internal(format!(
+                    "draft token {draft} out of vocab bounds ({})",
+                    target_logits[i].len()
+                )));
+            }
+            let sampled = sampler.sample(target_logits[i], params, &counts, mask)?;
+            let matches = sampled.token_id == draft;
+            committed.push(sampled);
+            if !matches {
+                return Ok(SpecVerifyResult {
+                    accepted_count: accepted,
+                    committed_tokens: committed,
+                });
+            }
+            accepted += 1;
+            if params.has_penalties() {
+                *counts.to_mut().entry(draft).or_insert(0) += 1;
+            }
+            continue;
+        };
+        let q = &proposals[i];
+        let prepared = prepare_row(target_logits[i], params, &counts, mask)?;
         let logprobs = log_softmax_fp64(&prepared)?;
         let top_k = if params.logprobs {
             if !params.allowed_token_ids.is_empty() {
-                params.allowed_token_ids.len().max(params.top_logprobs.max(1))
+                params
+                    .allowed_token_ids
+                    .len()
+                    .max(params.top_logprobs.max(1))
             } else {
                 params.top_logprobs.max(1)
             }
@@ -709,127 +832,80 @@ pub fn verify_speculative_tokens(
             0
         };
 
-        if params.is_greedy() {
-            let target_tok = argmax_deterministic(&prepared)?;
-            if target_tok == draft_tokens[i] {
-                accepted += 1;
-                *counts.entry(target_tok).or_insert(0) += 1;
-                committed.push(SampledToken {
-                    token_id: target_tok,
-                    logprob: logprobs[target_tok.as_usize()],
-                    top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                });
-            } else {
-                committed.push(SampledToken {
-                    token_id: target_tok,
-                    logprob: logprobs[target_tok.as_usize()],
-                    top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                });
-                return Ok(SpecVerifyResult {
-                    accepted_count: accepted,
-                    committed_tokens: committed,
-                });
-            }
-        } else {
-            let p_target = sampling_distribution_fp64(&prepared, params)?;
-            let draft_tok = draft_tokens[i];
-            if draft_tok.as_usize() >= p_target.len() {
+        let p_target = sampling_distribution_fp64(&prepared, params)?;
+        let draft_tok = draft_tokens[i];
+        if draft_tok.as_usize() >= p_target.len() {
+            return Err(VegaError::Internal(format!(
+                "draft token {draft_tok} out of vocab bounds ({})",
+                p_target.len()
+            )));
+        }
+        if q.len() != p_target.len() {
+            return Err(VegaError::Internal(format!(
+                "draft proposal distribution len {} != vocab {}",
+                q.len(),
+                p_target.len()
+            )));
+        }
+        let mut q_sum = 0.0f64;
+        for &qv in q {
+            if !qv.is_finite() || qv < 0.0 {
                 return Err(VegaError::Internal(format!(
-                    "draft token {draft_tok} out of vocab bounds ({})",
-                    p_target.len()
+                    "invalid draft proposal probability {qv}"
                 )));
             }
-            let q_dist = draft_probs.and_then(|dp| dp.get(i));
-
-            if let Some(q) = q_dist {
-                if q.len() != p_target.len() {
-                    return Err(VegaError::Internal(format!(
-                        "draft proposal distribution len {} != vocab {}",
-                        q.len(),
-                        p_target.len()
-                    )));
-                }
-                let mut q_sum = 0.0f64;
-                for &qv in q {
-                    if !qv.is_finite() || qv < 0.0 {
-                        return Err(VegaError::Internal(format!(
-                            "invalid draft proposal probability {qv}"
-                        )));
-                    }
-                    q_sum += qv;
-                }
-                if !(q_sum > 0.0 && (q_sum - 1.0).abs() < 1e-3) {
-                    return Err(VegaError::Internal(format!(
-                        "draft proposal distribution unnormalized (sum={q_sum})"
-                    )));
-                }
-                let pt = p_target[draft_tok.as_usize()];
-                let qt = q[draft_tok.as_usize()] / q_sum;
-                if qt == 0.0 {
-                    return Err(VegaError::Internal(format!(
-                        "draft token {draft_tok} has zero proposal probability"
-                    )));
-                }
-                let accept_prob = (pt / qt).min(1.0);
-                let r = sampler.next_uniform_f64();
-                if r < accept_prob {
-                    accepted += 1;
-                    *counts.entry(draft_tok).or_insert(0) += 1;
-                    committed.push(SampledToken {
-                        token_id: draft_tok,
-                        logprob: logprobs[draft_tok.as_usize()],
-                        top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                    });
-                    continue;
-                }
-                // Rejected: sample from normalized residual max(0, p - q)
-                let mut residual: Vec<f64> = p_target
-                    .iter()
-                    .zip(q.iter())
-                    .map(|(&p, &qv)| (p - (qv / q_sum)).max(0.0))
-                    .collect();
-                let res_sum: f64 = residual.iter().sum();
-                let replacement = if res_sum > 0.0 {
-                    for x in &mut residual {
-                        *x /= res_sum;
-                    }
-                    sample_from_probs(&residual, sampler.next_uniform_f64())
-                } else {
-                    sample_from_probs(&p_target, sampler.next_uniform_f64())
-                };
-                committed.push(SampledToken {
-                    token_id: replacement,
-                    logprob: logprobs[replacement.as_usize()],
-                    top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                });
-                return Ok(SpecVerifyResult {
-                    accepted_count: accepted,
-                    committed_tokens: committed,
-                });
-            } else {
-                // No draft distribution provided: sample directly from exact target distribution
-                let chosen = sample_from_probs(&p_target, sampler.next_uniform_f64());
-                if chosen == draft_tok {
-                    accepted += 1;
-                    *counts.entry(chosen).or_insert(0) += 1;
-                    committed.push(SampledToken {
-                        token_id: chosen,
-                        logprob: logprobs[chosen.as_usize()],
-                        top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                    });
-                } else {
-                    committed.push(SampledToken {
-                        token_id: chosen,
-                        logprob: logprobs[chosen.as_usize()],
-                        top_logprobs: extract_top_logprobs(&logprobs, top_k),
-                    });
-                    return Ok(SpecVerifyResult {
-                        accepted_count: accepted,
-                        committed_tokens: committed,
-                    });
-                }
-            }
+            q_sum += qv;
         }
+        if !(q_sum > 0.0 && (q_sum - 1.0).abs() < 1e-3) {
+            return Err(VegaError::Internal(format!(
+                "draft proposal distribution unnormalized (sum={q_sum})"
+            )));
+        }
+        let pt = p_target[draft_tok.as_usize()];
+        let qt = q[draft_tok.as_usize()] / q_sum;
+        if qt == 0.0 {
+            return Err(VegaError::Internal(format!(
+                "draft token {draft_tok} has zero proposal probability"
+            )));
+        }
+        let accept_prob = (pt / qt).min(1.0);
+        let r = sampler.next_uniform_f64();
+        if r < accept_prob {
+            accepted += 1;
+            if params.has_penalties() {
+                *counts.to_mut().entry(draft_tok).or_insert(0) += 1;
+            }
+            committed.push(SampledToken {
+                token_id: draft_tok,
+                logprob: logprobs[draft_tok.as_usize()],
+                top_logprobs: extract_top_logprobs(&logprobs, top_k),
+            });
+            continue;
+        }
+        // Rejected: sample from normalized residual max(0, p - q)
+        let mut residual: Vec<f64> = p_target
+            .iter()
+            .zip(q.iter())
+            .map(|(&p, &qv)| (p - (qv / q_sum)).max(0.0))
+            .collect();
+        let res_sum: f64 = residual.iter().sum();
+        let replacement = if res_sum > 0.0 {
+            for x in &mut residual {
+                *x /= res_sum;
+            }
+            sample_from_probs(&residual, sampler.next_uniform_f64())
+        } else {
+            sample_from_probs(&p_target, sampler.next_uniform_f64())
+        };
+        committed.push(SampledToken {
+            token_id: replacement,
+            logprob: logprobs[replacement.as_usize()],
+            top_logprobs: extract_top_logprobs(&logprobs, top_k),
+        });
+        return Ok(SpecVerifyResult {
+            accepted_count: accepted,
+            committed_tokens: committed,
+        });
     }
 
     // All K drafted tokens accepted -> sample bonus token from target_logits[K]
@@ -991,6 +1067,61 @@ mod tests {
         assert_eq!(m2.singleton_token(), None);
         let m0 = GrammarBitmask::from_allowed_tokens(100, &[]);
         assert_eq!(m0.singleton_token(), None);
+    }
+
+    #[test]
+    fn sparse_top_k_keeps_lowest_ids_across_multiple_cutoffs_and_a_late_winner() {
+        let mut logits = vec![2.0; 257];
+        logits[0] = f32::NEG_INFINITY;
+        logits[256] = 3.0;
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 4,
+            top_p: 1.0,
+            min_p: 0.0,
+            ..SamplingParams::default()
+        };
+        let probs = sampling_distribution_fp64(&logits, &params).unwrap();
+        assert_eq!(probs[0], 0.0);
+        assert!(probs[4..256].iter().all(|&p| p == 0.0));
+        let tied = 1.0 / (3.0 + std::f64::consts::E);
+        for p in &probs[1..4] {
+            assert!((p - tied).abs() < 1e-14);
+        }
+        assert!((probs[256] - tied * std::f64::consts::E).abs() < 1e-14);
+    }
+
+    #[test]
+    fn sparse_draft_verification_preserves_seeded_target_draws_and_penalties() {
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 3,
+            top_p: 0.95,
+            frequency_penalty: 2.0,
+            logprobs: true,
+            top_logprobs: 2,
+            ..SamplingParams::default()
+        };
+        let logits = [2.0, -1000.0, 3.0, -3.0, 2.1];
+        let mut counts = HashMap::new();
+        let mut direct = SequenceSampler::new(Some(78));
+        let mut verify = SequenceSampler::new(Some(78));
+        let first = direct.sample(&logits, &params, &counts, None).unwrap();
+        let unmodified = counts.clone();
+        counts.insert(first.token_id, 1);
+        let bonus = direct.sample(&logits, &params, &counts, None).unwrap();
+        let result = verify_speculative_tokens(
+            &mut verify,
+            &[first.token_id],
+            None,
+            &[&logits, &logits],
+            &params,
+            &unmodified,
+            None,
+        )
+        .unwrap();
+        assert_eq!(result.accepted_count, 1);
+        assert_eq!(result.committed_tokens, [first, bonus]);
     }
 
     #[test]

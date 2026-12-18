@@ -7,7 +7,7 @@ use vegart_cache::HiCache;
 use vegart_core::config::SpeculativeConfig;
 use vegart_core::ids::TOKENS_PER_PAGE;
 use vegart_core::sampling::{
-    GrammarBitmask, SampledToken, SamplingParams, verify_speculative_tokens,
+    GrammarBitmask, SampledToken, SamplingParams, guard_no_nan_inf, verify_speculative_tokens,
 };
 use vegart_core::{Result, SeqId, TokenId, VegaError};
 use vegart_hip::backend::{
@@ -2361,17 +2361,16 @@ impl SpecController {
         let mut draft_map = std::collections::HashMap::new();
         if !draft_requests.is_empty() {
             let draft_res: Result<()> = (|| {
-                let draft_out = backend.draft_dflash2_batch(&DraftBatchInput {
-                    slots: draft_requests.clone(),
-                })?;
-                if draft_out.results.len() != draft_requests.len() {
+                let input = DraftBatchInput { slots: draft_requests };
+                let draft_out = backend.draft_dflash2_batch(&input)?;
+                if draft_out.results.len() != input.slots.len() {
                     return Err(VegaError::Internal(format!(
                         "draft output count {} != request count {}",
                         draft_out.results.len(),
-                        draft_requests.len()
+                        input.slots.len()
                     )));
                 }
-                for (req, res) in draft_requests.iter().zip(draft_out.results) {
+                for (req, res) in input.slots.iter().zip(draft_out.results) {
                     if res.seq_id != req.seq_id {
                         return Err(VegaError::Internal(format!(
                             "draft output seq_id mismatch: got {}, expected {}",
@@ -2958,7 +2957,7 @@ pub(crate) fn validate_decode_outputs(
                         inp.seq_id
                     )));
                 }
-                if out.logits_per_token[r].iter().any(|v| !v.is_finite()) {
+                if guard_no_nan_inf(&out.logits_per_token[r]).is_err() {
                     return Err(VegaError::Internal(format!(
                         "decode output non-finite logit for {} row {r}",
                         inp.seq_id

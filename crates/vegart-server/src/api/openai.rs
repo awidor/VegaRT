@@ -266,10 +266,8 @@ enum StreamOutcome {
     Disconnected,
 }
 
-const MODEL_CONTEXT_LENGTH: usize = 262_144;
-const MODEL_OUTPUT_CAP: usize = 262_136;
-
 fn build_model_entry(state: &AppState, id: &str, alias_of: Option<&str>) -> serde_json::Value {
+    let context = state.engine.context_length();
     let input_modalities = if state.engine.has_vision() {
         serde_json::json!(["text", "image"])
     } else {
@@ -281,13 +279,13 @@ fn build_model_entry(state: &AppState, id: &str, alias_of: Option<&str>) -> serd
         "created": unix_timestamp_secs(),
         "owned_by": "vegart",
         "status": { "value": "loaded" },
-        "max_model_len": MODEL_CONTEXT_LENGTH,
-        "context_length": MODEL_CONTEXT_LENGTH,
-        "max_context_length": MODEL_CONTEXT_LENGTH,
-        "limit": { "context": MODEL_CONTEXT_LENGTH, "output": MODEL_OUTPUT_CAP },
+        "max_model_len": context,
+        "context_length": context,
+        "max_context_length": context,
+        "limit": { "context": context, "output": context.saturating_sub(8) },
         "meta": {
-            "n_ctx": MODEL_CONTEXT_LENGTH,
-            "llamaswap": { "max_output_tokens": MODEL_OUTPUT_CAP }
+            "n_ctx": context,
+            "llamaswap": { "max_output_tokens": context.saturating_sub(8) }
         },
         "architecture": {
             "input_modalities": input_modalities,
@@ -417,6 +415,7 @@ pub async fn chat_completions_handler(
     };
 
     let mut sampling = match build_sampling_params(
+        state.engine.is_nemo(),
         req.max_completion_tokens.or(req.max_tokens),
         req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,
@@ -982,6 +981,7 @@ pub async fn completions_handler(
     let want_logprobs = req.logprobs.is_some();
     let top_lp = req.logprobs.unwrap_or(0);
     let mut sampling = match build_sampling_params(
+        state.engine.is_nemo(),
         req.max_tokens,
         req.temperature,
         req.top_p,
@@ -1678,6 +1678,7 @@ pub(crate) fn decode_strict_image_data_url(url: &str) -> Result<Vec<u8>> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_sampling_params(
+    nemo: bool,
     max_tokens: Option<usize>,
     temperature: Option<f32>,
     top_p: Option<f32>,
@@ -1705,9 +1706,9 @@ pub(crate) fn build_sampling_params(
     let params = SamplingParams {
         max_tokens: max_tokens.unwrap_or(8192),
         temperature: temperature.unwrap_or(1.0),
-        top_p: top_p.unwrap_or(0.95),
-        top_k: top_k.unwrap_or(20),
-        min_p: min_p.unwrap_or(0.0),
+        top_p: top_p.unwrap_or(if nemo { 1.0 } else { 0.95 }),
+        top_k: top_k.unwrap_or(if nemo { 0 } else { 20 }),
+        min_p: min_p.unwrap_or(if nemo { 0.005 } else { 0.0 }),
         repetition_penalty: repetition_penalty.unwrap_or(1.0),
         frequency_penalty: frequency_penalty.unwrap_or(0.0),
         presence_penalty: presence_penalty.unwrap_or(0.0),

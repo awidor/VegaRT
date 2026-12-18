@@ -152,6 +152,7 @@ pub async fn responses_handler(
     let max_tokens = req.max_output_tokens.or(req.max_tokens);
     let stop_vecs = req.stop.map(StopParam::into_vec).unwrap_or_default();
     let sampling = match build_sampling_params(
+        state.engine.is_nemo(),
         max_tokens,
         req.temperature.or(req.sampling_profile.map(SamplingProfile::temperature)),
         req.top_p,

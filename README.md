@@ -12,6 +12,21 @@ Built for **[Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-
 
 The `IQ3_S` split fits all model weights into 64 GiB HBM2 across 2× MI50 32GB with room for up to 262K physical L1 KV tokens and on-demand vision.
 
+### NemoChonk Nano 95B-A7B
+
+Use the four original consolidated safetensors shards, `params.json` and `tekken.json` from [OpenUncensored](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored). Conversion needs Python 3 and NumPy; serving does not.
+
+```bash
+python3 scripts/pack_nemo.py /models/nano-source /models/nano
+vegart serve --nemo-pack /models/nano/nemo.pack --bind 127.0.0.1:11435
+```
+
+Keep the generated `tokenizer.json` beside the pack. In TOML, set `model.nemo_path` instead of GGUF, PLE, DFlash2 and vision paths. The pack includes the MXFP4 experts, Q8 matrices, native three-step MTP head and on-demand Pixtral encoder. `--no-spec` disables drafting. `--no-vision` releases the vision reserve. Default sampling is temperature 1, top-p 1, min-p 0.005, no top-k filter.
+
+Thinking is off by default. The model ID and its aliases accept the same native efforts (`low`, `high`, `max`). `minimal` maps to `low`, `medium` to `high`, and `xhigh` to `max`. Use `reasoning_effort` in Chat Completions or `reasoning.effort` in Responses. `none`/`off` disables thinking; explicit `enable_thinking: false` wins. Enabling thinking without a level selects `high`. Messages and its token counter honor `output_config.effort` when `thinking.type` is `enabled` or `adaptive`.
+
+`/health` reports the usable token limit after both GPUs are sized, up to 1,048,576 tokens **shared across slots**, including the requested output budget. Set `cache.l1_blocks_override = 16384` to require the entire window at startup rather than permit automatic downsizing. Long-context admission does not imply constant prefill latency.
+
 ## Features
 
 - **Wave64 `gfx906` HIP kernels:** Custom HIP C++20 kernels with `0 B` scratch spill, tuned `rocBLAS` GEMMs, and per-stage HIP graphs behind a C ABI.
@@ -172,7 +187,7 @@ all reads, including repeated input and cache hits.
 These are local model estimates. Hosted-model calibration, refusal scoring,
 explicit cache breakpoints, streaming, System One boxes and multipart assets
 are unsupported. Run `python3 scripts/verify_decisions.py http://127.0.0.1:8080`
-against a running Qwen server to check answer quality and choice order.
+against a running Qwen or NemoChonk server to check answer quality and choice order.
 
 For a cold long-prompt comparison across two independent caches, pass a fresh
 `--long-prompt-tag` to `vegart parity --record-baseline`. Replay with

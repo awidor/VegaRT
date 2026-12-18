@@ -15,6 +15,7 @@ pub type EncodedWithOffsets = (Vec<TokenId>, Vec<(usize, usize)>);
 /// metadata for O(1) UTF-8-safe incremental detokenization and exact logprob byte reporting.
 pub struct VegaTokenizer {
     inner: Tokenizer,
+    tekken: bool,
     tokenizer_json: Vec<u8>,
     vocab_size: usize,
     raw_token_bytes: Vec<Vec<u8>>,
@@ -129,7 +130,13 @@ impl VegaTokenizer {
             }
         }
 
+        let tekken = vocab_size == 262_144 && inner.token_to_id("[THINK]") == Some(34)
+            && inner.token_to_id("[TOOL_CALLS]") == Some(9) && inner.token_to_id("</s>") == Some(2);
+        if tekken {
+            eos_token_ids = vec![TokenId::new(2)];
+        }
         Ok(Self {
+            tekken,
             inner,
             tokenizer_json: json_bytes.to_vec(),
             vocab_size,
@@ -217,6 +224,10 @@ impl VegaTokenizer {
     }
 
     #[inline]
+    pub fn is_tekken(&self) -> bool {
+        self.tekken
+    }
+
     pub fn vocab_size(&self) -> usize {
         self.vocab_size
     }
@@ -304,6 +315,8 @@ pub struct Utf8StreamDecoder {
     stop_sequences: Vec<String>,
     max_stop_len: usize,
     hit_stop_sequence: Option<String>,
+    tool_name: Option<Vec<u8>>,
+    in_arguments: bool,
 }
 
 impl Utf8StreamDecoder {
@@ -319,6 +332,8 @@ impl Utf8StreamDecoder {
             stop_sequences,
             max_stop_len,
             hit_stop_sequence: None,
+            tool_name: None,
+            in_arguments: false,
         }
     }
 
@@ -338,7 +353,31 @@ impl Utf8StreamDecoder {
             )));
         }
 
-        if !tokenizer.is_suppressed_special_token(token) {
+        // Interpret control IDs, never a lookalike literal in user-visible text.
+        // Normalize to the same validated tool-call envelope as the other APIs.
+        if tokenizer.tekken && matches!(token.as_u32(), 2 | 9 | 32 | 34 | 35) {
+            match token.as_u32() {
+                34 => self.pending_bytes.extend_from_slice(b"<think>"),
+                35 => self.pending_bytes.extend_from_slice(b"</think>"),
+                2 | 9 => {
+                    if self.in_arguments {
+                        self.pending_bytes.extend_from_slice(b"}</tool_call>");
+                        self.in_arguments = false;
+                    }
+                    if token.as_u32() == 9 { self.tool_name = Some(Vec::new()); }
+                }
+                _ => {
+                    let name = self.tool_name.take().filter(|n| !n.is_empty()).ok_or_else(||
+                        VegaError::Tokenizer("[ARGS] without a tool name".into()))?;
+                    let name = std::str::from_utf8(&name).map_err(|e| VegaError::Tokenizer(e.to_string()))?;
+                    let quoted = serde_json::Value::String(name.into());
+                    self.pending_bytes.extend_from_slice(format!("<tool_call>{{\"name\":{quoted},\"arguments\":").as_bytes());
+                    self.in_arguments = true;
+                }
+            }
+        } else if let Some(name) = self.tool_name.as_mut() {
+            if let Some(bytes) = tokenizer.raw_token_bytes(token) { name.extend_from_slice(bytes); }
+        } else if !tokenizer.is_suppressed_special_token(token) {
             if let Some(raw) = tokenizer.raw_token_bytes(token) {
                 self.pending_bytes.extend_from_slice(raw);
             }
@@ -390,6 +429,14 @@ impl Utf8StreamDecoder {
             let lossy = String::from_utf8_lossy(&self.pending_bytes);
             self.pending_text.push_str(&lossy);
             self.pending_bytes.clear();
+        }
+        if self.in_arguments {
+            self.pending_text.push_str("}</tool_call>");
+            self.in_arguments = false;
+        }
+        if let Some(name) = self.tool_name.take() {
+            self.pending_text.push_str("[TOOL_CALLS]");
+            self.pending_text.push_str(&String::from_utf8_lossy(&name));
         }
         Ok(std::mem::take(&mut self.pending_text))
     }
@@ -465,6 +512,52 @@ fn gpt2_bytes_to_unicode() -> [char; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tekken_effort_aliases_share_native_tokens_without_enabling_disabled_thinking() {
+        let mut tok = VegaTokenizer::mock_byte_bpe().unwrap();
+        tok.tekken = true;
+        let template = crate::chat_template::ChatTemplateEngine::nemo();
+        let messages = serde_json::from_str::<Vec<crate::chat_template::NormalizedMessage>>(
+            r#"[{"role":"user","content":"What is 6 times 7?"}]"#,
+        ).unwrap();
+        let render = |enabled, effort| {
+            template.render_and_tokenize_with_options(&messages, None, true, enabled, effort, &tok)
+        };
+        let disabled = render(false, None).unwrap();
+        assert!(disabled.prompt_text.ends_with("[THINK][/THINK]"));
+        for (alias, native) in [
+            ("minimal", "low"), ("medium", "high"), ("on", "high"), ("enabled", "high"),
+            ("xhigh", "max"), ("X-High", "max"), ("extra_high", "max"),
+        ] {
+            let prompt = render(true, Some(alias)).unwrap();
+            assert_eq!(prompt.prompt_tokens, render(true, Some(native)).unwrap().prompt_tokens);
+            assert!(prompt.prompt_text.contains(&format!(r#""reasoning_effort": "{native}""#)));
+            assert!(!prompt.prompt_text.ends_with("[THINK][/THINK]"));
+            assert_eq!(render(false, Some(alias)).unwrap().prompt_tokens, disabled.prompt_tokens);
+        }
+        for off in ["none", "off", "disabled"] {
+            assert_eq!(render(true, Some(off)).unwrap().prompt_tokens, disabled.prompt_tokens);
+        }
+        assert!(matches!(render(true, Some("typo")), Err(VegaError::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn tekken_tool_call_closes_on_next_call_or_eof() {
+        let mut tok = VegaTokenizer::mock_byte_bpe().unwrap();
+        tok.tekken = true;
+        let mut dec = Utf8StreamDecoder::new(vec![]);
+        let mut raw = String::new();
+        for byte in b"\x22why\x23\x09read\x20{}\x09list\x20{}" {
+            raw.push_str(&dec.push(&tok, TokenId(u32::from(*byte))).unwrap().0);
+        }
+        raw.push_str(&dec.flush(&tok).unwrap());
+        let parsed = crate::output_parser::parse_complete_output(&raw);
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("why"));
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(parsed.tool_calls[1].name, "list");
+        assert!(parsed.content.is_empty());
+    }
 
     #[test]
     fn mock_byte_bpe_roundtrips_utf8_and_buffers_stop_sequence() {

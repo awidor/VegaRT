@@ -61,6 +61,29 @@ typedef void* VegaStreamHandle;
 typedef void* VegaEventHandle;
 typedef void* VegaGraphExecHandle;
 
+/* NemoChonk PP=2. The row table and all tensor pointers are device-resident.
+ * Rows of each sequence are consecutive, with a separate 4-token page table. */
+typedef struct VegaNemoRow {
+    uint32_t token, pos, slot, first, count, pages, image, logits, save;
+} VegaNemoRow;
+
+typedef struct VegaNemoStep {
+    uint32_t stage, rows, mode, max_end, outputs, stride, sequences;
+    const uint8_t *embedding, *weights;
+    VegaNemoRow *meta; /* draft advances its private rows between passes */
+    const uint32_t *pages;
+    const float *images;
+    uint8_t *kv;
+    float *state, *taps, *link, *work, *logits;
+    uint32_t *draft_tokens;
+} VegaNemoStep;
+
+/* Sizes: embedding, trunk0, trunk1 + MTP, vision, forward scratch, vision scratch. */
+VegaStatus vegart_nemo_sizes(uint64_t sizes[6]);
+VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
+VegaStatus vegart_nemo_vision(const uint8_t *host_weights, void *scratch, const float *host_pixels,
+                              uint32_t width, uint32_t height, float *host_output, VegaStreamHandle stream);
+
 typedef enum VegaMemcpyKind {
     VEGA_MEMCPY_H2D = 0,
     VEGA_MEMCPY_D2H = 1,

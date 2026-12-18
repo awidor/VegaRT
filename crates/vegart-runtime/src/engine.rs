@@ -114,6 +114,7 @@ pub struct EngineHandle {
     vocab_size: usize,
     model_id: String,
     model_aliases: Vec<String>,
+    nemo_context: Option<usize>,
     vision_geom: Option<VitGeometry>,
     vision_min_tokens: u32,
     vision_max_tokens: u32,
@@ -148,6 +149,14 @@ impl EngineHandle {
 
     pub fn model_aliases(&self) -> &[String] {
         &self.model_aliases
+    }
+
+    pub fn is_nemo(&self) -> bool {
+        self.nemo_context.is_some()
+    }
+
+    pub fn context_length(&self) -> usize {
+        self.nemo_context.unwrap_or(262_144)
     }
 
     pub fn has_vision(&self) -> bool {
@@ -204,7 +213,7 @@ impl EngineHandle {
         })?;
         let prepared =
             prepare_image_bytes(raw_bytes, &geom, self.vision_min_tokens, self.vision_max_tokens)?;
-        Ok(prepared.n_tokens())
+        Ok(prepared.n_tokens() + if self.is_nemo() { prepared.ny as usize } else { 0 })
     }
 
     pub async fn submit(&self, req: InferenceRequest) -> Result<SeqId> {
@@ -301,6 +310,10 @@ impl VegaEngine {
         let vocab_size = backend.vocab_size();
         let model_id = cfg.model.model_id.clone();
         let model_aliases = cfg.model.model_aliases.clone();
+        let nemo_context = cfg.model.nemo_path.as_ref().map(|_| {
+            let blocks = backend.l1_block_capacity();
+            cfg.cache.l1_blocks_override.unwrap_or(blocks).min(blocks).min(16_384) as usize * 64
+        });
         let vision_geom = if cfg.pipeline.elastic_vision {
             backend.vision_geometry()
         } else {
@@ -374,6 +387,7 @@ impl VegaEngine {
                 vocab_size,
                 model_id,
                 model_aliases,
+                nemo_context,
                 vision_geom,
                 vision_min_tokens,
                 vision_max_tokens,

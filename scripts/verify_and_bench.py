@@ -117,6 +117,8 @@ def http_stream_chat(
             if data_str == "[DONE]":
                 break
             obj = json.loads(data_str)
+            if "error" in obj:
+                raise RuntimeError(f"chat stream failed: {obj['error']}")
             if obj.get("usage"):
                 usage = obj["usage"]
             choices = obj.get("choices") or []
@@ -157,6 +159,10 @@ def http_stream_chat(
                 if fn.get("name"):
                     slot["function"]["name"] = fn["name"]
                 slot["function"]["arguments"] += fn.get("arguments") or ""
+        else:
+            raise RuntimeError("chat stream closed before [DONE]")
+    if finish_reason is None or not usage:
+        raise RuntimeError("chat stream omitted finish reason or requested usage")
     t_end = time.perf_counter()
     ttft_ms = ((t_first or t_end) - t_start) * 1e3
     total_ms = (t_end - t_start) * 1e3
