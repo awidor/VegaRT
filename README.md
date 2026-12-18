@@ -202,6 +202,34 @@ For a cold long-prompt comparison across two independent caches, pass a fresh
 `--baseline-file` uses the saved prefix. A cache hit that leaves only one
 prefill sweep still fails the chunking check.
 
+### Comparing Nano scheduler settings
+
+Use a dedicated GPU window and an unauthenticated local Nano configuration
+with at least three slots and separate prefill and decode sweeps. The
+[trial server](crates/vegart-cli/examples/prefill_trials.rs) loads the model
+once. It binds only to an ephemeral loopback port and starts a fresh engine
+for each case, with a temporary L3 directory when persistence is enabled.
+The production cache directory and service are never used by the trial server.
+
+```bash
+cargo build --release -p vegart-cli --features hip --example prefill_trials
+python3 scripts/compare_prefill.py --config /path/to/nano.toml \
+  --profile '{"idle":2048,"decoding":512,"steps":2,"grid":2048}' \
+  --profile '{"idle":1024,"decoding":384,"steps":3,"grid":1024}'
+```
+
+`idle` and `decoding` set the prefill token budgets without and with an
+active decoder. `steps` sets the number of decode turns per prefill chunk.
+The optional `grid` sets the periodic checkpoint interval. For each profile
+the [driver](scripts/compare_prefill.py) submits a short prompt during a
+cold prefill, first alone and then with a streaming answer in progress.
+It also repeats the long prompt and changes its final code. Each JSON row
+reports client timings, cache reuse, checkpoint count and L3 bytes. Compare
+the largest stream gap and short time to first content against cold latency
+and total duration. The driver checks the output digest across profiles,
+including top-five logprobs for the non-streaming requests. Use the same
+case order and repeat before drawing throughput conclusions.
+
 ### Prefill timing
 
 For idle pipelined text slices, take deltas of `spec.telemetry.prefill.idle_drain`
