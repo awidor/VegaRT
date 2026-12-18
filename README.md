@@ -230,6 +230,13 @@ and total duration. The driver checks the output digest across profiles,
 including top-five logprobs for the non-streaming requests. Use the same
 case order and repeat before drawing throughput conclusions.
 
+Tool calls can be buffered until complete. The agentic verification script
+reports decode speed only for turns with observable intervals. A tool-only
+turn with at most a header and one arguments event per call still contributes
+to usage and time to first content. Check the timed turn and token counts.
+If no turn supports a rate, the console shows `n/a` and the JSON omits decode
+rate and inter-token latency.
+
 ### Prefill timing
 
 For idle pipelined text slices, take deltas of `spec.telemetry.prefill.idle_drain`

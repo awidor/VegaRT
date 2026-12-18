@@ -898,6 +898,18 @@ def _pctl(xs: list[float], q: float) -> float:
     return s[min(len(s) - 1, int(len(s) * q))]
 
 
+def has_decode_timing(turn: dict[str, Any]) -> bool:
+    """A complete tool call can arrive as just its header and a single arguments event."""
+    times = turn["chunk_times"]
+    if (turn["completion_tokens"] <= 1 or turn["decode_ms"] <= 0
+            or len(times) < 2 or times[-1] <= times[0]):
+        return False
+    # In a tool-only turn this event pair measures transport, even if the
+    # model generated hundreds of tokens before the parser released the call.
+    kinds = turn["chunk_kinds"]
+    return any(k != "t" for k in kinds) or len(kinds) > 2 * turn["tool_calls"]
+
+
 def run_agentic_session(
     base_url: str,
     model_id: str,
@@ -967,7 +979,6 @@ def run_agentic_session(
             calls.append((c.get("id") or f"call_{turn}_{len(calls)}", name, args, raw_s))
         if turn > 0 and cached == 0:
             raise AssertionError(f"{where}: multi-turn prefix was not reused (cached_tokens=0)")
-        decode_tok_s = max(ctoks - 1, 1) / (out["decode_ms"] / 1e3)
         turns.append(
             {
                 "prompt_tokens": ptoks,
@@ -984,11 +995,14 @@ def run_agentic_session(
                 "tool_calls": len(calls),
             }
         )
+        speed = "n/a"
+        if has_decode_timing(turns[-1]):
+            speed = f"{(ctoks - 1) * 1e3 / out['decode_ms']:.1f} tok/s"
         new_toks = max(ptoks - cached, 1)
         print(
             f"  {tag}turn {turn:2d}: prompt={ptoks:6d} cached={cached:6d} new={new_toks:5d} completion={ctoks:4d} "
             f"ttft={out['ttft_ms']:7.0f}ms ({new_toks / max(out['ttft_ms'], 1e-3) * 1e3:6.0f} new tok/s) "
-            f"decode={decode_tok_s:6.1f} tok/s finish={out['finish_reason']} tools={[n for _, n, _, _ in calls]}",
+            f"decode={speed} finish={out['finish_reason']} tools={[n for _, n, _, _ in calls]}",
             flush=True,
         )
         assistant: dict[str, Any] = {"role": "assistant", "content": out["content"]}
@@ -1018,16 +1032,23 @@ def run_agentic_session(
 
 def summarize_agentic_turns(turns: list[dict[str, Any]], d: dict[str, float], prefix: str) -> dict[str, float]:
     tot_ctoks = sum(t["completion_tokens"] for t in turns)
-    decode_s = sum(t["decode_ms"] for t in turns) / 1e3
-    gaps = [g for t in turns for g in t["chunk_gaps_ms"]]
+    timed = [t for t in turns if has_decode_timing(t)]
+    decode_s = sum(t["decode_ms"] for t in timed) / 1e3
+    decode_tokens = sum(t["completion_tokens"] - 1 for t in timed)
+    rates = {
+        f"{prefix}_decode_tok_s": decode_tokens / decode_s,
+        f"{prefix}_itl_ms_per_token": decode_s * 1e3 / decode_tokens,
+    } if timed else {}
+    gaps = [g for t in timed for g in t["chunk_gaps_ms"]]
     new_toks = sum(max(t["prompt_tokens"] - t["cached_tokens"], 0) for t in turns)
     ttft_s = sum(t["ttft_ms"] for t in turns) / 1e3
     return {
         f"{prefix}_turns": float(len(turns)),
         f"{prefix}_final_prompt_tokens": float(turns[-1]["prompt_tokens"]),
         f"{prefix}_completion_tokens": float(tot_ctoks),
-        f"{prefix}_decode_tok_s": max(tot_ctoks - len(turns), 1) / max(decode_s, 1e-9),
-        f"{prefix}_itl_ms_per_token": decode_s * 1e3 / max(tot_ctoks - len(turns), 1),
+        f"{prefix}_timed_turns": float(len(timed)),
+        f"{prefix}_timed_decode_tokens": float(decode_tokens),
+        **rates,
         f"{prefix}_chunk_gap_p50_ms": _pctl(gaps, 0.5),
         f"{prefix}_chunk_gap_p95_ms": _pctl(gaps, 0.95),
         f"{prefix}_ttft_ms_mean": statistics.fmean(t["ttft_ms"] for t in turns),
@@ -1074,11 +1095,15 @@ def run_agentic_workload_gate(
             + f"; {d['drain_deferred_checkpoints']:.0f} deferred checkpoints",
             flush=True,
         )
+    timed = int(res[prefix + "_timed_turns"])
+    decode = (
+        f"{res[prefix + '_decode_s_total']:.1f} s at {res[prefix + '_decode_tok_s']:.1f} tok/s, "
+        f"ITL {res[prefix + '_itl_ms_per_token']:.1f} ms/tok"
+    ) if timed else "n/a"
     print(
         f"[PASS] Path (f) {len(turns)} turns to {turns[-1]['prompt_tokens']} prompt tokens: "
         f"TTFT total {res[prefix + '_ttft_s_total']:.1f} s ({res[prefix + '_prefill_new_tok_s']:.0f} new tok/s), "
-        f"decode total {res[prefix + '_decode_s_total']:.1f} s at {res[prefix + '_decode_tok_s']:.1f} tok/s, "
-        f"ITL {res[prefix + '_itl_ms_per_token']:.1f} ms/tok, "
+        f"decode ({timed}/{len(turns)} timed turns) {decode}, "
         f"acceptance {res[prefix + '_acceptance']:.3f} ({d['accepted']:.0f}/{d['drafted']:.0f}), "
         f"KV D2H {d['kv_d2h_bytes'] / 2**20:.0f} MiB, GDN D2H {d['gdn_d2h_bytes'] / 2**20:.0f} MiB, "
         f"L3 writes {d['l3_writes']:.0f}, corrupt 0; "
