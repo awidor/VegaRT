@@ -80,6 +80,14 @@ pub struct PipelineConfig {
     pub nemo_tiled_vision: bool,
     /// Capture bounded short-context Nano decode graphs after warmup.
     pub nemo_decode_graphs: bool,
+    /// Collect HIP event intervals for Nano diagnostics.
+    pub nemo_timings: bool,
+    /// Run Pixtral on an independent worker and compute stream.
+    pub nemo_parallel_vision: bool,
+    /// Number of CUs in the Pixtral stream mask. Zero uses the default stream allocation.
+    pub nemo_vision_cus: u32,
+    /// Use two pinned host slots with event-ordered SDMA streams.
+    pub nemo_async_link: bool,
     /// PLE shard 2 I/O strategy (`ram` default for zero NVMe page faults; `mmap` for low-RAM hosts).
     pub ple_io: PleIoMode,
     /// Keep the main GGUF's pages in the OS page cache after the GPU upload instead of evicting
@@ -419,6 +427,10 @@ impl Default for PipelineConfig {
             nemo_prefill_quads: false,
             nemo_tiled_vision: false,
             nemo_decode_graphs: false,
+            nemo_timings: false,
+            nemo_parallel_vision: false,
+            nemo_vision_cus: 0,
+            nemo_async_link: false,
             ple_io: PleIoMode::Ram,
             retain_weight_page_cache: true,
         }
@@ -656,6 +668,15 @@ impl RuntimeConfig {
                 "model.model_id must not be empty".to_string(),
             ));
         }
+        if self.pipeline.nemo_vision_cus > 60
+            || (self.pipeline.nemo_vision_cus != 0 && !self.pipeline.nemo_parallel_vision)
+            || (self.pipeline.nemo_parallel_vision &&
+                (!self.pipeline.elastic_vision || self.model.nemo_path.is_none()))
+        {
+            return Err(VegaError::InvalidConfig(
+                "Nano parallel vision requires native elastic vision and a 0..=60 CU mask".into(),
+            ));
+        }
         if self.speculative.nemo_batch_mode > 2 {
             return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1 or 2".into()));
         }
@@ -789,6 +810,24 @@ mod tests {
         let mut other = cfg.clone();
         other.model.nemo_path = Some("models/other.pack".into());
         assert_ne!(other.artifact_fingerprint(), cfg.artifact_fingerprint());
+    }
+
+    #[test]
+    fn native_hardware_options_are_opt_in_and_checked() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.configure_nemo("nemo.pack".into());
+        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link);
+        assert!(!cfg.pipeline.nemo_parallel_vision);
+        cfg.pipeline.nemo_vision_cus = 48;
+        assert!(cfg.validate().is_err());
+        cfg.pipeline.nemo_parallel_vision = true;
+        cfg.pipeline.elastic_vision = true;
+        cfg.validate().unwrap();
+        cfg.pipeline.nemo_vision_cus = 61;
+        assert!(cfg.validate().is_err());
+        cfg.pipeline.nemo_vision_cus = 0;
+        cfg.pipeline.elastic_vision = false;
+        assert!(cfg.validate().is_err());
     }
 
     #[test]

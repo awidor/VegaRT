@@ -42,6 +42,26 @@ or 2,048 positions and use per-row validity bounds. Sparse selection and
 changing draft offsets stay on direct launches.
 [Options and comparison](README.md#optional-native-nano-optimizations)
 
+For parallel Pixtral the engine actor manages residency, then hands the
+encoder job and its activity lease to a serial worker. The worker releases
+the text lock before entering its own GPU stream. Tiled encoding keeps the
+activation plane across slices and fences device and host buffers before
+checking cancellation. Engine shutdown joins the worker. Image jobs are
+visible under `vision.encoding` even before text admission.
+
+The optional asynchronous link records stage 0 completion, downloads to
+a pinned slot while the other stage uploads metadata, and waits on the
+download event on the host. A device-local event orders the upload before
+stage 1 consumes the link. Slot reuse waits for that upload. Both copy
+streams drain on error and before buffer destruction. Peer access is not
+required.
+
+Optional timing counters record prefill, decode, individual MTP passes,
+vision work and stage-link copies. Link bytes count each device's own
+direction. Host waits and event intervals describe different observations
+of overlapping work. Use end-to-end wall time for throughput. Pending or
+skipped samples are reported separately. [Controls and tests](README.md#native-gpu-diagnostics-and-overlap)
+
 ### Qwen backend
 
 The default geometry targets hybrid sparse-attention + recurrent MoE models (`Qwen3.8-Flash-Next IQ3_S` + `DFlash2`):

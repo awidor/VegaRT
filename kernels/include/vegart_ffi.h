@@ -83,6 +83,11 @@ VegaStatus vegart_nemo_sizes(uint64_t sizes[6]);
 VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *step, uint32_t quad, VegaStreamHandle stream);
 VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
 /* Optimized Pixtral uses two 128 MiB pinned host layers and a private copy stream. */
+/* Resume at a layer boundary in the same scratch. Layer 0 includes
+ * patch embedding and a slice ending at 30 includes the projector. */
+VegaStatus vegart_nemo_vision_slice(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                    void *scratch, const float *pixels, uint32_t width, uint32_t height,
+                                    float *output, VegaStreamHandle stream, uint32_t begin, uint32_t end);
 VegaStatus vegart_nemo_vision_tiled(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
                                     void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
                                     float *host_output, VegaStreamHandle stream);
@@ -313,6 +318,7 @@ VegaStatus vegart_memcpy_async(
 );
 
 /* --- Streams, Events & Monolithic Stage Graphs --- */
+VegaStatus vegart_nemo_masked_stream(int32_t device, uint32_t cus, VegaStreamHandle* out);
 VegaStatus vegart_stream_create(int32_t device_ordinal, uint32_t flags, VegaStreamHandle* out_stream);
 VegaStatus vegart_stream_destroy(VegaStreamHandle stream);
 VegaStatus vegart_stream_sync(VegaStreamHandle stream);

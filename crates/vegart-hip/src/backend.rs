@@ -695,6 +695,22 @@ pub struct CoalescedPrefillLimits {
     pub max_batch_tokens: usize,
 }
 
+/// Optional per-card Nano timings, cumulative since the profile was set.
+/// Link bytes are per direction and per device. Do not sum concurrent spans.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct NanoTimings {
+    pub prefill: TimingBucket,
+    pub decode: TimingBucket,
+    pub draft: TimingBucket,
+    pub vision: TimingBucket,
+    pub link_d2h: TimingBucket,
+    pub link_h2d: TimingBucket,
+    pub link_bytes: u64,
+    pub host_wait_us: u64,
+    pub pending: usize,
+    pub skipped: u64,
+}
+
 /// Operational counters reported by any `StageBackend` implementation.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BackendStats {
@@ -730,6 +746,8 @@ pub struct BackendStats {
     pub nemo_graph_captures: u64,
     #[serde(default)]
     pub nemo_graph_replays: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nemo_timings: Option<[NanoTimings; 2]>,
     /// Number of compact ID downloads, each including one status word.
     #[serde(default)]
     pub nemo_greedy_batches: u64,
@@ -1095,6 +1113,15 @@ pub trait StageBackend: Send + Sync {
     /// Vision tower geometry if a vision projector (`mmproj`) is configured on this backend.
     fn vision_geometry(&self) -> Option<VitGeometry> {
         None
+    }
+
+    /// Only backends with independent compute, staging and scratch may opt in.
+    fn supports_parallel_vision(&self) -> bool { false }
+
+    fn encode_image_interruptible(
+        &self, prepared: &PreparedImage, _cancelled: &dyn Fn() -> bool,
+    ) -> Result<EncodedImage> {
+        self.encode_image(prepared)
     }
 
     /// Encode a preprocessed CHW FP32 image into `[nx * ny, out_dim]` FP32 embeddings on GPU 0.

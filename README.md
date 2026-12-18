@@ -308,6 +308,39 @@ the old binary, then reverses the order of the new binary's profiles each
 round. Add `--large` for the 1280×720 probe. Compare wall time and transfer
 counters against the off arm and check the independent reference digest.
 
+### Native GPU diagnostics and overlap
+
+The following `[pipeline]` controls default to off. They are independent
+of speculative batch mode and do not reserve text slots.
+
+| Key | Behavior |
+| --- | --- |
+| `nemo_timings` | Collect per-device HIP event intervals under `backend.nemo_timings` in the status response. |
+| `nemo_parallel_vision` | Use a single Pixtral worker with a private compute stream, staging buffers and scratch. The tiled path checks for cancellation after each group of three layers. |
+| `nemo_vision_cus` | Zero leaves the encoder stream unrestricted. For an explicit mask, enable parallel vision and request 1–60 compute units on a 60-CU device. The stream must pass a mask readback check. |
+| `nemo_async_link` | Use two pinned host slots and dedicated D2H and H2D streams for the stage link. |
+
+Build the HIP test targets and the `prefill_trials` example. Run the
+following on an isolated dual-GPU host, with a matching eight-slot
+reference binary, a private NVMe temporary directory and Pillow available.
+
+```bash
+python3 scripts/nano_hardware.py --mask
+python3 scripts/compare_nano_hardware.py --config /path/to/nano.toml --reference /path/to/baseline
+kernels/build/bench_nemo_cooperative
+```
+
+The [device probe](scripts/nano_hardware.py) joins KFD nodes by PCI address.
+A missing attribute is unknown. A zero peer flag means direct access in
+that direction is unavailable. The optional mask test creates and destroys
+a stream. It does not measure throughput. The
+[comparison](scripts/compare_nano_hardware.py) alternates profiles, samples
+board power when readable, compares output digests and injects three short
+requests during image processing. Use `--width 1280` for the larger image.
+The [cooperative benchmark](kernels/tests/bench_nemo_cooperative.cu) checks
+the occupancy limit and compares the two-step MTP proposal reduction with
+a grid-synchronized kernel. This experiment runs outside inference.
+
 ### Paired Nano load trials
 
 Build `prefill_trials` as above. Use an isolated host, a native eight-slot

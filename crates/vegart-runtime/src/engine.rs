@@ -51,6 +51,46 @@ enum EngineCommand {
     },
 }
 
+struct ImageJob {
+    lease: ImageLease,
+    prepared: Box<PreparedImage>,
+    reply: oneshot::Sender<Result<EncodedImage>>,
+}
+
+/// Exactly one encoder owns the private scratch. The actor retains
+/// admission, power and residency decisions. Shutdown joins the encoder
+/// before acknowledging the caller or releasing the backend.
+struct VisionWorker {
+    tx: std::sync::mpsc::Sender<ImageJob>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl VisionWorker {
+    fn spawn<B: StageBackend + 'static>(backend: Arc<B>, alive: Arc<AtomicBool>) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<ImageJob>();
+        let thread = std::thread::Builder::new()
+            .name("vegart-vision".into())
+            .spawn(move || {
+                while let Ok(ImageJob { lease, prepared, reply }) = rx.recv() {
+                    let cancel = || reply.is_closed() || !alive.load(Ordering::Acquire);
+                    if cancel() { continue; }
+                    let result = backend.encode_image_interruptible(&prepared, &cancel);
+                    drop(lease);
+                    let _ = reply.send(result);
+                }
+            })
+            .map_err(|e| VegaError::Internal(format!("vision thread: {e}")))?;
+        Ok(Self { tx, thread })
+    }
+
+    fn stop(self) {
+        drop(self.tx);
+        if self.thread.join().is_err() {
+            tracing::error!("vision worker panicked");
+        }
+    }
+}
+
 struct CommandQueue {
     queue: Mutex<VecDeque<EngineCommand>>,
     cvar: Condvar,
@@ -354,12 +394,17 @@ impl VegaEngine {
         let vision_min_tokens = cfg.pipeline.vision_min_tokens;
         let vision_max_tokens = cfg.pipeline.vision_max_tokens;
         let live_overlay: Arc<dyn LiveBackendOverlay> = backend.clone();
+        let parallel = cfg.pipeline.nemo_parallel_vision && backend.supports_parallel_vision();
         let mut executor = StageExecutor::new(cfg, backend)?;
+        let encoding = executor.image_work.clone();
         let latest_status = Arc::new(RwLock::new(executor.status()));
         executor.set_status_sink(Arc::clone(&latest_status));
         let cmd_queue = Arc::new(CommandQueue::new());
         let engine_alive = Arc::new(AtomicBool::new(true));
 
+        let mut vision = parallel.then(|| {
+            VisionWorker::spawn(executor.backend().clone(), engine_alive.clone())
+        }).transpose()?;
         let q_worker = Arc::clone(&cmd_queue);
         let alive_worker = Arc::clone(&engine_alive);
         std::thread::Builder::new()
@@ -371,7 +416,7 @@ impl VegaEngine {
                     for _ in 0..MAX_CMDS_PER_TICK {
                         match q_worker.try_pop() {
                             Some(cmd) => {
-                                if handle_cmd(&mut executor, cmd, &alive_worker) {
+                                if handle_cmd(&mut executor, cmd, &alive_worker, &mut vision) {
                                     should_shutdown = true;
                                     break;
                                 }
@@ -392,13 +437,13 @@ impl VegaEngine {
                         // instead of spinning the engine thread until the read lands.
                         if executor.idle_waiting_on_l3() {
                             if let Some(cmd) = q_worker.pop_timeout(Duration::from_millis(1)) {
-                                if handle_cmd(&mut executor, cmd, &alive_worker) {
+                                if handle_cmd(&mut executor, cmd, &alive_worker, &mut vision) {
                                     break;
                                 }
                             }
                         }
                     } else if let Some(cmd) = q_worker.pop_timeout(Duration::from_millis(250)) {
-                        if handle_cmd(&mut executor, cmd, &alive_worker) {
+                        if handle_cmd(&mut executor, cmd, &alive_worker, &mut vision) {
                             break;
                         }
                     } else {
@@ -424,7 +469,7 @@ impl VegaEngine {
                 vision_min_tokens,
                 vision_max_tokens,
                 image_cache: Arc::new(ImageEmbeddingCache::new(64)),
-                encoding: Arc::default(),
+                encoding,
             },
         })
     }
@@ -438,6 +483,7 @@ fn handle_cmd<B: StageBackend>(
     executor: &mut StageExecutor<B>,
     cmd: EngineCommand,
     engine_alive: &AtomicBool,
+    vision: &mut Option<VisionWorker>,
 ) -> bool {
     match cmd {
         EngineCommand::Submit { req, reply } => {
@@ -447,10 +493,22 @@ fn handle_cmd<B: StageBackend>(
             false
         }
         EngineCommand::EncodeImage { prepared, reply, lease } => {
-            let res = executor.encode_image(&prepared);
-            drop(lease);
+            if reply.is_closed() { return false; }
+            if let Some(worker) = vision.as_ref() {
+                match executor.prepare_image() {
+                    Ok(()) => {
+                        if let Err(e) = worker.tx.send(ImageJob { lease, prepared, reply }) {
+                            let _ = e.0.reply.send(Err(VegaError::Internal("vision worker stopped".into())));
+                        }
+                    }
+                    Err(e) => { let _ = reply.send(Err(e)); }
+                }
+            } else {
+                let res = executor.encode_image(&prepared);
+                drop(lease);
+                let _ = reply.send(res);
+            }
             executor.publish_status_snapshot();
-            let _ = reply.send(res);
             false
         }
         EngineCommand::SpillL1ToL2 { reply } => {
@@ -461,6 +519,8 @@ fn handle_cmd<B: StageBackend>(
             false
         }
         EngineCommand::Shutdown { reply } => {
+            engine_alive.store(false, Ordering::Release);
+            if let Some(worker) = vision.take() { worker.stop(); }
             // Emit terminal cancellation events & release all slots/L1 pins BEFORE acknowledging shutdown!
             if let Err(e) = executor.cancel_and_reap_all() {
                 tracing::warn!(error = %e, "cleanup error during VegaEngine shutdown");
@@ -469,7 +529,6 @@ fn handle_cmd<B: StageBackend>(
             // drop the L3 store: make queued write-behind checkpoints durable first.
             executor.hicache_mut().flush_l3();
             executor.publish_status_snapshot();
-            engine_alive.store(false, Ordering::Release);
             let _ = reply.send(());
             true
         }
@@ -485,5 +544,34 @@ fn image_work_remains_visible_until_the_command_completes() {
     drop(first);
     assert_eq!(count.load(Ordering::Acquire), 1);
     drop(second);
+    assert_eq!(count.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn vision_worker_fences_completion_disconnect_and_shutdown() {
+    use vegart_hip::{MockBackendConfig, MockStageBackend};
+    let backend = Arc::new(MockStageBackend::new(MockBackendConfig::default()).unwrap());
+    let alive = Arc::new(AtomicBool::new(true));
+    let count = Arc::new(AtomicUsize::new(0));
+    let worker = VisionWorker::spawn(backend, alive.clone()).unwrap();
+    let submit = |id| {
+        let (reply, rx) = oneshot::channel();
+        let image = PreparedImage {
+            width: 28, height: 28, nx: 1, ny: 1,
+            hash: ImageHash::from_bytes(&[id]), chw_f32: vec![0.0; 28 * 28 * 3],
+        };
+        assert!(worker.tx.send(ImageJob {
+            lease: ImageLease::new(&count), prepared: Box::new(image), reply,
+        }).is_ok());
+        rx
+    };
+    drop(submit(1));
+    let image = submit(2).blocking_recv().unwrap().unwrap();
+    assert_eq!(image.hash, ImageHash::from_bytes(&[2]));
+    assert_eq!(count.load(Ordering::Acquire), 0);
+    alive.store(false, Ordering::Release);
+    let stopped = submit(3);
+    worker.stop();
+    assert!(stopped.blocking_recv().is_err());
     assert_eq!(count.load(Ordering::Acquire), 0);
 }

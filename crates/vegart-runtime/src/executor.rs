@@ -188,6 +188,7 @@ pub struct StageExecutor<B: StageBackend> {
     prefill: CoalescedPrefillPlanner,
     spec: SpecController,
     vision: ElasticVisionController,
+    pub(crate) image_work: Arc<std::sync::atomic::AtomicUsize>,
     dpm: DpmController,
     effective_mixed_budget: usize,
     ttft_histogram: LatencyHistogram,
@@ -307,6 +308,7 @@ impl<B: StageBackend> StageExecutor<B> {
             prefill,
             spec,
             vision,
+            image_work: Arc::default(),
             dpm,
             effective_mixed_budget,
             ttft_histogram: LatencyHistogram::default(),
@@ -425,6 +427,13 @@ impl<B: StageBackend> StageExecutor<B> {
         &mut self,
         prepared: &vegart_core::PreparedImage,
     ) -> Result<vegart_core::EncodedImage> {
+        self.prepare_image()?;
+        let res = self.backend.encode_image(prepared);
+        let _ = self.vision.ensure_loaded(self.backend.as_ref(), &mut self.hicache, Instant::now());
+        res
+    }
+
+    pub(crate) fn prepare_image(&mut self) -> Result<()> {
         if !self.cfg.pipeline.elastic_vision {
             return Err(VegaError::InvalidRequest(
                 "vision encoding rejected: elastic_vision is disabled".into(),
@@ -435,11 +444,7 @@ impl<B: StageBackend> StageExecutor<B> {
         let _ = self.dpm.tick(true, now);
         self.vision
             .ensure_loaded(self.backend.as_ref(), &mut self.hicache, now)?;
-        let res = self.backend.encode_image(prepared);
-        let _ = self
-            .vision
-            .ensure_loaded(self.backend.as_ref(), &mut self.hicache, Instant::now());
-        res
+        Ok(())
     }
 
     /// Cancel and reap every queued and active sequence cleanly on shutdown, flushing pending L3 writes.
@@ -527,7 +532,8 @@ impl<B: StageBackend> StageExecutor<B> {
         }
 
         // 2) Power & elastic vision housekeeping
-        let busy = self.has_work();
+        let encoding = self.image_work.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let busy = self.has_work() || encoding;
         if let Err(e) = self.dpm.tick(busy, now) {
             tracing::warn!(error = %e, "DPM tick failed; continuing inference");
         }
@@ -550,7 +556,7 @@ impl<B: StageBackend> StageExecutor<B> {
             }
         } else if let Err(e) = self
             .vision
-            .maybe_unload_idle(self.backend.as_ref(), false, now)
+            .maybe_unload_idle(self.backend.as_ref(), encoding, now)
         {
             tracing::warn!(error = %e, "elastic vision idle unload failed");
         }

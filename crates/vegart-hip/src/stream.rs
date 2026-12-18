@@ -27,6 +27,18 @@ unsafe impl Send for HipStream {}
 unsafe impl Sync for HipStream {}
 
 impl HipStream {
+    #[cfg(feature = "hip")]
+    pub(crate) fn vision(cus: u32) -> Result<Self> {
+        let stage = StageId::Stage0;
+        if cus == 0 { return Self::new(stage, StreamKind::Compute); }
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: the C wrapper checks capacity and reads the mask back
+        // before transferring the single owned stream to this wrapper.
+        let rc = unsafe { crate::ffi::vegart_nemo_masked_stream(stage.device_ordinal(), cus, &mut raw) };
+        crate::ffi::check_status("nemo_masked_stream", rc)?;
+        Ok(Self { stage, kind: StreamKind::Compute, raw })
+    }
+
     pub fn new(stage: StageId, kind: StreamKind) -> Result<Self> {
         #[cfg(feature = "hip")]
         {

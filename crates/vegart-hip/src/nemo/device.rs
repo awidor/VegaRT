@@ -1,3 +1,4 @@
+use super::timing::{Kind, Timer};
 use crate::graph::{GraphCache, GraphKey};
 use std::ffi::c_void;
 use std::mem::size_of_val;
@@ -34,6 +35,19 @@ struct Step {
 unsafe extern "C" {
     fn vegart_nemo_sizes(sizes: *mut u64) -> i32;
     fn vegart_nemo_forward_profile(step: *const Step, quad: u32, stream: VegaStreamHandle) -> i32;
+    fn vegart_nemo_vision_slice(
+        weights: *const u8,
+        staging: *mut u8,
+        staging_bytes: usize,
+        scratch: *mut u8,
+        pixels: *const f32,
+        width: u32,
+        height: u32,
+        output: *mut f32,
+        stream: VegaStreamHandle,
+        begin: u32,
+        end: u32,
+    ) -> i32;
     fn vegart_nemo_vision_tiled(
         weights: *const u8,
         staging: *mut u8,
@@ -61,6 +75,7 @@ unsafe extern "C" {
 #[derive(Debug)]
 pub(super) struct Stage {
     // Destroy graphs before dropping the stream and their fixed buffers.
+    pub timer: Timer,
     pub graphs: GraphCache,
     pub use_graphs: bool,
     warmup: [[u8; 4]; 3],
@@ -86,6 +101,10 @@ pub(super) trait Transfer {
     fn get<T: PodZeroable>(&self, stream: &HipStream, off: usize, dst: &mut [T]) -> Result<()>;
     fn copy(&mut self, stream: &HipStream, src: usize, dst: usize, len: usize) -> Result<()>;
     fn clear(&mut self, off: usize, len: usize) -> Result<()>;
+}
+pub(super) fn select(stage: StageId) -> Result<()> {
+    // SAFETY: stage ordinals are the two fixed HIP device indices.
+    check_status("nemo_select", unsafe { ffi::vegart_set_device(stage.device_ordinal()) })
 }
 fn region(buf: &DeviceBuf<u8>, off: usize, n: usize) -> Result<()> {
     if n > buf.len() || off > buf.len() - n {
@@ -192,32 +211,43 @@ impl Tower {
         s: &HipStream,
         img: &PreparedImage,
         out: &mut [f32],
+        interrupted: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
         let scratch = self
             .scratch
             .as_mut()
             .ok_or_else(|| VegaError::InvalidRequest("vision is not loaded".into()))?;
         region(&scratch.device, 0, self.bytes)?;
-        // SAFETY: fixed projector section and scratch validated at load, image dimensions
-        // checked by encode_image; the C entry point synchronizes its D2H before returning.
-        let encode = if self.tiled { vegart_nemo_vision_tiled } else { vegart_nemo_vision_staged };
-        let code = unsafe {
-            encode(
-                self.file.as_slice()[self.offset..].as_ptr(),
-                scratch.staging.as_mut_ptr(),
-                scratch.staging.len(),
-                scratch.device.as_mut_device_ptr(),
-                img.chw_f32.as_ptr(),
-                img.width,
-                img.height,
-                out.as_mut_ptr(),
-                s.raw(),
-            )
-        };
-        if code != 0 {
-            s.sync()?;
+        let weights = self.file.as_slice()[self.offset..].as_ptr();
+        let host = scratch.staging.as_mut_ptr();
+        let len = scratch.staging.len();
+        let work = scratch.device.as_mut_device_ptr();
+        let pixels = img.chw_f32.as_ptr();
+        let target = out.as_mut_ptr();
+        // Keep ownership across every slice, including synchronization
+        // after any error. A cancelled client cannot free an active DMA.
+        let step = if interrupted.is_some() && self.tiled { 3 } else { 30 };
+        for start in (0..30).step_by(step) {
+            if interrupted.is_some_and(|stop| stop()) {
+                return Err(VegaError::Cancelled);
+            }
+            // SAFETY: the mapped pack, private staging and scratch, and both
+            // image slices remain live under the tower lock through sync.
+            let code = unsafe {
+                if step != 30 {
+                    vegart_nemo_vision_slice(weights, host, len, work, pixels, img.width,
+                        img.height, target, s.raw(), start, start + step as u32)
+                } else {
+                    let encode = if self.tiled { vegart_nemo_vision_tiled } else { vegart_nemo_vision_staged };
+                    encode(weights, host, len, work, pixels, img.width, img.height, target, s.raw())
+                }
+            };
+            if code != 0 {
+                s.sync()?;
+                check_status("nemo_vision", code)?;
+            }
         }
-        check_status("nemo_vision", code)
+        Ok(())
     }
 }
 
@@ -290,6 +320,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
         let weights = upload(start, sizes[i + 1])?;
         tracing::info!(stage = i, bytes = sizes[i + 1], "NemoChonk stage uploaded");
         Ok(Stage {
+            timer: Timer::new(cfg.pipeline.nemo_timings),
             graphs: GraphCache::new(),
             use_graphs: cfg.pipeline.nemo_decode_graphs,
             warmup: [[0; 4]; 3],
@@ -459,11 +490,20 @@ impl Stage {
         let launch = |stream: &HipStream| check_status("nemo_forward", unsafe {
             vegart_nemo_forward_profile(&params, quad.into(), stream.raw())
         });
-        if let Some(key) = replay {
-            self.graphs.replay_or_capture(key, &self.stream, launch)
+        let kind = if mode != 0 {
+            Kind::Draft
+        } else if b.verify {
+            Kind::Decode
         } else {
-            launch(&self.stream)
-        }
+            Kind::Prefill
+        };
+        self.timer.measure(&self.stream, kind, 0, || {
+            if let Some(key) = replay {
+                self.graphs.replay_or_capture(key, &self.stream, launch)
+            } else {
+                launch(&self.stream)
+            }
+        })
     }
 }
 
@@ -689,6 +729,41 @@ impl Greedy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_link_wraps_both_slots_without_byte_changes() -> Result<()> {
+        fn stage(id: StageId) -> Result<Stage> {
+            let buf = |len| DeviceBuf::alloc_uninit(id, len);
+            Ok(Stage {
+                stream: HipStream::new(id, StreamKind::Compute)?,
+                graphs: GraphCache::new(), use_graphs: false, quad: false,
+                timer: Timer::new(true), warmup: [[0; 4]; 3],
+                weights: buf(0)?, embedding: None, meta: buf(16)?,
+                draft_tokens: buf(0)?, images: buf(0)?, state: buf(0)?,
+                taps: buf(0)?, link: buf(BATCH * H * 16)?,
+                logits: buf(0)?, kv: buf(0)?, work: buf(0)?,
+            })
+        }
+        let mut a = stage(StageId::Stage0)?;
+        let mut z = stage(StageId::Stage1)?;
+        let mut link = super::super::link::Link::new()?;
+        let mut total = 0;
+        for (i, rows) in [1, BATCH, 3, 5, BATCH - 1, 1].into_iter().enumerate() {
+            let b = Batch { rows, table: vec![i as u32], ..Batch::default() };
+            let n = rows * H * 16;
+            let source: Vec<u8> = (0..n).map(|k| (k * 17 + i * 31 + k / 257) as u8).collect();
+            let mut result = vec![0u8; n];
+            a.link.put(&a.stream, 0, &source)?;
+            link.transfer(&mut a, &mut z, &b)?;
+            z.link.get(&z.stream, 0, &mut result)?;
+            assert!(result == source, "corruption on transfer {i}");
+            total += n as u64;
+        }
+        assert_eq!(a.timer.snapshot().link_bytes, total);
+        assert_eq!(z.timer.snapshot().link_bytes, total);
+        assert!(link.transfer(&mut a, &mut z, &Batch::default()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn nano_greedy_gpu_ties_non_finite_and_recovery() -> Result<()> {

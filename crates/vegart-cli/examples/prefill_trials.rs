@@ -58,6 +58,10 @@ struct Profile {
     quads: Option<bool>,
     tiled_vision: Option<bool>,
     graphs: Option<bool>,
+    timings: Option<bool>,
+    parallel_vision: Option<bool>,
+    vision_cus: Option<u32>,
+    async_link: Option<bool>,
     gpu_sampling: Option<bool>,
 }
 
@@ -112,6 +116,18 @@ impl Profile {
         }
         if let Some(threshold) = self.target_only_at {
             cfg.speculative.nemo_target_only_at = threshold;
+        }
+        if let Some(enabled) = self.timings {
+            cfg.pipeline.nemo_timings = enabled;
+        }
+        if let Some(enabled) = self.parallel_vision {
+            cfg.pipeline.nemo_parallel_vision = enabled;
+        }
+        if let Some(cus) = self.vision_cus {
+            cfg.pipeline.nemo_vision_cus = cus;
+        }
+        if let Some(enabled) = self.async_link {
+            cfg.pipeline.nemo_async_link = enabled;
         }
         if let Some(enabled) = self.graphs {
             cfg.pipeline.nemo_decode_graphs = enabled;
@@ -299,6 +315,10 @@ mod tests {
             quads: None,
             tiled_vision: None,
             graphs: None,
+            timings: None,
+            parallel_vision: None,
+            vision_cus: None,
+            async_link: None,
             gpu_sampling: None,
         }
     }

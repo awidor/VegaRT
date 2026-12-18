@@ -702,6 +702,11 @@ unsafe extern "C" {
         stream: VegaStreamHandle,
     ) -> VegaStatus;
 
+    pub fn vegart_nemo_masked_stream(
+        device: i32,
+        cus: u32,
+        out: *mut VegaStreamHandle,
+    ) -> VegaStatus;
     pub fn vegart_stream_create(
         device_ordinal: i32,
         flags: u32,

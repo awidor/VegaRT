@@ -2,6 +2,9 @@
 //! attention keys/values and index keys, including the draft cache on stage 1.
 //! No state from a rejected token participates in a shorter causal read.
 mod device;
+mod timing;
+mod link;
+use timing::{Kind, Timer};
 
 use crate::backend::*;
 use crate::{PinnedBuf, ffi};
@@ -32,6 +35,7 @@ struct Batch {
     end: usize,
     outputs: u32,
     slots: u64,
+    verify: bool,
 }
 struct Span<'a> {
     slot: SlotId,
@@ -62,6 +66,7 @@ impl Batch {
             ));
         }
         self.slots |= 1 << slot;
+        self.verify |= span.verify;
         if self.table.is_empty() {
             self.table.reserve(BATCH * ROW_WORDS + end.div_ceil(4));
             self.table.resize(BATCH * ROW_WORDS, 0);
@@ -130,10 +135,12 @@ impl Batch {
 
 #[derive(Debug)]
 struct Inner {
+    // Drop copy streams before the stage buffers they reference.
+    link: Option<link::Link>,
     stages: [Stage; 2],
-    tower: Tower,
     bounce: PinnedBuf<f32>,
     greedy: device::Greedy,
+    last_vision: crate::NanoTimings,
     stats: BackendStats,
 }
 impl Inner {
@@ -145,13 +152,19 @@ impl Inner {
 
     fn handoff(&mut self, b: &Batch) -> Result<()> {
         let [a, z] = &mut self.stages;
-        // S1's input upload is ordered after its preceding sweep and can
-        // complete while S0 is processing this one.
-        z.upload(b)?;
-        let bounce = self.bounce.as_mut_slice();
-        let link = &mut bounce[..b.rows * H * 4];
-        a.link.get(&a.stream, 0, link)?;
-        z.link.put(&z.stream, 0, link)?;
+        if let Some(link) = self.link.as_mut() {
+            link.transfer(a, z, b)?;
+        } else {
+            z.upload(b)?;
+            let link = &mut self.bounce.as_mut_slice()[..b.rows * H * 4];
+            let bytes = std::mem::size_of_val(link);
+            a.timer.measure_blocking(&a.stream, Kind::Download, bytes, || {
+                a.link.get(&a.stream, 0, link)
+            })?;
+            z.timer.measure_blocking(&z.stream, Kind::Upload, bytes, || {
+                z.link.put(&z.stream, 0, link)
+            })?;
+        }
         self.stats.stage_link_transfers += 1;
         z.target(b)
     }
@@ -321,7 +334,22 @@ impl Inner {
 }
 
 #[derive(Debug)]
+struct VisionLane {
+    tower: Tower,
+    stream: Option<crate::HipStream>,
+    timer: Timer,
+}
+
+impl VisionLane {
+    fn stream(cfg: &RuntimeConfig) -> Result<Option<crate::HipStream>> {
+        cfg.pipeline.nemo_parallel_vision
+            .then(|| crate::HipStream::vision(cfg.pipeline.nemo_vision_cus)).transpose()
+    }
+}
+
+#[derive(Debug)]
 pub struct NemoBackend {
+    vision: Mutex<VisionLane>,
     slots: u16,
     blocks: u32,
     inner: Mutex<Inner>,
@@ -334,11 +362,16 @@ impl NemoBackend {
         Ok(Self {
             slots: cfg.pipeline.max_active_slots,
             blocks,
+            vision: Mutex::new(VisionLane {
+                tower, stream: VisionLane::stream(cfg)?,
+                timer: Timer::new(cfg.pipeline.nemo_timings),
+            }),
             inner: Mutex::new(Inner {
+                link: cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?,
                 stages,
-                tower,
                 bounce,
                 greedy: device::Greedy::new()?,
+                last_vision: crate::NanoTimings::default(),
                 stats: BackendStats::default(),
             }),
         })
@@ -348,12 +381,18 @@ impl NemoBackend {
     pub fn set_trial_profile(&self, cfg: &RuntimeConfig) -> Result<()> {
         self.quiesce()?;
         let mut state = self.lock();
+        state.link = cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?;
         // A fresh trial must measure the first image as a cold load.
-        state.tower.scratch = None;
-        state.tower.tiled = cfg.pipeline.nemo_tiled_vision;
+        let mut lane = self.vision.lock().expect("vision lock");
+        lane.tower.scratch = None;
+        lane.tower.tiled = cfg.pipeline.nemo_tiled_vision;
+        lane.stream = VisionLane::stream(cfg)?;
+        lane.timer = Timer::new(cfg.pipeline.nemo_timings);
+        state.last_vision = crate::NanoTimings::default();
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
         for stage in &mut state.stages {
+            stage.timer = Timer::new(cfg.pipeline.nemo_timings);
             stage.quad = cfg.pipeline.nemo_prefill_quads;
             stage.use_graphs = cfg.pipeline.nemo_decode_graphs;
         }
@@ -411,6 +450,7 @@ impl NemoBackend {
             b.end = 0;
             b.outputs = 0;
             b.slots = 0;
+            b.verify = false;
             if first {
                 self.append_decode(&mut b, dec)?;
             }
@@ -814,9 +854,10 @@ impl StageBackend for NemoBackend {
     }
     fn load_elastic_vision(&self) -> Result<u64> {
         let mut state = self.lock();
-        let n = state.tower.bytes;
-        if state.tower.scratch.is_none() {
-            state.tower.scratch = Some(device::VisionScratch::new(n, state.tower.tiled)?);
+        let mut lane = self.vision.lock().expect("vision lock");
+        let n = lane.tower.bytes;
+        if lane.tower.scratch.is_none() {
+            lane.tower.scratch = Some(device::VisionScratch::new(n, lane.tower.tiled)?);
         }
         state.stats.vision_loaded = true;
         state.stats.vision_vram_bytes = n as u64;
@@ -824,13 +865,13 @@ impl StageBackend for NemoBackend {
     }
     fn unload_elastic_vision(&self) -> Result<()> {
         let mut state = self.lock();
-        state.tower.scratch = None;
+        self.vision.lock().expect("vision lock").tower.scratch = None;
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
         Ok(())
     }
     fn is_vision_loaded(&self) -> bool {
-        self.lock().tower.scratch.is_some()
+        self.lock().stats.vision_loaded
     }
     fn vision_geometry(&self) -> Option<VitGeometry> {
         Some(VitGeometry {
@@ -852,7 +893,15 @@ impl StageBackend for NemoBackend {
             patch_taps: 0,
         })
     }
+    fn supports_parallel_vision(&self) -> bool {
+        self.vision.lock().expect("vision lock").stream.is_some()
+    }
     fn encode_image(&self, img: &PreparedImage) -> Result<EncodedImage> {
+        self.encode_image_interruptible(img, &|| false)
+    }
+    fn encode_image_interruptible(
+        &self, img: &PreparedImage, cancelled: &dyn Fn() -> bool,
+    ) -> Result<EncodedImage> {
         if !(1..=55).contains(&img.nx)
             || !(1..=55).contains(&img.ny)
             || img.width != img.nx * 28
@@ -862,8 +911,20 @@ impl StageBackend for NemoBackend {
             return Err(VegaError::InvalidRequest("invalid Pixtral grid".into()));
         }
         let mut out = vec![0.; img.n_tokens() * H];
-        let Inner { tower, stages, .. } = &mut *self.lock();
-        tower.encode(&stages[0].stream, img, &mut out)?;
+        // Acquire locks in the same order as load/unload. In parallel
+        // mode release the text lock before entering the encoder.
+        let text = self.lock();
+        let mut lane = self.vision.lock().expect("vision lock");
+        let VisionLane { tower, stream, timer } = &mut *lane;
+        if let Some(stream) = stream {
+            drop(text);
+            timer.measure(stream, Kind::Vision, 0, || {
+                tower.encode(stream, img, &mut out, Some(cancelled))
+            })?;
+        } else {
+            let stream = &text.stages[0].stream;
+            timer.measure(stream, Kind::Vision, 0, || tower.encode(stream, img, &mut out, None))?;
+        }
         Ok(EncodedImage {
             nx: img.nx,
             ny: img.ny,
@@ -873,8 +934,22 @@ impl StageBackend for NemoBackend {
         })
     }
     fn stats(&self) -> BackendStats {
-        let state = self.lock();
+        let mut state = self.lock();
         let mut stats = state.stats.clone();
+        if state.stages[0].timer.enabled() {
+            let mut reports = [state.stages[0].timer.snapshot(), state.stages[1].timer.snapshot()];
+            if let Ok(mut lane) = self.vision.try_lock() {
+                state.last_vision = lane.timer.snapshot();
+            } else {
+                // A concurrent encode owns the tower. Never wait here or
+                // regress the last completed duration to zero.
+                reports[0].pending += 1;
+            }
+            reports[0].vision = state.last_vision.vision;
+            reports[0].pending += state.last_vision.pending;
+            reports[0].skipped += state.last_vision.skipped;
+            stats.nemo_timings = Some(reports);
+        }
         for stage in &state.stages {
             stats.nemo_graph_captures += stage.graphs.captures();
             stats.nemo_graph_replays += stage.graphs.hits();

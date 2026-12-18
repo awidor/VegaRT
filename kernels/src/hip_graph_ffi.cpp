@@ -190,6 +190,28 @@ VegaStatus vegart_memcpy_async(void* dst, const void* src, size_t bytes, int32_t
     );
 }
 
+VegaStatus vegart_nemo_masked_stream(int32_t device, uint32_t cus, VegaStreamHandle* out) {
+    if (!out || !cus || cus > 60) return VEGA_ERR_INVALID_ARG;
+    *out = nullptr;
+    VegaStatus rc = select_device(device);
+    if (rc != VEGA_OK) return rc;
+    int count = 0;
+    if (hipDeviceGetAttribute(&count, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess ||
+        count != 60) return VEGA_ERR_INVALID_ARG;
+    uint32_t mask[2] = {}, actual[2] = {};
+    for (uint32_t i = 0; i < cus; ++i) mask[i / 32] |= 1u << (i % 32);
+    hipStream_t stream = nullptr;
+    hipError_t error = hipExtStreamCreateWithCUMask(&stream, 2, mask);
+    if (error != hipSuccess) return vegart::status_from_hip(error);
+    error = hipExtStreamGetCUMask(stream, 2, actual);
+    if (error != hipSuccess || mask[0] != actual[0] || mask[1] != actual[1]) {
+        (void)hipStreamDestroy(stream);
+        return VEGA_ERR_HIP_RUNTIME;
+    }
+    *out = static_cast<VegaStreamHandle>(stream);
+    return VEGA_OK;
+}
+
 VegaStatus vegart_stream_create(int32_t device_ordinal, uint32_t flags, VegaStreamHandle* out_stream) {
     if (out_stream == nullptr) return VEGA_ERR_INVALID_ARG;
     *out_stream = nullptr;

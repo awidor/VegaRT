@@ -22,7 +22,7 @@ pub mod stage_link;
 pub mod stream;
 
 pub use backend::{
-    BackendStats, DRAFT_PROPOSAL_WIDTH, DecodeSeqInput, DecodeSeqOutput, DecodeStage0Handle,
+    BackendStats, NanoTimings, DRAFT_PROPOSAL_WIDTH, DecodeSeqInput, DecodeSeqOutput, DecodeStage0Handle,
     DecodeStage1Handle, DecodeStageTimings, DraftBatchInput, DraftBatchOutput, DraftProposal,
     DraftCalibrationStatus, GpuDraftVerify, GpuRowSampleRequest, GpuSampledRow, GpuVerifyStats,
     MixedBatchInput, CheckpointParkTarget, CoalescedPrefillLimits, MixedBatchOutput,

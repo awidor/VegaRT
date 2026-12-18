@@ -144,7 +144,7 @@ if(VEGART_BUILD_TESTS)
 
     # Routed-MoE prefill / decode microbenchmarks; their --parity-only modes are bitwise parity tests
     # (prefill schedules vs each other, decode Lever 2A fast kernels vs the legacy kernels).
-    foreach(bname IN ITEMS bench_moe_prefill bench_moe_decode bench_decode_micro bench_mmvq_decode bench_mmq_prefill
+    foreach(bname IN ITEMS bench_nemo_cooperative bench_nemo_hardware bench_moe_prefill bench_moe_decode bench_decode_micro bench_mmvq_decode bench_mmq_prefill
                           bench_host_sync bench_qsa_prefill)
         set(moe_bench_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/${bname}.cu")
         set_source_files_properties(${moe_bench_src} PROPERTIES LANGUAGE HIP)

@@ -143,8 +143,10 @@ __global__ void merge(float *dst, const float *src, int cols) {
 
 static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
                                                 void *scratch, const float *pixels, uint32_t width,
-                                                uint32_t height, float *output, VegaStreamHandle stream) {
+                                                uint32_t height, float *output, VegaStreamHandle stream,
+                                                uint32_t begin = 0, uint32_t end = 30) {
     using namespace nemo;
+    if (begin >= end || end > 30) return VEGA_ERR_INVALID_ARG;
     const size_t buffers = tiled ? 2 : 1;
     if (!weights || !staging || staging_bytes < buffers * LAYER_BYTES || !pixels || !scratch || !output ||
         !width || !height || width % 28 || height % 28 || width > 1540 || height > 1540)
@@ -180,13 +182,20 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
     };
     Cursor c{base};
     Patch patch{c};
-    if (!upload(c.off) ||
-        hipMemcpyAsync(q, pixels, width * height * 3 * sizeof(float), hipMemcpyHostToDevice, s) != hipSuccess)
-        return VEGA_ERR_HIP_RUNTIME;
-    im2col<<<(n * 588 + 255) / 256, 256, 0, s>>>(tmp, q, width, height);
-    dense(tiled, s, n, x, tmp, patch.conv);
-    norm(s, n, x, x, patch.norm);
-    for (int i = 0; i < 30; ++i) {
+    if (begin == 0) {
+        if (!upload(c.off) ||
+            hipMemcpyAsync(q, pixels, width * height * 3 * sizeof(float), hipMemcpyHostToDevice, s) != hipSuccess)
+            return VEGA_ERR_HIP_RUNTIME;
+        im2col<<<(n * 588 + 255) / 256, 256, 0, s>>>(tmp, q, width, height);
+        dense(tiled, s, n, x, tmp, patch.conv);
+        norm(s, n, x, x, patch.norm);
+    } else {
+        // Only x survives a slice. Both upload slots are idle on entry.
+        Cursor layout{nullptr};
+        (void)VisionBlock{layout};
+        weights += c.off + begin * layout.off;
+    }
+    for (uint32_t i = begin; i < end; ++i) {
         Cursor layer{buffer()};
         VisionBlock w{layer};
         if (!upload(layer.off))
@@ -206,6 +215,10 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
         dense(tiled, s, n, mid, tmp, w.up);
         activate<<<n * 6144 / 256, 256, 0, s>>>(q, mid);
         dense(tiled, s, n, x, q, w.down, true);
+    }
+    if (end < 30) {
+        if (hipGetLastError() != hipSuccess) return VEGA_ERR_HIP_RUNTIME;
+        return hipStreamSynchronize(s) == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
     }
     Cursor final{buffer()};
     Projector proj{final};
@@ -233,4 +246,12 @@ extern "C" VegaStatus vegart_nemo_vision_tiled(const uint8_t *weights, uint8_t *
                                                void *scratch, const float *pixels, uint32_t width,
                                                uint32_t height, float *output, VegaStreamHandle stream) {
     return vision_forward(true, weights, staging, staging_bytes, scratch, pixels, width, height, output, stream);
+}
+
+extern "C" VegaStatus vegart_nemo_vision_slice(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                               void *scratch, const float *pixels, uint32_t width,
+                                               uint32_t height, float *output, VegaStreamHandle stream,
+                                               uint32_t begin, uint32_t end) {
+    return vision_forward(true, weights, staging, staging_bytes, scratch, pixels, width, height,
+                          output, stream, begin, end);
 }
