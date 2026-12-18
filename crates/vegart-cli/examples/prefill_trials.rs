@@ -37,6 +37,12 @@ struct Profile {
     // Optional for explicit L2 probes, where parked state can mask an L2 hit.
     park: Option<bool>,
     grid: Option<usize>,
+    // Optional fixed draft depth for a controlled comparison. Zero runs
+    // target-only decode on the same loaded backend.
+    mtp: Option<usize>,
+    // Maximum for production-like replay, preserving backoff and grammar settings.
+    cap: Option<usize>,
+    gpu_greedy: Option<bool>,
 }
 
 impl Profile {
@@ -62,6 +68,36 @@ impl Profile {
         }
         if let Some(park) = self.park {
             cfg.cache.park_idle_slots = park;
+        }
+        if let Some(enabled) = self.gpu_greedy {
+            cfg.speculative.nemo_gpu_greedy = enabled;
+        }
+        if let Some(k) = self.cap {
+            if self.mtp.is_some() || !(1..=3).contains(&k) || !base.speculative.enabled {
+                return Err(VegaError::InvalidConfig(
+                    "cap requires MTP and must be 1..=3 without a fixed-depth override".into(),
+                ));
+            }
+            cfg.speculative.min_draft_tokens = cfg.speculative.min_draft_tokens.min(k);
+            cfg.speculative.max_draft_tokens = k;
+            cfg.speculative.solo_draft_tokens = k;
+            cfg.speculative.batch_draft_tokens_per_slot = k;
+        }
+        if let Some(k) = self.mtp {
+            if k > 3 || (k > 0 && !base.speculative.enabled) {
+                return Err(VegaError::InvalidConfig(
+                    "Nano trials need 0..=3 drafts and an MTP-capable base for nonzero depths".into(),
+                ));
+            }
+            cfg.speculative.enabled = k != 0;
+            cfg.speculative.adaptive_spec_backoff = false;
+            cfg.scheduler.enable_grammar_jump_forward = false;
+            if k > 0 {
+                cfg.speculative.min_draft_tokens = k;
+                cfg.speculative.max_draft_tokens = k;
+                cfg.speculative.solo_draft_tokens = k;
+                cfg.speculative.batch_draft_tokens_per_slot = k;
+            }
         }
         cfg.validate()?;
         Ok(cfg)
@@ -173,10 +209,65 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    fn profile() -> Profile {
+        Profile {
+            idle: 1024,
+            decoding: 384,
+            steps: 3,
+            park: None,
+            grid: None,
+            mtp: None,
+            cap: None,
+            gpu_greedy: None,
+        }
+    }
+
+    #[test]
+    fn controlled_draft_depth_applies_to_single_and_concurrent_decode() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.configure_nemo("nemo.pack".into());
+        let mut p = profile();
+        for k in 0..=3 {
+            p.mtp = Some(k);
+            p.gpu_greedy = Some(true);
+            let fixed = p.apply(&cfg).unwrap();
+            assert!(fixed.speculative.nemo_gpu_greedy);
+            assert_eq!(fixed.speculative.enabled, k != 0);
+            assert!(!fixed.speculative.adaptive_spec_backoff);
+            assert!(!fixed.scheduler.enable_grammar_jump_forward);
+            if k > 0 {
+                assert_eq!(fixed.speculative.min_draft_tokens, k);
+                assert_eq!(fixed.speculative.max_draft_tokens, k);
+                assert_eq!(fixed.speculative.solo_draft_tokens, k);
+                assert_eq!(fixed.speculative.batch_draft_tokens_per_slot, k);
+            }
+        }
+        p.mtp = Some(4);
+        assert!(p.apply(&cfg).is_err());
+        cfg.speculative.enabled = false;
+        p.mtp = Some(1);
+        assert!(p.apply(&cfg).is_err());
+        assert!(!cfg.speculative.nemo_gpu_greedy);
+    }
+
+    #[test]
+    fn replay_cap_keeps_grammar_and_backoff() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.configure_nemo("nemo.pack".into());
+        let mut p = Profile { cap: Some(1), ..profile() };
+        let r = p.apply(&cfg).unwrap();
+        assert_eq!(r.speculative.min_draft_tokens, 1);
+        assert_eq!(r.speculative.max_draft_tokens, 1);
+        assert!(r.speculative.adaptive_spec_backoff);
+        assert!(r.scheduler.enable_grammar_jump_forward);
+        p.mtp = Some(2);
+        assert!(p.apply(&cfg).is_err());
+    }
+
     #[test]
     fn trials_leave_the_reference_and_capacity_unchanged() {
         let cfg = RuntimeConfig::default();
-        let p = Profile { idle: 1024, decoding: 384, steps: 3, park: None, grid: None };
+        let p = profile();
         let next = p.apply(&cfg).unwrap();
         assert_eq!(next.scheduler.prefill_chunk_budget_decoding, 384);
         assert_eq!(next.scheduler.decode_steps_per_prefill_chunk, 3);
@@ -189,7 +280,7 @@ mod tests {
     #[test]
     fn reject_invalid_or_ineffective_controls() {
         let mut cfg = RuntimeConfig::default();
-        let mut p = Profile { idle: 256, decoding: 512, steps: 2, park: None, grid: None };
+        let mut p = Profile { idle: 256, decoding: 512, ..profile() };
         assert!(p.apply(&cfg).is_err());
         p.decoding = 0;
         assert!(p.apply(&cfg).is_err());

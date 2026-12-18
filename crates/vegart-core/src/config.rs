@@ -197,7 +197,9 @@ pub struct SchedulerConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SpeculativeConfig {
-    /// Enable DFlash2 speculative decoding.
+    /// Select unconstrained greedy Nano decode rows on Stage 1. Independent of MTP.
+    pub nemo_gpu_greedy: bool,
+    /// Enable DFlash2 or native MTP speculative decoding.
     pub enabled: bool,
     /// Enable solo intra-request pipelined `pw=2` (`A/B` split-window + bonus-fork `B`).
     pub solo_pw2: bool,
@@ -488,6 +490,7 @@ impl Default for SpeculativeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            nemo_gpu_greedy: false,
             solo_pw2: false,
             solo_rank2_fork_b: false,
             solo_draft_tokens: 7,

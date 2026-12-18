@@ -2011,9 +2011,7 @@ impl SpecController {
                 Ok(()) => {
                     let seed = seq.last_token.expect("decoding seq has seed token");
                     let pt = seq.sync_page_table().to_vec();
-                    let gpu_sample_rows = if backend.supports_gpu_sampling()
-                        && is_gpu_sample_eligible(&seq.sampling)
-                    {
+                    let gpu_sample_rows = if self.use_device_sampler(backend, seq) {
                         Some(vec![build_gpu_row_sample_req(
                             &seq.sampling,
                             pos as u32,
@@ -2424,9 +2422,7 @@ impl SpecController {
             // If GPU sampling is supported and eligible for this sequence, pre-compute any
             // grammar lookahead masks now so we trim illegal draft tokens BEFORE running Stage 0/1
             // and sample directly on Stage 1 GPU without downloading `1 MiB/row` FP32 logits!
-            let gpu_sample_rows = if backend.supports_gpu_sampling()
-                && is_gpu_sample_eligible(&seq.sampling)
-            {
+            let gpu_sample_rows = if self.use_device_sampler(backend, seq) {
                 if let Some(g) = seq.grammar.as_ref() {
                     match disposable_grammar_lookahead(
                         g.as_ref(),
@@ -2800,6 +2796,14 @@ impl SpecController {
         }
     }
 
+    fn use_device_sampler(&self, backend: &dyn StageBackend, seq: &Sequence) -> bool {
+        (backend.supports_gpu_sampling() && is_gpu_sample_eligible(&seq.sampling))
+            || (self.cfg.nemo_gpu_greedy
+                && backend.supports_unmasked_gpu_greedy()
+                && seq.grammar.is_none()
+                && unmasked_greedy_eligible(&seq.sampling))
+    }
+
     fn adapt_solo_window(&mut self, _accepted: usize, _drafted: usize) {
         // On HBM2-bound gfx906 decode, `T=2..8` reads the same weights once (~identical latency)
         // and DFlash2 always computes all 7 draft tokens in a single block-8 pass (`~3.4 ms`).
@@ -2998,6 +3002,18 @@ pub(crate) fn validate_decode_outputs(
 /// Returns `true` when `params` can execute directly on Stage 1 GPU via `vegart_gpu_sample_batch`
 /// with 100% parity (zero `top_logprobs`, zero penalties/logit_bias/min_p, no `ignore_eos`).
 fn is_gpu_sample_eligible(params: &SamplingParams) -> bool {
+    plain_device_row(params)
+        && params.min_p == 0.0
+        && (params.is_greedy() || params.temperature > 0.0)
+}
+
+// Greedy selection ignores probability cutoffs, including Nano's default min_p.
+// A requested logprob or any modification of the row still needs the CPU path.
+fn unmasked_greedy_eligible(params: &SamplingParams) -> bool {
+    params.is_greedy() && params.logprob_token_ids.is_empty() && plain_device_row(params)
+}
+
+fn plain_device_row(params: &SamplingParams) -> bool {
     !params.logprobs
         && params.top_logprobs == 0
         && !params.ignore_eos
@@ -3006,8 +3022,6 @@ fn is_gpu_sample_eligible(params: &SamplingParams) -> bool {
         && params.presence_penalty == 0.0
         && params.logit_bias.is_empty()
         && params.allowed_token_ids.is_empty()
-        && params.min_p == 0.0
-        && (params.is_greedy() || params.temperature > 0.0)
 }
 
 /// Philox key shared by the DFlash2 proposal walk and the GPU sampler. Requests reach here with a
@@ -3274,6 +3288,30 @@ pub fn commit_one_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_gpu_selection_only_uses_unmodified_greedy_rows() {
+        let p = SamplingParams { min_p: 0.005, ..SamplingParams::greedy(64) };
+        assert!(unmasked_greedy_eligible(&p));
+        assert!(!is_gpu_sample_eligible(&p));
+        assert!(unmasked_greedy_eligible(&SamplingParams {
+            top_k: 1, temperature: 1.0, ..p.clone()
+        }));
+        for blocked in [
+            SamplingParams { temperature: 1.0, ..p.clone() },
+            SamplingParams { logprobs: true, ..p.clone() },
+            SamplingParams { top_logprobs: 2, ..p.clone() },
+            SamplingParams { logprob_token_ids: vec![TokenId::new(1)], ..p.clone() },
+            SamplingParams { allowed_token_ids: vec![1], ..p.clone() },
+            SamplingParams { repetition_penalty: 1.1, ..p.clone() },
+            SamplingParams { frequency_penalty: 0.2, ..p.clone() },
+            SamplingParams { presence_penalty: 0.1, ..p.clone() },
+            SamplingParams { ignore_eos: true, ..p.clone() },
+            SamplingParams { logit_bias: [(1, 0.5)].into(), ..p },
+        ] {
+            assert!(!unmasked_greedy_eligible(&blocked));
+        }
+    }
     use vegart_hip::backend::GpuVerifyStats;
 
     #[test]

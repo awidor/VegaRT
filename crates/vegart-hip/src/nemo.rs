@@ -133,10 +133,11 @@ struct Inner {
     stages: [Stage; 2],
     tower: Tower,
     bounce: PinnedBuf<f32>,
+    greedy: device::Greedy,
     stats: BackendStats,
 }
 impl Inner {
-    fn forward(&mut self, b: &Batch) -> Result<Vec<Vec<f32>>> {
+    fn forward(&mut self, b: &Batch) -> Result<()> {
         let [a, z] = &mut self.stages;
         a.upload(b)?;
         a.target(b)?;
@@ -148,7 +149,13 @@ impl Inner {
         a.link.get(&a.stream, 0, link)?;
         z.link.put(&z.stream, 0, link)?;
         self.stats.stage_link_transfers += 1;
-        z.target(b)?;
+        z.target(b)
+    }
+
+    fn read_logits(&mut self, b: &Batch) -> Result<Vec<Vec<f32>>> {
+        let z = &self.stages[1];
+        let bounce = self.bounce.as_mut_slice();
+        self.stats.nemo_logits_d2h_bytes += b.outputs as u64 * VOCAB as u64 * 4;
         // No readback on an intermediate prompt tile: overlap S1[k] with
         // S0[k+1]. Otherwise reuse the now-idle pinned link buffer for a
         // whole verification window, not a blocking copy per vocabulary row.
@@ -238,6 +245,7 @@ impl NemoBackend {
                 stages,
                 tower,
                 bounce,
+                greedy: device::Greedy::new()?,
                 stats: BackendStats::default(),
             }),
         })
@@ -344,7 +352,29 @@ impl NemoBackend {
             if b.rows == 0 {
                 break;
             }
-            let mut logits = state.forward(&b)?.into_iter();
+            // Keep mixed and heterogeneous sweeps on the dense path so a
+            // neighbour requesting logprobs never loses its vocabulary rows.
+            let greedy = decode_rows > 0 && members.is_empty() && dec.iter().all(|d| {
+                d.gpu_sample_rows.as_ref().is_some_and(|requests| {
+                    requests.len() == d.tokens.len()
+                        && requests.iter().all(|r| {
+                            r.temperature == 0.0 && !r.compute_logprob
+                                && r.draft.is_none() && r.grammar_mask.is_none()
+                        })
+                })
+            });
+            state.forward(&b)?;
+            let mut ids = Vec::new().into_iter();
+            let mut logits = if greedy {
+                let Inner { greedy, stages, stats, .. } = &mut *state;
+                let z = &mut stages[1];
+                ids = greedy.select(z, decode_rows)?.into_iter();
+                stats.nemo_greedy_rows += decode_rows as u64;
+                stats.nemo_greedy_batches += 1;
+                Vec::new().into_iter()
+            } else {
+                state.read_logits(&b)?.into_iter()
+            };
             pending_stage1 = b.outputs == 0;
             if first && !dec.is_empty() {
                 state.stats.decode_sweeps += 1;
@@ -353,7 +383,7 @@ impl NemoBackend {
                     decoded.push(DecodeSeqOutput {
                         seq_id: d.seq_id,
                         logits_per_token: logits.by_ref().take(d.tokens.len()).collect(),
-                        gpu_sampled: None,
+                        gpu_sampled: greedy.then(|| ids.by_ref().take(d.tokens.len()).collect()),
                         post_token_gdn: vec![],
                         post_token_taps: vec![],
                         post_token_tail_idx: vec![],
@@ -416,6 +446,9 @@ impl NemoBackend {
 }
 
 impl StageBackend for NemoBackend {
+    fn supports_unmasked_gpu_greedy(&self) -> bool {
+        true
+    }
     fn vocab_size(&self) -> usize {
         VOCAB
     }

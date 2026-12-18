@@ -418,3 +418,138 @@ impl Stage {
         })
     }
 }
+
+/// One compact, stream-ordered response per greedy decode sweep. The first
+/// word is the device error mailbox and the remaining words are token IDs.
+#[derive(Debug)]
+pub(super) struct Greedy {
+    zeros: DeviceBuf<u64>,
+    output: DeviceBuf<u8>,
+    host: PinnedBuf<u32>,
+}
+
+impl Greedy {
+    pub(super) fn new() -> Result<Self> {
+        Ok(Self {
+            zeros: DeviceBuf::alloc_zeroed(StageId::Stage1, BATCH)?,
+            output: DeviceBuf::alloc_zeroed(StageId::Stage1, (BATCH + 1) * 4)?,
+            host: PinnedBuf::alloc_zeroed(BATCH + 1)?,
+        })
+    }
+
+    pub(super) fn select(
+        &mut self,
+        stage: &mut Stage,
+        rows: usize,
+    ) -> Result<Vec<crate::GpuSampledRow>> {
+        self.reduce(&stage.stream, &stage.logits, &mut stage.work, rows)
+    }
+
+    fn reduce(
+        &mut self,
+        stream: &HipStream,
+        logits: &DeviceBuf<u8>,
+        work: &mut DeviceBuf<u8>,
+        rows: usize,
+    ) -> Result<Vec<crate::GpuSampledRow>> {
+        if stream.stage() != StageId::Stage1 || !(1..=BATCH).contains(&rows) {
+            return Err(VegaError::InvalidLayout("invalid Nano greedy sweep".into()));
+        }
+        // Exactly 64 SamplePartEntry records (32 bytes each) per row select
+        // the max-only path in sample.cu. The preceding forward on this same
+        // stream has finished using the scratch before the reducer runs.
+        let scratch_bytes = rows * 64 * 32;
+        logits.assert_stage(StageId::Stage1)?;
+        work.assert_stage(StageId::Stage1)?;
+        region(logits, 0, rows * VOCAB * 4)?;
+        region(work, 0, scratch_bytes)?;
+        // Temperature zero selects argmax. The ABI also requires non-null
+        // pointers for stochastic parameters, unused on these rows.
+        let zeros = self.zeros.as_device_ptr();
+        let base = self.output.as_mut_device_ptr().cast::<u32>();
+        let desc = ffi::VegaSampleDesc {
+            abi_version: ffi::VEGART_FFI_ABI_VERSION,
+            struct_size: std::mem::size_of::<ffi::VegaSampleDesc>() as u32,
+            num_rows: rows as u32,
+            vocab_size: VOCAB as u32,
+            logits_stride: VOCAB as u32,
+            reserved: 0,
+            logits: logits.as_device_ptr().cast(),
+            grammar_bitmasks: std::ptr::null(),
+            temperatures: zeros.cast(),
+            top_ps: zeros.cast(),
+            top_ks: zeros.cast(),
+            philox_seeds: zeros,
+            logical_positions: zeros.cast(),
+            out_tokens: base.wrapping_add(1),
+            out_token_logprobs: std::ptr::null_mut(),
+            device_error_mailbox: base,
+            draft_tokens: std::ptr::null(),
+            draft_q_toks: std::ptr::null(),
+            draft_q_probs: std::ptr::null(),
+            out_verify_stats: std::ptr::null_mut(),
+        };
+        // SAFETY: all pointers are owned Stage 1 allocations sized above.
+        // The backend lock and stream fence cover the reduction and readback.
+        check_status("nemo_greedy", unsafe {
+            ffi::vegart_gpu_sample_batch_fast(
+                &desc,
+                work.as_mut_device_ptr().cast(),
+                scratch_bytes,
+                stream.raw(),
+            )
+        })?;
+        let data = &mut self.host.as_mut_slice()[..=rows];
+        self.output.get(stream, 0, data)?;
+        if data[0] != 0 {
+            self.output.clear(0, 4)?;
+            check_status("nemo_greedy_mailbox", data[0] as i32)?;
+        }
+        data[1..].iter().map(|&id| {
+            if id >= VOCAB as u32 {
+                return Err(VegaError::Internal("Nano greedy token out of range".into()));
+            }
+            Ok(crate::GpuSampledRow {
+                token_id: vegart_core::TokenId::new(id),
+                logprob: 0.0, // A row requesting logprobs never reaches this path.
+                verify_stats: None,
+            })
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nano_greedy_gpu_ties_non_finite_and_recovery() -> Result<()> {
+        let id = StageId::Stage1;
+        let s = HipStream::new(id, StreamKind::Compute)?;
+        let mut sampler = Greedy::new()?;
+        let mut logits = DeviceBuf::<u8>::alloc_uninit(id, 4 * VOCAB * 4)?;
+        let mut work = DeviceBuf::<u8>::alloc_uninit(id, 4 * 64 * 32)?;
+        let mut values = vec![-5.0_f32; 4 * VOCAB];
+        for (r, pos) in [17, 0, VOCAB - 1, 42].into_iter().enumerate() {
+            values[r * VOCAB + pos] = -0.0;
+        }
+        values[VOCAB - 2] = 0.0;
+        values[VOCAB + 1024] = 0.0;
+        values[3 * VOCAB + 43] = 0.0;
+        logits.put(&s, 0, &values)?;
+        let got = sampler.reduce(&s, &logits, &mut work, 4)?;
+        for (token, row) in got.iter().zip(values.chunks_exact(VOCAB)) {
+            assert_eq!(token.token_id, vegart_core::sampling::argmax_deterministic(row)?);
+        }
+        assert_eq!(got.len(), 4);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            logits.put(&s, 4 * 128, &[bad])?;
+            assert!(matches!(sampler.reduce(&s, &logits, &mut work, 1),
+                Err(VegaError::Ffi { code: ffi::VEGA_ERR_NAN_DETECTED, .. })));
+        }
+        logits.put(&s, 4 * 128, &[-5.0f32])?;
+        assert_eq!(sampler.reduce(&s, &logits, &mut work, 1)?[0], got[0]);
+        assert!(sampler.reduce(&s, &logits, &mut work, 5).is_err());
+        Ok(())
+    }
+}

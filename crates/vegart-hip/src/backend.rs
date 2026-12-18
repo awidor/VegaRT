@@ -715,6 +715,15 @@ pub struct BackendStats {
     pub coalesced_pipelined_s1_ms: f64,
     pub decode_sweeps: u64,
     pub decode_tokens_total: u64,
+    /// Nano target rows reduced to token IDs on Stage 1 (excluding MTP proposals).
+    #[serde(default)]
+    pub nemo_greedy_rows: u64,
+    /// Number of compact ID downloads, each including one status word.
+    #[serde(default)]
+    pub nemo_greedy_batches: u64,
+    /// Dense Nano target logits downloaded, including final prefill rows.
+    #[serde(default)]
+    pub nemo_logits_d2h_bytes: u64,
     pub mixed_batch_sweeps: u64,
     pub mixed_decode_tokens: u64,
     pub mixed_prefill_tokens: u64,
@@ -850,6 +859,12 @@ pub trait StageBackend: Send + Sync {
     /// Returns `true` if this backend executes `DecodeSeqInput::gpu_sample_rows` directly on Stage 1
     /// GPU via `vegart_gpu_sample_batch` (eliminating `1 MiB/row` logits D2H + 248K CPU scans).
     fn supports_gpu_sampling(&self) -> bool {
+        false
+    }
+
+    /// Narrow capability: unmasked argmax only. This never enables stochastic
+    /// proposal verification or changes how grammar masks are prepared.
+    fn supports_unmasked_gpu_greedy(&self) -> bool {
         false
     }
 
