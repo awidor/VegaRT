@@ -6,6 +6,7 @@
 
 pub mod api;
 pub mod chat_template;
+pub mod client_metrics;
 pub mod grammar;
 pub mod history;
 pub mod output_parser;

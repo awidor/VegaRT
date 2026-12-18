@@ -43,6 +43,8 @@ struct Profile {
     // Maximum for production-like replay, preserving backoff and grammar settings.
     cap: Option<usize>,
     gpu_greedy: Option<bool>,
+    gpu_grammar: Option<bool>,
+    target_only_at: Option<usize>,
 }
 
 impl Profile {
@@ -71,6 +73,15 @@ impl Profile {
         }
         if let Some(enabled) = self.gpu_greedy {
             cfg.speculative.nemo_gpu_greedy = enabled;
+            if !enabled {
+                cfg.speculative.nemo_gpu_grammar = false;
+            }
+        }
+        if let Some(enabled) = self.gpu_grammar {
+            cfg.speculative.nemo_gpu_grammar = enabled;
+        }
+        if let Some(threshold) = self.target_only_at {
+            cfg.speculative.nemo_target_only_at = threshold;
         }
         if let Some(k) = self.cap {
             if self.mtp.is_some() || !(1..=3).contains(&k) || !base.speculative.enabled {
@@ -90,6 +101,7 @@ impl Profile {
                 ));
             }
             cfg.speculative.enabled = k != 0;
+            cfg.speculative.nemo_target_only_at = 0;
             cfg.speculative.adaptive_spec_backoff = false;
             cfg.scheduler.enable_grammar_jump_forward = false;
             if k > 0 {
@@ -219,6 +231,8 @@ mod tests {
             mtp: None,
             cap: None,
             gpu_greedy: None,
+            gpu_grammar: None,
+            target_only_at: None,
         }
     }
 
@@ -248,6 +262,22 @@ mod tests {
         p.mtp = Some(1);
         assert!(p.apply(&cfg).is_err());
         assert!(!cfg.speculative.nemo_gpu_greedy);
+    }
+
+    #[test]
+    fn adaptive_threshold_and_masked_sampling_are_independent() {
+        let cfg = RuntimeConfig::default();
+        let mut p = Profile { target_only_at: Some(4), gpu_grammar: Some(true), ..profile() };
+        assert!(p.apply(&cfg).is_err());
+        p.gpu_greedy = Some(true);
+        assert!(p.apply(&cfg).unwrap().speculative.nemo_gpu_grammar);
+        p.target_only_at = Some(9);
+        assert!(p.apply(&cfg).is_err());
+        p.target_only_at = Some(1);
+        assert!(p.apply(&cfg).is_err());
+        p.target_only_at = Some(4);
+        p.mtp = Some(3);
+        assert_eq!(p.apply(&cfg).unwrap().speculative.nemo_target_only_at, 0);
     }
 
     #[test]

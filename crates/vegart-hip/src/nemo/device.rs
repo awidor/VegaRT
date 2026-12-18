@@ -426,6 +426,7 @@ pub(super) struct Greedy {
     zeros: DeviceBuf<u64>,
     output: DeviceBuf<u8>,
     host: PinnedBuf<u32>,
+    masks: Option<(PinnedBuf<u32>, DeviceBuf<u8>)>,
 }
 
 impl Greedy {
@@ -434,15 +435,17 @@ impl Greedy {
             zeros: DeviceBuf::alloc_zeroed(StageId::Stage1, BATCH)?,
             output: DeviceBuf::alloc_zeroed(StageId::Stage1, (BATCH + 1) * 4)?,
             host: PinnedBuf::alloc_zeroed(BATCH + 1)?,
+            masks: None,
         })
     }
 
     pub(super) fn select(
         &mut self,
         stage: &mut Stage,
-        rows: usize,
+        requests: &[&crate::GpuRowSampleRequest],
     ) -> Result<Vec<crate::GpuSampledRow>> {
-        self.reduce(&stage.stream, &stage.logits, &mut stage.work, rows)
+        let masks: Vec<_> = requests.iter().map(|r| r.grammar_mask.as_deref()).collect();
+        self.reduce(&stage.stream, &stage.logits, &mut stage.work, &masks)
     }
 
     fn reduce(
@@ -450,8 +453,9 @@ impl Greedy {
         stream: &HipStream,
         logits: &DeviceBuf<u8>,
         work: &mut DeviceBuf<u8>,
-        rows: usize,
+        masks: &[Option<&[u32]>],
     ) -> Result<Vec<crate::GpuSampledRow>> {
+        let rows = masks.len();
         if stream.stage() != StageId::Stage1 || !(1..=BATCH).contains(&rows) {
             return Err(VegaError::InvalidLayout("invalid Nano greedy sweep".into()));
         }
@@ -463,6 +467,32 @@ impl Greedy {
         work.assert_stage(StageId::Stage1)?;
         region(logits, 0, rows * VOCAB * 4)?;
         region(work, 0, scratch_bytes)?;
+        let grammar_bitmasks = if masks.iter().any(Option::is_some) {
+            const WORDS: usize = VOCAB / 32;
+            if self.masks.is_none() {
+                self.masks = Some((
+                    PinnedBuf::alloc_zeroed(BATCH * WORDS)?,
+                    DeviceBuf::alloc_uninit(StageId::Stage1, BATCH * WORDS * 4)?,
+                ));
+            }
+            let (host, gpu) = self.masks.as_mut().unwrap();
+            let packed = &mut host.as_mut_slice()[..rows * WORDS];
+            // Refill every lane, including any unconstrained neighbour. Never
+            // reuse bits left over from an earlier sequence or rejected draft.
+            for (dst, src) in packed.chunks_exact_mut(WORDS).zip(masks) {
+                match src {
+                    None => dst.fill(u32::MAX),
+                    Some(bits) if bits.len() == WORDS && bits.iter().any(|&v| v != 0) => {
+                        dst.copy_from_slice(bits);
+                    }
+                    Some(_) => return Err(VegaError::Grammar("invalid Nano grammar mask".into())),
+                }
+            }
+            gpu.put(stream, 0, packed)?;
+            gpu.as_device_ptr().cast()
+        } else {
+            std::ptr::null()
+        };
         // Temperature zero selects argmax. The ABI also requires non-null
         // pointers for stochastic parameters, unused on these rows.
         let zeros = self.zeros.as_device_ptr();
@@ -475,7 +505,7 @@ impl Greedy {
             logits_stride: VOCAB as u32,
             reserved: 0,
             logits: logits.as_device_ptr().cast(),
-            grammar_bitmasks: std::ptr::null(),
+            grammar_bitmasks,
             temperatures: zeros.cast(),
             top_ps: zeros.cast(),
             top_ks: zeros.cast(),
@@ -537,19 +567,33 @@ mod tests {
         values[VOCAB + 1024] = 0.0;
         values[3 * VOCAB + 43] = 0.0;
         logits.put(&s, 0, &values)?;
-        let got = sampler.reduce(&s, &logits, &mut work, 4)?;
+        let got = sampler.reduce(&s, &logits, &mut work, &[None; 4])?;
         for (token, row) in got.iter().zip(values.chunks_exact(VOCAB)) {
             assert_eq!(token.token_id, vegart_core::sampling::argmax_deterministic(row)?);
         }
         assert_eq!(got.len(), 4);
+        let mut mask = vec![0u32; VOCAB / 32];
+        assert!(sampler.reduce(&s, &logits, &mut work, &[Some(&mask)]).is_err());
+        assert!(sampler.reduce(&s, &logits, &mut work, &[Some(&mask[..1])]).is_err());
+        mask[0] = 1 << 8;
+        mask[VOCAB / 32 - 1] = 1 << 31;
+        let masked = sampler.reduce(&s, &logits, &mut work,
+            &[Some(&mask), None, Some(&mask), None])?;
+        assert_eq!(masked[0].token_id.as_usize(), 8);
+        assert_eq!(masked[1], got[1]);
+        assert_eq!(masked[2].token_id.as_usize(), VOCAB - 1);
+        assert_eq!(masked[3], got[3]);
+        let swapped = sampler.reduce(&s, &logits, &mut work, &[None, Some(&mask)])?;
+        assert_eq!(swapped[0], got[0]);
+        assert_eq!(swapped[1].token_id.as_usize(), 8);
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             logits.put(&s, 4 * 128, &[bad])?;
-            assert!(matches!(sampler.reduce(&s, &logits, &mut work, 1),
+            assert!(matches!(sampler.reduce(&s, &logits, &mut work, &[None; 1]),
                 Err(VegaError::Ffi { code: ffi::VEGA_ERR_NAN_DETECTED, .. })));
         }
         logits.put(&s, 4 * 128, &[-5.0f32])?;
-        assert_eq!(sampler.reduce(&s, &logits, &mut work, 1)?[0], got[0]);
-        assert!(sampler.reduce(&s, &logits, &mut work, 5).is_err());
+        assert_eq!(sampler.reduce(&s, &logits, &mut work, &[None; 1])?[0], got[0]);
+        assert!(sampler.reduce(&s, &logits, &mut work, &[None; 5]).is_err());
         Ok(())
     }
 }

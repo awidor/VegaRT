@@ -199,6 +199,11 @@ pub struct SchedulerConfig {
 pub struct SpeculativeConfig {
     /// Select unconstrained greedy Nano decode rows on Stage 1. Independent of MTP.
     pub nemo_gpu_greedy: bool,
+    /// Also upload verified per-token grammar masks for greedy Nano decode.
+    pub nemo_gpu_grammar: bool,
+    /// Use a single target-only decode batch at or above this many simultaneous
+    /// Nano decoders. Zero keeps fixed-depth MTP.
+    pub nemo_target_only_at: usize,
     /// Enable DFlash2 or native MTP speculative decoding.
     pub enabled: bool,
     /// Enable solo intra-request pipelined `pw=2` (`A/B` split-window + bonus-fork `B`).
@@ -358,6 +363,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     pub enable_cors: bool,
     pub max_body_bytes: usize,
+    /// Optional fixed peer-to-group mapping for loopback-only counters.
+    pub client_groups: std::collections::BTreeMap<std::net::IpAddr, u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -491,6 +498,8 @@ impl Default for SpeculativeConfig {
         Self {
             enabled: true,
             nemo_gpu_greedy: false,
+            nemo_gpu_grammar: false,
+            nemo_target_only_at: 0,
             solo_pw2: false,
             solo_rank2_fork_b: false,
             solo_draft_tokens: 7,
@@ -516,6 +525,7 @@ impl Default for ServerConfig {
             api_key: None,
             enable_cors: true,
             max_body_bytes: (32 * MIB) as usize,
+            client_groups: Default::default(),
         }
     }
 }
@@ -628,6 +638,15 @@ impl RuntimeConfig {
                 "model.model_id must not be empty".to_string(),
             ));
         }
+        let threshold = self.speculative.nemo_target_only_at;
+        if threshold != 0 && !(2..=usize::from(self.pipeline.max_active_slots)).contains(&threshold) {
+            return Err(VegaError::InvalidConfig(
+                "nemo_target_only_at must be zero or 2..=max_active_slots".into(),
+            ));
+        }
+        if self.speculative.nemo_gpu_grammar && !self.speculative.nemo_gpu_greedy {
+            return Err(VegaError::InvalidConfig("nemo_gpu_grammar requires nemo_gpu_greedy".into()));
+        }
         if self.pipeline.max_active_slots == 0 || self.pipeline.max_active_slots > 64 {
             return Err(VegaError::InvalidConfig(format!(
                 "pipeline.max_active_slots={} must be in 1..=64",
@@ -697,6 +716,13 @@ impl RuntimeConfig {
         }
         self.speculative.solo_window.validate()?;
         self.speculative.validate_draft_calibration()?;
+        if self.server.client_groups.len() > 64
+            || self.server.client_groups.values().any(|id| !(1..=32).contains(id))
+        {
+            return Err(VegaError::InvalidConfig(
+                "client_groups permits at most 64 peers and numeric groups 1..=32".into(),
+            ));
+        }
         if let Some(key) = &self.server.api_key {
             if key.trim().is_empty() {
                 return Err(VegaError::InvalidConfig(

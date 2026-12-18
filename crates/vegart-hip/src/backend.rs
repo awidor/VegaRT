@@ -721,6 +721,12 @@ pub struct BackendStats {
     /// Number of compact ID downloads, each including one status word.
     #[serde(default)]
     pub nemo_greedy_batches: u64,
+    /// Greedy rows with an explicit grammar mask, excluding unmasked neighbours.
+    #[serde(default)]
+    pub nemo_grammar_rows: u64,
+    /// Actual H2D bytes for the packed masks, including padding for neighbours.
+    #[serde(default)]
+    pub nemo_grammar_h2d_bytes: u64,
     /// Dense Nano target logits downloaded, including final prefill rows.
     #[serde(default)]
     pub nemo_logits_d2h_bytes: u64,
@@ -865,6 +871,11 @@ pub trait StageBackend: Send + Sync {
     /// Narrow capability: unmasked argmax only. This never enables stochastic
     /// proposal verification or changes how grammar masks are prepared.
     fn supports_unmasked_gpu_greedy(&self) -> bool {
+        false
+    }
+
+    /// Nano-specific packed masks and target-only decode batches.
+    fn supports_nano_decode_policy(&self) -> bool {
         false
     }
 

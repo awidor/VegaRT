@@ -52,6 +52,16 @@ impl AppState {
 
 /// Construct the full OpenAI + Anthropic + operational status `axum::Router`.
 pub fn build_router(state: AppState, enable_cors: bool, max_body_bytes: usize) -> Router {
+    build_router_with_groups(state, enable_cors, max_body_bytes, Default::default())
+}
+
+/// Optional per-group aggregates. Only direct loopback clients can read them.
+pub fn build_router_with_groups(
+    state: AppState,
+    enable_cors: bool,
+    max_body_bytes: usize,
+    peers: std::collections::BTreeMap<std::net::IpAddr, u8>,
+) -> Router {
     let api_routes = Router::new()
         .route("/v1/chat/completions", post(openai::chat_completions_handler))
         .route("/v1/completions", post(openai::completions_handler))
@@ -80,7 +90,17 @@ pub fn build_router(state: AppState, enable_cors: bool, max_body_bytes: usize) -
         .route("/metrics", get(status::metrics_handler))
         .merge(api_routes)
         .layer(DefaultBodyLimit::max(max_body_bytes))
-        .with_state(state);
+        .with_state(state.clone());
+
+    if !peers.is_empty() {
+        let groups = Arc::new(crate::client_metrics::Groups::new(peers));
+        let local = Router::new()
+            .route("/metrics/clients", get(crate::client_metrics::read))
+            .with_state(groups.clone())
+            .layer(middleware::from_fn_with_state(state, auth_middleware));
+        router = router.layer(middleware::from_fn_with_state(groups, crate::client_metrics::count))
+            .merge(local);
+    }
 
     if enable_cors {
         router = router.layer(CorsLayer::permissive());

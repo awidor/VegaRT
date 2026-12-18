@@ -8,7 +8,7 @@ use vegart_core::{PleIoMode, Result, RuntimeConfig};
 use vegart_hip::{MockBackendConfig, MockStageBackend, StageBackend};
 use vegart_runtime::VegaEngine;
 use vegart_server::{
-    AppState, ChatTemplateEngine, LlguidanceFactory, MetricsHistory, VegaTokenizer, build_router,
+    AppState, ChatTemplateEngine, LlguidanceFactory, MetricsHistory, VegaTokenizer,
 };
 
 #[derive(Debug, Args)]
@@ -276,7 +276,9 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     };
     state.validate()?;
 
-    let app = build_router(state, cfg.server.enable_cors, cfg.server.max_body_bytes);
+    let app = vegart_server::router::build_router_with_groups(
+        state, cfg.server.enable_cors, cfg.server.max_body_bytes, cfg.server.client_groups,
+    );
 
     let listener = TcpListener::bind(&cfg.server.bind_addr).await?;
     let local_addr = listener.local_addr()?;
@@ -296,7 +298,7 @@ pub(crate) async fn run(args: ServeArgs) -> Result<()> {
     //   1. Receive Ctrl-C or SIGTERM -> signal Axum FIRST so no new HTTP requests are admitted.
     //   2. Drain in-flight requests up to `drain_timeout`, then force-cancel any survivors so
     //      open SSE streams close explicitly with an error instead of hanging indefinitely.
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             tracing::info!(

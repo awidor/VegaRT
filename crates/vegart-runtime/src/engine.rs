@@ -85,12 +85,17 @@ impl<B: StageBackend> LiveBackendOverlay for B {
 pub struct SequenceStream {
     pub seq_id: SeqId,
     rx: mpsc::UnboundedReceiver<SequenceEvent>,
+    observation: Option<crate::client_stats::Observation>,
     cancel_flag: Arc<AtomicBool>,
 }
 
 impl SequenceStream {
     pub async fn next(&mut self) -> Option<SequenceEvent> {
-        self.rx.recv().await
+        let event = self.rx.recv().await;
+        if let (Some(obs), Some(item)) = (&mut self.observation, &event) {
+            obs.observe(item);
+        }
+        event
     }
 
     pub fn cancel(&self) {
@@ -234,9 +239,15 @@ impl EngineHandle {
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let req = req_builder(Arc::clone(&cancel_flag), event_tx);
-        let seq_id = self.submit(req).await?;
+        let mut observation = crate::client_stats::Observation::begin();
+        let seq_id = self.submit(req).await.inspect_err(|_| {
+            if let Some(obs) = &mut observation {
+                obs.observe(&SequenceEvent::Error(String::new()));
+            }
+        })?;
         Ok(SequenceStream {
             seq_id,
+            observation,
             rx: event_rx,
             cancel_flag,
         })

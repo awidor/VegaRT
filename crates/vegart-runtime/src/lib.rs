@@ -4,6 +4,7 @@
 //! unified `SpecController` (`SoloPw2` <-> `BatchPiped`), elastic vision & DPM lifecycle,
 //! and async `VegaEngine` driver.
 
+pub mod client_stats;
 pub mod dpm;
 pub mod engine;
 pub mod executor;

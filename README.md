@@ -257,6 +257,36 @@ also needs dense logits takes the original path. Prefill, decisions with
 logprobs and stochastic draws retain their existing sampling behavior.
 The default is off. This setting is independent of MTP depth.
 
+For greedy structured responses, also enable `speculative.nemo_gpu_grammar`.
+The runtime supplies the same llguidance bitsets to the GPU. Each uploaded
+row occupies 32 KiB. Monitor `nemo_grammar_rows` and `nemo_grammar_h2d_bytes`
+in the backend counters. Dense fallback remains available for mixed sweeps.
+
+Set `speculative.nemo_target_only_at = 4` to skip drafts during Nano sweeps
+with at least four active decoders. Smaller batches immediately resume the
+usual draft policy. Zero disables this switch. The spec counter
+`nano_target_only_steps` tracks these sweeps. Both options default to off.
+Compare alternating profiles and check identical outputs on an isolated
+host with `python3 scripts/compare_nano_policy.py --config /path/to/nano.toml`
+using the trial binary described above.
+
+### Optional client metrics
+
+Assign TCP peer addresses to numeric groups using a TOML table such as
+`[server.client_groups]` with `"192.0.2.1" = 1`. Up to 64 peers can share
+group IDs 1–32. Other peers use group 0. Forwarding headers are ignored.
+With any mapping configured, a direct loopback GET without an Origin header
+can read `/metrics/clients`. Keep this endpoint out of reverse proxies.
+Normal API authentication still applies. Counters reset on restart.
+Requests count HTTP responses, including errors. Sequence-level counters
+include completions, length stops, cancellations, errors, prompt and cached
+tokens, and generated tokens. First-token and generation times start at
+submission and are summed in microseconds. The first-token buckets count
+individual intervals with millisecond upper bounds and a final overflow bin.
+No prompts, responses or peer addresses are included in the output.
+
+### Nano transfer counters
+
 The `backend` section of `/v1/status` counts compact target rows
 (`nemo_greedy_rows`), their batches (`nemo_greedy_batches`) and dense
 logit bytes (`nemo_logits_d2h_bytes`). Each compact transfer uses four bytes

@@ -359,7 +359,7 @@ impl NemoBackend {
                     requests.len() == d.tokens.len()
                         && requests.iter().all(|r| {
                             r.temperature == 0.0 && !r.compute_logprob
-                                && r.draft.is_none() && r.grammar_mask.is_none()
+                                && r.draft.is_none()
                         })
                 })
             });
@@ -368,7 +368,15 @@ impl NemoBackend {
             let mut logits = if greedy {
                 let Inner { greedy, stages, stats, .. } = &mut *state;
                 let z = &mut stages[1];
-                ids = greedy.select(z, decode_rows)?.into_iter();
+                let requests: Vec<_> = dec.iter()
+                    .flat_map(|d| d.gpu_sample_rows.iter().flatten())
+                    .collect();
+                let masked = requests.iter().filter(|r| r.grammar_mask.is_some()).count();
+                ids = greedy.select(z, &requests)?.into_iter();
+                if masked != 0 {
+                    stats.nemo_grammar_rows += masked as u64;
+                    stats.nemo_grammar_h2d_bytes += (decode_rows * (VOCAB / 8)) as u64;
+                }
                 stats.nemo_greedy_rows += decode_rows as u64;
                 stats.nemo_greedy_batches += 1;
                 Vec::new().into_iter()
@@ -446,6 +454,9 @@ impl NemoBackend {
 }
 
 impl StageBackend for NemoBackend {
+    fn supports_nano_decode_policy(&self) -> bool {
+        true
+    }
     fn supports_unmasked_gpu_greedy(&self) -> bool {
         true
     }

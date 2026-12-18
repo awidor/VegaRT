@@ -363,6 +363,9 @@ pub struct SpecStats {
     pub mode: ExecMode,
     pub solo_steps: u64,
     pub batch_steps: u64,
+    /// Adaptive target-only Nano sweeps. Counted in batch_steps as well.
+    #[serde(default)]
+    pub nano_target_only_steps: u64,
     pub mixed_steps: u64,
     pub mode_transitions: u64,
     pub drafted_tokens: u64,
@@ -386,6 +389,7 @@ impl Default for SpecStats {
             mode: ExecMode::Idle,
             solo_steps: 0,
             batch_steps: 0,
+            nano_target_only_steps: 0,
             mixed_steps: 0,
             mode_transitions: 0,
             drafted_tokens: 0,
@@ -879,7 +883,17 @@ impl SpecController {
             return Ok(StepDecodeOutcome::default());
         }
 
-        if !self.cfg.enabled {
+        // Nano runs two speculative groups serially. Under concurrent load
+        // allow a single combined target sweep, then resume MTP immediately
+        // as the number of active decoders drops. Grammar fast-forward stays on.
+        let target_batch = self.cfg.enabled
+            && backend.supports_nano_decode_policy()
+            && target_only_batch(self.cfg.nemo_target_only_at, decoding_indices.len());
+        if target_batch {
+            self.stats.nano_target_only_steps += 1;
+            self.stats.batch_steps += 1;
+        }
+        if !self.cfg.enabled || target_batch {
             // Even when speculative DFlash2 is off, verified `llguidance` jump-forward still runs
             // through `prepare_spec_group(..., max_draft_per_slot = 0)` if a greedy grammar sequence
             // is present; otherwise run standard autoregressive!
@@ -2800,8 +2814,9 @@ impl SpecController {
         (backend.supports_gpu_sampling() && is_gpu_sample_eligible(&seq.sampling))
             || (self.cfg.nemo_gpu_greedy
                 && backend.supports_unmasked_gpu_greedy()
-                && seq.grammar.is_none()
-                && unmasked_greedy_eligible(&seq.sampling))
+                && (seq.grammar.is_none()
+                    || (self.cfg.nemo_gpu_grammar && backend.supports_nano_decode_policy()))
+                && nano_greedy_eligible(&seq.sampling))
     }
 
     fn adapt_solo_window(&mut self, _accepted: usize, _drafted: usize) {
@@ -3009,8 +3024,12 @@ fn is_gpu_sample_eligible(params: &SamplingParams) -> bool {
 
 // Greedy selection ignores probability cutoffs, including Nano's default min_p.
 // A requested logprob or any modification of the row still needs the CPU path.
-fn unmasked_greedy_eligible(params: &SamplingParams) -> bool {
+fn nano_greedy_eligible(params: &SamplingParams) -> bool {
     params.is_greedy() && params.logprob_token_ids.is_empty() && plain_device_row(params)
+}
+
+fn target_only_batch(threshold: usize, active_decoders: usize) -> bool {
+    threshold >= 2 && active_decoders >= threshold
 }
 
 fn plain_device_row(params: &SamplingParams) -> bool {
@@ -3290,11 +3309,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nano_batch_policy_follows_current_decoder_count() {
+        let flags = [1, 3, 4, 8, 3, 1].map(|n| target_only_batch(4, n));
+        assert_eq!(flags, [false, false, true, true, false, false]);
+        assert!(!target_only_batch(0, 8));
+        assert!(!target_only_batch(1, 1));
+    }
+
+    #[test]
     fn nano_gpu_selection_only_uses_unmodified_greedy_rows() {
         let p = SamplingParams { min_p: 0.005, ..SamplingParams::greedy(64) };
-        assert!(unmasked_greedy_eligible(&p));
+        assert!(nano_greedy_eligible(&p));
         assert!(!is_gpu_sample_eligible(&p));
-        assert!(unmasked_greedy_eligible(&SamplingParams {
+        assert!(nano_greedy_eligible(&SamplingParams {
             top_k: 1, temperature: 1.0, ..p.clone()
         }));
         for blocked in [
@@ -3309,7 +3336,7 @@ mod tests {
             SamplingParams { ignore_eos: true, ..p.clone() },
             SamplingParams { logit_bias: [(1, 0.5)].into(), ..p },
         ] {
-            assert!(!unmasked_greedy_eligible(&blocked));
+            assert!(!nano_greedy_eligible(&blocked));
         }
     }
     use vegart_hip::backend::GpuVerifyStats;
