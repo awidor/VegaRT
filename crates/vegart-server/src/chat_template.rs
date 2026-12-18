@@ -146,7 +146,7 @@ pub struct ChatTemplateEngine {
 
 // Translate client effort names before rendering so aliases share identical prompt
 // bytes and cache keys. In particular, low effort still enables reasoning.
-fn nemo_thinking(enabled: bool, effort: Option<&str>) -> Result<(bool, Option<&'static str>)> {
+pub(crate) fn nemo_thinking(enabled: bool, effort: Option<&str>) -> Result<(bool, Option<&'static str>)> {
     if !enabled {
         return Ok((false, None));
     }

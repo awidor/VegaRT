@@ -8,6 +8,9 @@ use toktrie::TokTrie;
 use toktrie_hf_tokenizers::ByteTokenizer;
 use vegart_core::{Result, TokenId, VegaError};
 
+pub(crate) const TEKKEN_THINK: TokenId = TokenId::new(34);
+pub(crate) const TEKKEN_END_THINK: TokenId = TokenId::new(35);
+
 /// Encoded token IDs paired with their exact UTF-8 `(start_byte, end_byte)` offsets in input text.
 pub type EncodedWithOffsets = (Vec<TokenId>, Vec<(usize, usize)>);
 
@@ -223,6 +226,38 @@ impl VegaTokenizer {
         Self::from_json_bytes(json_str.as_bytes())
     }
 
+    /// Compact byte vocabulary with the native Tekken control IDs. Keep all
+    /// text bytes (including the quote at byte 34) separate from the controls.
+    #[cfg(test)]
+    pub(crate) fn mock_tekken() -> Self {
+        let mut vocab = Vocab::with_capacity(296);
+        let mut controls = Vec::new();
+        for id in 0..40 {
+            let name = match id {
+                2 => "</s>".into(),
+                9 => "[TOOL_CALLS]".into(),
+                32 => "[ARGS]".into(),
+                34 => "[THINK]".into(),
+                35 => "[/THINK]".into(),
+                _ => format!("[CONTROL_{id}]"),
+            };
+            vocab.insert(name.clone(), id);
+            controls.push(AddedToken::from(name, true));
+        }
+        for (byte, ch) in gpt2_bytes_to_unicode().into_iter().enumerate() {
+            vocab.insert(ch.to_string(), 40 + byte as u32);
+        }
+        let bpe = BPE::builder().vocab_and_merges(vocab, vec![]).build().unwrap();
+        let mut tok = Tokenizer::new(bpe);
+        tok.with_pre_tokenizer(Some(ByteLevel::new(false, true, false)));
+        tok.with_decoder(Some(ByteLevel::new(false, true, false)));
+        tok.add_special_tokens(&controls);
+        let mut tok = Self::from_json_bytes(tok.to_string(false).unwrap().as_bytes()).unwrap();
+        tok.tekken = true;
+        tok.eos_token_ids = vec![TokenId::new(2)];
+        tok
+    }
+
     #[inline]
     pub fn is_tekken(&self) -> bool {
         self.tekken
@@ -245,6 +280,10 @@ impl VegaTokenizer {
     #[inline]
     pub fn is_special_token(&self, id: TokenId) -> bool {
         self.special_token_ids.contains(&id.as_u32())
+    }
+
+    pub(crate) fn special_token_ids(&self) -> impl Iterator<Item = TokenId> + '_ {
+        self.special_token_ids.iter().copied().map(TokenId::new)
     }
 
     #[inline]

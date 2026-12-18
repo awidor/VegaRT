@@ -130,6 +130,15 @@ and top-k alone. Messages defaults to thinking disabled. Historical assistant
 thinking and redacted thinking blocks are accepted and omitted from the prompt.
 Explicit thinking requests still work.
 
+On NemoChonk Nano, Chat Completions can combine `"reasoning_effort": "high"`
+or another enabled effort with `response_format.type = "json_schema"` and
+`response_format.json_schema.strict = true`. The native thinking turn appears
+in `reasoning_content`. The server applies the schema to `content` immediately
+after that turn. Both share the request's completion limit. Thinking stays off
+by default. Empty reasoning or truncation fails the request. For SSE, assemble
+the fields separately and use the JSON only after `finish_reason: "stop"`
+and `[DONE]`. Discard partial output on error or disconnect.
+
 Reuse the same system instructions at the start of a conversation and append
 variable data to the user turn. Set `stable_tools: true` to sort tools by name
 and JSON object keys for repeatable prefixes. Default ordering is unchanged.
@@ -269,6 +278,8 @@ accept `gpu_greedy` and either `mtp` (fixed depth, with backoff and grammar
 jump-forward disabled) or `cap` (production replay with the configured
 heuristics). Zero means target-only, using the same resident weights.
 Each timing includes the request's prefill and HTTP round trip.
+Use `python3 scripts/verify_thinking_schema.py http://127.0.0.1:8080`
+to check strict schema output on a separate local test server.
 
 ### Prefill timing
 

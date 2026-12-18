@@ -9,7 +9,7 @@ use vegart_core::sampling::GrammarBitmask;
 use vegart_core::{Result, TokenId, VegaError};
 use vegart_runtime::{GrammarConstraint, GrammarStatus};
 
-use crate::tokenizer::VegaTokenizer;
+use crate::tokenizer::{TEKKEN_END_THINK, TEKKEN_THINK, VegaTokenizer};
 
 /// Declarative structured-output constraint requested by OpenAI / Anthropic APIs.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +84,41 @@ impl LlguidanceFactory {
         Ok(Box::new(LlguidanceConstraint {
             matcher: self.matcher(spec)?,
             vocab_size: self.vocab_size,
+        }))
+    }
+
+    /// Compile the strict schema before admission. Only a native Tekken turn
+    /// may precede the first byte consumed by this request's JSON matcher.
+    pub(crate) fn create_thinking_schema(
+        &self,
+        schema: serde_json::Value,
+        tokenizer: &VegaTokenizer,
+    ) -> Result<Box<dyn GrammarConstraint>> {
+        tokenizer.validate_model_vocab(self.vocab_size)?;
+        if !tokenizer.is_tekken()
+            || tokenizer.token_to_id("[THINK]") != Some(TEKKEN_THINK)
+            || tokenizer.token_to_id("[/THINK]") != Some(TEKKEN_END_THINK)
+            || [TEKKEN_THINK, TEKKEN_END_THINK].iter().any(|&id| {
+                !tokenizer.is_special_token(id) || tokenizer.eos_token_ids().contains(&id)
+            })
+        {
+            return Err(VegaError::Tokenizer("invalid Tekken thinking controls".into()));
+        }
+        let answer = self.create_constraint(&GrammarSpec::JsonSchema { schema, strict: true })?;
+        // Text plus [/THINK] only. Exclude tools, EOS, nested turns and padded LM-head IDs.
+        let mut mask = GrammarBitmask::allow_all(tokenizer.vocab_size());
+        for id in tokenizer.special_token_ids().chain(tokenizer.eos_token_ids().iter().copied()) {
+            if id != TEKKEN_END_THINK {
+                mask.clear_token(id);
+            }
+        }
+        mask.vocab_size = self.vocab_size;
+        mask.words.resize(self.vocab_size.div_ceil(32), 0);
+        Ok(Box::new(ThinkingSchema {
+            answer,
+            text_mask: Arc::new(mask),
+            prefix_len: 0,
+            answer_len: None,
         }))
     }
 
@@ -197,6 +232,103 @@ fn reject_x_guidance_overrides(value: &serde_json::Value) -> Result<()> {
             Ok(())
         }
         _ => Ok(()),
+    }
+}
+
+/// The prefix consists of [THINK], text and [/THINK]. Counts include the control
+/// tokens so rollback can cross the boundary without replaying or storing the text.
+#[derive(Debug)]
+struct ThinkingSchema {
+    answer: Box<dyn GrammarConstraint>,
+    text_mask: Arc<GrammarBitmask>,
+    prefix_len: usize,
+    // None until [/THINK], then the number of tokens consumed by llguidance.
+    answer_len: Option<usize>,
+}
+
+impl GrammarConstraint for ThinkingSchema {
+    fn clone_box(&self) -> Box<dyn GrammarConstraint> {
+        Box::new(Self {
+            answer: self.answer.clone_box(),
+            text_mask: self.text_mask.clone(),
+            prefix_len: self.prefix_len,
+            answer_len: self.answer_len,
+        })
+    }
+
+    fn compute_mask(&mut self, vocab_size: usize) -> Result<GrammarBitmask> {
+        if vocab_size != self.text_mask.vocab_size {
+            return Err(VegaError::Grammar("thinking mask vocabulary mismatch".into()));
+        }
+        if self.answer_len.is_some() {
+            self.answer.compute_mask(vocab_size)
+        } else if self.prefix_len == 0 {
+            Ok(GrammarBitmask::from_allowed_tokens(vocab_size, &[TEKKEN_THINK]))
+        } else {
+            Ok((*self.text_mask).clone())
+        }
+    }
+
+    fn accept_token(&mut self, token: TokenId) -> Result<()> {
+        if let Some(len) = &mut self.answer_len {
+            self.answer.accept_token(token)?;
+            *len += 1;
+        } else if !self.try_accept_token(token)? {
+            return Err(VegaError::Grammar("unexpected token in thinking prefix".into()));
+        }
+        Ok(())
+    }
+
+    fn try_accept_token(&mut self, token: TokenId) -> Result<bool> {
+        if let Some(len) = &mut self.answer_len {
+            let accepted = self.answer.try_accept_token(token)?;
+            *len += usize::from(accepted);
+            return Ok(accepted);
+        }
+        let allowed = if self.prefix_len == 0 {
+            token == TEKKEN_THINK
+        } else {
+            self.text_mask.is_allowed(token.as_usize())
+        };
+        if allowed {
+            self.prefix_len += 1;
+            if token == TEKKEN_END_THINK {
+                self.answer_len = Some(0);
+            }
+        }
+        Ok(allowed)
+    }
+
+    fn rollback(&mut self, n_tokens: usize) -> Result<()> {
+        let answer = self.answer_len.unwrap_or(0);
+        let prefix = n_tokens.saturating_sub(answer);
+        if prefix > self.prefix_len {
+            return Err(VegaError::Grammar("rollback before thinking prefix".into()));
+        }
+        self.answer.rollback(n_tokens.min(answer))?;
+        if prefix > 0 {
+            self.prefix_len -= prefix;
+            self.answer_len = None;
+        } else if let Some(len) = &mut self.answer_len {
+            *len -= n_tokens;
+        }
+        Ok(())
+    }
+
+    fn compute_ff_tokens(&mut self) -> Vec<TokenId> {
+        if self.answer_len.is_some() {
+            self.answer.compute_ff_tokens()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn status(&self) -> GrammarStatus {
+        self.answer.status()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.answer.is_stopped()
     }
 }
 
@@ -341,6 +473,51 @@ impl GrammarConstraint for LlguidanceConstraint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_schema_masks_controls_and_isolates_speculative_transitions() {
+        let tok = VegaTokenizer::mock_tekken();
+        let vocab = tok.vocab_size() + 40;
+        let factory = LlguidanceFactory::from_tokenizer_for_vocab(&tok, vocab).unwrap();
+        let schema = serde_json::json!({"type": "object"});
+        let mut g = factory.create_thinking_schema(schema.clone(), &tok).unwrap();
+        assert_eq!(g.compute_mask(vocab).unwrap().singleton_token(), Some(TEKKEN_THINK));
+        let x = tok.encode("x", false).unwrap()[0];
+        assert!(!g.try_accept_token(x).unwrap());
+        g.accept_token(TEKKEN_THINK).unwrap();
+        let mask = g.compute_mask(vocab).unwrap();
+        assert!(mask.is_allowed(x.as_usize()));
+        assert!(mask.is_allowed(TEKKEN_END_THINK.as_usize()));
+        for id in [2, 9, 32, 34, tok.vocab_size(), vocab - 1] {
+            assert!(!mask.is_allowed(id));
+            assert!(!g.try_accept_token(TokenId::new(id as u32)).unwrap());
+        }
+        assert!(g.compute_ff_tokens().is_empty());
+        g.accept_token(x).unwrap();
+        let mut probe = g.clone_box();
+        probe.accept_token(TEKKEN_END_THINK).unwrap();
+        let json = probe.compute_mask(vocab).unwrap();
+        assert!(!json.is_allowed(x.as_usize()));
+        let brace = tok.encode("{", false).unwrap()[0];
+        assert!(json.is_allowed(brace.as_usize()));
+        // A draft crossed [/THINK] and opened an object before failing.
+        // Discard it. The committed matcher must still accept reasoning.
+        probe.accept_token(brace).unwrap();
+        assert!(!probe.try_accept_token(x).unwrap());
+        drop(probe);
+        assert!(g.try_accept_token(x).unwrap());
+        g.accept_token(TEKKEN_END_THINK).unwrap();
+        assert_eq!(g.compute_mask(vocab).unwrap().words, json.words);
+        g.rollback(2).unwrap();
+        assert_eq!(g.compute_mask(vocab).unwrap().words, mask.words);
+        g.rollback(2).unwrap();
+        assert_eq!(g.compute_mask(vocab).unwrap().singleton_token(), Some(TEKKEN_THINK));
+        assert!(g.rollback(1).is_err());
+
+        // A regular request sharing the exact same cached schema starts at JSON.
+        let mut regular = factory.create_constraint(&GrammarSpec::JsonSchema { schema, strict: true }).unwrap();
+        assert_eq!(regular.compute_mask(vocab).unwrap().words, json.words);
+    }
 
     #[test]
     fn cached_matchers_are_fresh_and_distinguish_order_and_strictness() {

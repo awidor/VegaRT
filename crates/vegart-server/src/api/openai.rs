@@ -22,15 +22,18 @@ use vegart_runtime::{
     FinishReason, GeneratedTokenEvent, InferenceRequest, SequenceEvent, SequenceStream,
 };
 
-use crate::chat_template::{IMAGE_PLACEHOLDER, NormalizedMessage, expand_rendered_images};
+use crate::chat_template::{IMAGE_PLACEHOLDER, NormalizedMessage, expand_rendered_images, nemo_thinking};
 use crate::grammar::GrammarSpec;
 use crate::output_parser::{
     OutputDelta, StreamingOutputParser, parse_complete_output_with_tools,
 };
 use crate::router::AppState;
-use crate::tokenizer::{Utf8StreamDecoder, VegaTokenizer};
+use crate::tokenizer::{TEKKEN_END_THINK, TEKKEN_THINK, Utf8StreamDecoder, VegaTokenizer};
 
 const SSE_CHANNEL_CAPACITY: usize = 128;
+
+#[cfg(test)]
+mod thinking_schema_tests;
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -266,6 +269,98 @@ enum StreamOutcome {
     Disconnected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaPhase {
+    Open,
+    Reasoning,
+    Answer,
+}
+
+/// Both HTTP and SSE consume the same committed token IDs. Never route a
+/// schema response through the markup or tool parser, even inside reasoning.
+enum ChatDecoder {
+    Regular(Utf8StreamDecoder),
+    ThinkingSchema {
+        phase: SchemaPhase,
+        pending: Vec<u8>,
+        nonblank: bool,
+    },
+}
+
+impl ChatDecoder {
+    fn new(stop_sequences: Vec<String>, thinking_schema: bool) -> Self {
+        if thinking_schema {
+            Self::ThinkingSchema {
+                phase: SchemaPhase::Open,
+                pending: Vec::new(),
+                nonblank: false,
+            }
+        } else {
+            Self::Regular(Utf8StreamDecoder::new(stop_sequences))
+        }
+    }
+
+    fn in_reasoning(&self) -> bool {
+        matches!(self, Self::ThinkingSchema { phase: SchemaPhase::Reasoning, .. })
+    }
+
+    fn push(&mut self, tokenizer: &VegaTokenizer, token: TokenId) -> Result<(String, bool)> {
+        let (phase, pending, nonblank) = match self {
+            Self::Regular(decoder) => return decoder.push(tokenizer, token),
+            Self::ThinkingSchema { phase, pending, nonblank } => (phase, pending, nonblank),
+        };
+        let eos = tokenizer.eos_token_ids().contains(&token);
+        match (*phase, token) {
+            (SchemaPhase::Open, TEKKEN_THINK) => {
+                *phase = SchemaPhase::Reasoning;
+                return Ok((String::new(), false));
+            }
+            (SchemaPhase::Reasoning, TEKKEN_END_THINK) => {
+                if !*nonblank || !pending.is_empty() {
+                    return Err(VegaError::Internal("empty or incomplete reasoning".into()));
+                }
+                *phase = SchemaPhase::Answer;
+                *nonblank = false;
+                return Ok((String::new(), false));
+            }
+            (SchemaPhase::Answer, _) if eos => return Ok((String::new(), false)),
+            _ if *phase == SchemaPhase::Open || eos || tokenizer.is_special_token(token) => {
+                return Err(VegaError::Internal("unexpected structured output control".into()));
+            }
+            _ => {}
+        }
+        // Emit exact bytes, retaining only an incomplete UTF-8 suffix. Lossy
+        // replacement could turn a constrained string into a different value.
+        let bytes = tokenizer.raw_token_bytes(token)
+            .ok_or_else(|| VegaError::Internal("invalid structured output token".into()))?;
+        pending.extend_from_slice(bytes);
+        let text = match std::str::from_utf8(pending) {
+            Ok(text) => text,
+            Err(e) if e.error_len().is_none() => {
+                std::str::from_utf8(&pending[..e.valid_up_to()]).expect("valid UTF-8 prefix")
+            }
+            Err(_) => return Err(VegaError::Internal("invalid structured output UTF-8".into())),
+        }.to_owned();
+        pending.drain(..text.len());
+        *nonblank |= !text.trim().is_empty();
+        Ok((text, false))
+    }
+
+    fn flush(&mut self, tokenizer: &VegaTokenizer, reason: FinishReason) -> Result<String> {
+        match self {
+            Self::Regular(decoder) => decoder.flush(tokenizer),
+            Self::ThinkingSchema { phase: SchemaPhase::Answer, pending, nonblank: true }
+                if pending.is_empty() && matches!(reason, FinishReason::Stop | FinishReason::GrammarStop) =>
+            {
+                Ok(String::new())
+            }
+            Self::ThinkingSchema { .. } => Err(VegaError::Internal(
+                "incomplete reasoning or structured answer".into(),
+            )),
+        }
+    }
+}
+
 fn build_model_entry(state: &AppState, id: &str, alias_of: Option<&str>) -> serde_json::Value {
     let context = state.engine.context_length();
     let input_modalities = if state.engine.has_vision() {
@@ -438,7 +533,8 @@ pub async fn chat_completions_handler(
         return api_error_response(e);
     }
 
-    let grammar = match &req.response_format {
+    let mut thinking_schema = false;
+    let grammar = match req.response_format {
         None | Some(ResponseFormat::Text) => None,
         Some(ResponseFormat::JsonObject) => {
             match state.grammar_factory.create_constraint(&GrammarSpec::JsonObject) {
@@ -448,10 +544,21 @@ pub async fn chat_completions_handler(
         }
         Some(ResponseFormat::JsonSchema { json_schema }) => {
             let strict = json_schema.strict.unwrap_or(false);
-            match state.grammar_factory.create_constraint(&GrammarSpec::JsonSchema {
-                schema: json_schema.schema.clone(),
-                strict,
-            }) {
+            if strict && state.engine.is_nemo() {
+                // Use the template's normalized mode. The ID can be an alias,
+                // and an effort such as "off" can override enable_thinking.
+                thinking_schema = match nemo_thinking(enable_thinking, template_effort) {
+                    Ok((enabled, _)) => enabled,
+                    Err(e) => return api_error_response(e),
+                };
+            }
+            let schema = json_schema.schema;
+            let constraint = if thinking_schema {
+                state.grammar_factory.create_thinking_schema(schema, &state.tokenizer)
+            } else {
+                state.grammar_factory.create_constraint(&GrammarSpec::JsonSchema { schema, strict })
+            };
+            match constraint {
                 Ok(g) => Some(g),
                 Err(e) => return api_error_response(e),
             }
@@ -504,7 +611,7 @@ pub async fn chat_completions_handler(
         let (sse_tx, sse_rx) = mpsc::channel::<std::result::Result<Event, Infallible>>(SSE_CHANNEL_CAPACITY);
 
         tokio::spawn(async move {
-            let mut decoder = Utf8StreamDecoder::new(stop_sequences);
+            let mut decoder = ChatDecoder::new(stop_sequences, thinking_schema);
             let mut parser = StreamingOutputParser::with_tools(starts_in_thinking, tool_schema);
             let mut sent_role = false;
             let mut emitted_tokens = 0usize;
@@ -544,6 +651,8 @@ pub async fn chat_completions_handler(
                         // In structured output mode, preserve constrained bytes verbatim (NEVER strip <think>/<tool_call>!).
                         let deltas = if text_delta.is_empty() {
                             Vec::new()
+                        } else if decoder.in_reasoning() {
+                            vec![OutputDelta::Reasoning(text_delta)]
                         } else if structured_output {
                             vec![OutputDelta::Content(text_delta)]
                         } else {
@@ -561,7 +670,11 @@ pub async fn chat_completions_handler(
                             .collect();
 
                         if deltas.is_empty() && lp_val.is_some() {
-                            let mut delta_obj = serde_json::json!({ "content": "" });
+                            let mut delta_obj = if thinking_schema {
+                                serde_json::json!({})
+                            } else {
+                                serde_json::json!({ "content": "" })
+                            };
                             if !sent_role {
                                 delta_obj["role"] = serde_json::json!("assistant");
                                 sent_role = true;
@@ -652,7 +765,7 @@ pub async fn chat_completions_handler(
                         if reason == FinishReason::Cancelled {
                             break StreamOutcome::Failed("request cancelled by server".into());
                         }
-                        match decoder.flush(&tokenizer) {
+                        match decoder.flush(&tokenizer, reason) {
                             Ok(rem) if !rem.is_empty() => {
                                 let rem_deltas = if structured_output {
                                     vec![OutputDelta::Content(rem)]
@@ -789,8 +902,9 @@ pub async fn chat_completions_handler(
     }
 
     // Non-streaming JSON response
-    let mut decoder = Utf8StreamDecoder::new(stop_sequences);
+    let mut decoder = ChatDecoder::new(stop_sequences, thinking_schema);
     let mut raw_text = String::new();
+    let mut reasoning = String::new();
     let mut logprob_entries = Vec::new();
     let mut finish_reason: Option<FinishReason> = None;
     let mut prompt_tokens = prompt_len_est;
@@ -806,7 +920,11 @@ pub async fn chat_completions_handler(
                 }
                 match decoder.push(&state.tokenizer, tok_ev.token_id) {
                     Ok((delta, hit_stop)) => {
-                        raw_text.push_str(&delta);
+                        if decoder.in_reasoning() {
+                            reasoning.push_str(&delta);
+                        } else {
+                            raw_text.push_str(&delta);
+                        }
                         if hit_stop {
                             finish_reason = Some(FinishReason::StopSequence);
                             seq_stream.cancel();
@@ -835,7 +953,7 @@ pub async fn chat_completions_handler(
                 if reason == FinishReason::Cancelled {
                     return api_error_response(VegaError::Cancelled);
                 }
-                match decoder.flush(&state.tokenizer) {
+                match decoder.flush(&state.tokenizer, reason) {
                     Ok(rem) => raw_text.push_str(&rem),
                     Err(e) => return api_error_response(e),
                 }
@@ -856,13 +974,14 @@ pub async fn chat_completions_handler(
     };
 
     let (msg, fr) = if structured_output {
-        (
-            serde_json::json!({
-                "role": "assistant",
-                "content": raw_text,
-            }),
-            openai_finish_reason(finish_reason),
-        )
+        let mut msg = serde_json::json!({
+            "role": "assistant",
+            "content": raw_text,
+        });
+        if thinking_schema {
+            msg["reasoning_content"] = serde_json::json!(reasoning);
+        }
+        (msg, openai_finish_reason(finish_reason))
     } else {
         let parsed =
             parse_complete_output_with_tools(&raw_text, starts_in_thinking, &tool_schema);
