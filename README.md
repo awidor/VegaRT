@@ -218,6 +218,7 @@ with at least three slots and separate prefill and decode sweeps. The
 [trial server](crates/vegart-cli/examples/prefill_trials.rs) loads the model
 once. It binds only to an ephemeral loopback port and starts a fresh engine
 for each case, with a temporary L3 directory when persistence is enabled.
+Only explicit L3 restore trials carry this directory over to the next case.
 The production cache directory and service are never used by the trial server.
 
 ```bash
@@ -269,6 +270,53 @@ usual draft policy. Zero disables this switch. The spec counter
 Compare alternating profiles and check identical outputs on an isolated
 host with `python3 scripts/compare_nano_policy.py --config /path/to/nano.toml`
 using the trial binary described above.
+
+### Paired Nano load trials
+
+Build `prefill_trials` as above. Use an isolated host, a native eight-slot
+Nano profile with the full context, MTP enabled, elastic vision and L3.
+Set `TMPDIR` to an empty, writable directory on the test NVMe device.
+Each run creates a private subdirectory. A trial can reopen only the
+previous trial's subdirectory. No listener or cache path is taken from
+the running service.
+
+```bash
+python3 scripts/compare_nano_load.py --config /path/to/nano.toml \
+  --suite load overlap cache vision --rounds 2
+python3 -m unittest discover -s scripts
+```
+
+- `load` compares the four-decoder cutoff with no drafting for a single
+  seeded stream, a cutoff of two for pairs and triples, and uninterrupted
+  adaptive drafting for four to eight concurrent requests. Pairs and triples
+  run both greedy and seeded tasks. Larger groups alternate seeded and
+  greedy tasks. The order reverses on every other round. Each row measures
+  wall time, median time to first content and mean decode time per token
+  after the first. The concurrent interval must include output from every
+  stream. Check the draft, acceptance and target-only counts alongside time.
+- `predictable` checks the same cutoff on integer sequences with high
+  draft acceptance. Run `--suite predictable --tokens 48 --seed 851` for a
+  greedy pair and a seeded triple. A cutoff that helps prose can hurt
+  predictable continuations.
+- `overlap` sends a long cold prompt and a short question while three streams
+  are active. It compares separate 256/4 and 128/2 prefill/decode turns
+  with a mixed sweep sharing a budget of 128 rows. The latter uses the
+  existing mixed draft policy and one decode turn per sweep. Check the
+  actual mixed sweep count. A shared forward pass does not imply concurrent
+  kernel execution. The longest gap is between stream events, which may
+  carry more than one token.
+- `cache` fills a private L3 at the configured budget and with an 80 MiB
+  budget, then reopens it with fresh L1 and L2 to check the newest and
+  oldest entries. Use a base budget large enough for all four checkpoints.
+- `vision` requires Pillow and runs only when requested. Four different
+  synthetic JPEGs exercise two cold loads and two resident encodes with
+  a two-second idle timeout. The trial measures reload cost. Use separate
+  traffic observations to select a residency timeout.
+
+Each successful JSON line includes a digest of ordered results. Comparisons cover text,
+finish reasons, token counts, and top-five logprobs on the non-streaming
+prefill and cache probes. Failures produce a nonzero exit. These synthetic
+trials supplement the release parity checks.
 
 ### Optional client metrics
 

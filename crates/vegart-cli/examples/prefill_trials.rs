@@ -34,6 +34,14 @@ struct Profile {
     idle: usize,
     decoding: usize,
     steps: usize,
+    // Use a single fused prefill + decode turn instead of separate sweeps.
+    #[serde(default)]
+    mixed: bool,
+    // Reopen only the immediately preceding private L3, never the configured directory.
+    #[serde(default)]
+    reopen_l3: bool,
+    l3_mib: Option<u32>,
+    vision_idle_secs: Option<u64>,
     // Optional for explicit L2 probes, where parked state can mask an L2 hit.
     park: Option<bool>,
     grid: Option<usize>,
@@ -55,13 +63,29 @@ impl Profile {
             || !(1..=16).contains(&self.steps)
             || !matches!(self.grid, None | Some(1024 | 2048))
             || base.scheduler.mixed_batch_enabled
+            || (self.mixed && self.steps != 1)
         {
             return Err(VegaError::InvalidConfig(
-                "require separate sweeps, 1 <= decoding <= idle <= max_batch_tokens 1..=16 steps and a grid of 1024 or 2048"
+                "require separate base sweeps, steps=1 for mixed trials, 1 <= decoding <= idle <= max_batch_tokens 1..=16 steps and a grid of 1024 or 2048"
                     .into(),
             ));
         }
         let mut cfg = base.clone();
+        cfg.scheduler.mixed_batch_enabled = self.mixed;
+        if let Some(seconds) = self.vision_idle_secs {
+            if seconds == 0 || !cfg.pipeline.elastic_vision {
+                return Err(VegaError::InvalidConfig("need elastic vision with positive timeout".into()));
+            }
+            cfg.pipeline.vision_idle_unload_secs = seconds;
+        }
+        if self.l3_mib.is_some() || self.reopen_l3 {
+            if cfg.cache.l3_nvme_dir.is_none() || self.l3_mib == Some(0) {
+                return Err(VegaError::InvalidConfig("need L3 with a positive budget".into()));
+            }
+            if let Some(mib) = self.l3_mib {
+                cfg.cache.l3_nvme_budget_bytes = u64::from(mib) << 20;
+            }
+        }
         cfg.scheduler.prefill_chunk_budget_idle = self.idle;
         cfg.scheduler.prefill_chunk_budget_decoding = self.decoding;
         cfg.scheduler.decode_steps_per_prefill_chunk = self.steps;
@@ -128,12 +152,18 @@ async fn trials<B: StageBackend + 'static>(
     )?);
     let template = Arc::new(template);
     let mut lines = io::stdin().lock().lines();
+    let mut previous_l3 = None;
     while let Some(line) = lines.next().transpose()? {
         let profile: Profile = serde_json::from_str(&line)
             .map_err(|e| VegaError::InvalidConfig(format!("profile: {e}")))?;
         let mut cfg = profile.apply(&base)?;
-        let scratch = tempfile::tempdir()?;
         if cfg.cache.l3_nvme_dir.is_some() {
+            if !profile.reopen_l3 {
+                previous_l3 = Some(tempfile::tempdir()?);
+            }
+            let scratch = previous_l3.as_ref().ok_or_else(|| {
+                VegaError::InvalidConfig("no previous trial cache to reopen".into())
+            })?;
             cfg.cache.l3_nvme_dir = Some(scratch.path().to_owned());
         }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -226,6 +256,10 @@ mod tests {
             idle: 1024,
             decoding: 384,
             steps: 3,
+            mixed: false,
+            reopen_l3: false,
+            l3_mib: None,
+            vision_idle_secs: None,
             park: None,
             grid: None,
             mtp: None,
@@ -234,6 +268,33 @@ mod tests {
             gpu_grammar: None,
             target_only_at: None,
         }
+    }
+
+    #[test]
+    fn mixed_sweeps_and_cache_pressure_are_trial_local() {
+        let mut cfg = RuntimeConfig::default();
+        let mut p = Profile { mixed: true, steps: 1, ..profile() };
+        assert!(p.apply(&cfg).unwrap().scheduler.mixed_batch_enabled);
+        p.steps = 2;
+        assert!(p.apply(&cfg).is_err());
+        p.steps = 1;
+        cfg.cache.l3_nvme_dir = None;
+        p.reopen_l3 = true;
+        assert!(p.apply(&cfg).is_err());
+        cfg.cache.l3_nvme_dir = Some("unused".into());
+        p.l3_mib = Some(0);
+        assert!(p.apply(&cfg).is_err());
+        cfg.pipeline.elastic_vision = true;
+        p.l3_mib = Some(80);
+        p.vision_idle_secs = Some(2);
+        let trial = p.apply(&cfg).unwrap();
+        assert_eq!(trial.cache.l3_nvme_budget_bytes, 80 << 20);
+        assert_eq!(trial.pipeline.vision_idle_unload_secs, 2);
+        assert!(!cfg.scheduler.mixed_batch_enabled);
+        assert_ne!(cfg.cache.l3_nvme_budget_bytes, trial.cache.l3_nvme_budget_bytes);
+        assert_ne!(cfg.pipeline.vision_idle_unload_secs, 2);
+        p.vision_idle_secs = Some(0);
+        assert!(p.apply(&cfg).is_err());
     }
 
     #[test]
