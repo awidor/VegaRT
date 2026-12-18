@@ -237,6 +237,39 @@ to usage and time to first content. Check the timed turn and token counts.
 If no turn supports a rate, the console shows `n/a` and the JSON omits decode
 rate and inter-token latency.
 
+### Nano decode and MTP trials
+
+Set `speculative.nemo_gpu_greedy = true` to opt in to device-side token
+selection on Stage 1. This covers greedy Nano decode (`temperature=0` or
+`top_k=1`) without output probabilities, grammar, bias, token restrictions,
+penalties or an EOS override. It preserves the CPU tie break by lowest
+token ID and checks non-finite logits across the whole row. A sweep that
+also needs dense logits takes the original path. Prefill, decisions with
+logprobs and stochastic draws retain their existing sampling behavior.
+The default is off. This setting is independent of MTP depth.
+
+The `backend` section of `/v1/status` counts compact target rows
+(`nemo_greedy_rows`), their batches (`nemo_greedy_batches`) and dense
+logit bytes (`nemo_logits_d2h_bytes`). Each compact transfer uses four bytes
+per row plus a four-byte status word per batch. These counts exclude the
+draft head and other state transfers.
+
+On an isolated host, build the trial server above and use a base
+configuration with native MTP enabled and at least four slots.
+
+```bash
+python3 scripts/compare_nano_decode.py --config /path/to/nano.toml \
+  --scheduler '{"idle":2048,"decoding":256,"steps":4,"grid":1024}'
+```
+
+The [driver](scripts/compare_nano_decode.py) checks free text, code,
+concurrent top-1 and seeded stochastic outputs across a CPU reference
+and GPU-enabled profiles with zero to three draft tokens. Trial profiles
+accept `gpu_greedy` and either `mtp` (fixed depth, with backoff and grammar
+jump-forward disabled) or `cap` (production replay with the configured
+heuristics). Zero means target-only, using the same resident weights.
+Each timing includes the request's prefill and HTTP round trip.
+
 ### Prefill timing
 
 For idle pipelined text slices, take deltas of `spec.telemetry.prefill.idle_drain`
