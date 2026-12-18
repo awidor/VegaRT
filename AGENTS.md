@@ -1,5 +1,16 @@
 # Engineering Guidelines
 
+## Git workflow
+
+Before editing, update the current working branch from its matching branch on
+`origin` with `git pull --ff-only`. After making changes, review and test them,
+stage only the files or hunks belonging to the task, and commit on the working
+branch. Run `git fetch origin` and account for any incoming changes before
+pushing to the matching branch on `origin`. After the push, run
+`git pull --ff-only` again and verify that the local and remote tips match.
+Investigate failed fast-forwards and preserve unrelated work. Never force-push
+or discard changes to resolve divergence.
+
 ## Output Quality & Parity Gate
 
 Output quality outranks speed and VRAM savings. Any change that can affect prompts, tokens, logits, sampling, or cache state (kernels, runtime/scheduler, cache tiers, loaders/quantization, sampling, chat templates, tokenization, grammar constraints, API sampling defaults) must pass parity before shipping. UI, status/metrics/health, docs, tooling, and test-only changes only need lint, tests, and a smoke check.
