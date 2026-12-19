@@ -18,9 +18,11 @@ pipeline runs 21 steps on GPU 0 and 19 on GPU 1. Stage 1 also loads the
 embedding when drafting is enabled. The stages share one logical block
 pool and store their own local KV and index data for each token.
 
-The pack stays mapped read-only. Each stage copies its weights through one
-64 MiB pinned host buffer, waiting for the stream before reuse. These buffers
-are released after startup. The elastic vision tower pairs GPU 0 scratch
+The pack stays mapped read-only. Each stage alternates between two 1 MiB
+pinned host buffers. While the GPU reads one buffer, the CPU fills the
+other. A stream event protects both the source and destination until the
+copy completes. The buffers are released after each section upload.
+The elastic vision tower pairs GPU 0 scratch
 with one 128 MiB pinned host buffer. Each layer is copied into that buffer
 while the preceding kernels can run, then uploaded on the compute stream.
 The upload completes before the next CPU overwrite. Both allocations are

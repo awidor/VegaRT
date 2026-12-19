@@ -325,23 +325,42 @@ impl<T: PodZeroable> PinnedBuf<T> {
 
 #[cfg(any(test, feature = "hip"))]
 impl PinnedBuf<u8> {
-    /// Copy a read-only mapping through bounded, writable host memory. The sink
-    /// must finish using each slice before the same allocation is filled again.
-    pub(crate) fn stage_chunks(
-        &mut self,
+    /// Fill the next pinned buffer while the stream consumes the previous one.
+    /// The transfer owns both endpoints until its completion event fires.
+    pub(crate) fn stage_chunks<T>(
+        stream: &crate::HipStream,
         src: &[u8],
-        mut send: impl FnMut(usize, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        let capacity = self.len();
+        capacity: usize,
+        mut target: T,
+        mut send: impl FnMut(&T, usize, &[u8]) -> Result<()>,
+    ) -> Result<T> {
         if capacity == 0 {
             return Err(VegaError::InvalidLayout("empty staging buffer".into()));
         }
-        for (i, chunk) in src.chunks(capacity).enumerate() {
-            let staged = &mut self.as_mut_slice()[..chunk.len()];
-            staged.copy_from_slice(chunk);
-            send(i * capacity, staged)?;
+        let mut chunks = src.chunks(capacity);
+        let Some(first) = chunks.next() else {
+            return Ok(target);
+        };
+        let mut current = Self::alloc_zeroed(first.len())?;
+        let mut spare = Self::alloc_zeroed(first.len())?;
+        current.as_mut_slice().copy_from_slice(first);
+        let mut offset = 0;
+        let mut len = first.len();
+        loop {
+            let flight = crate::InFlightTransfer::submit_on_stream(
+                (target, current),
+                stream,
+                |(dst, buf), _| send(dst, offset, &buf.as_slice()[..len]),
+            )?;
+            let Some(next) = chunks.next() else {
+                return Ok(flight.wait()?.0);
+            };
+            spare.as_mut_slice()[..next.len()].copy_from_slice(next);
+            offset += len;
+            len = next.len();
+            current = spare;
+            (target, spare) = flight.wait()?;
         }
-        Ok(())
     }
 }
 
@@ -376,29 +395,33 @@ mod tests {
     }
 
     #[test]
-    fn staging_reuses_pinned_memory_without_sending_stale_bytes() {
-        let mut buf = PinnedBuf::alloc_zeroed(4).unwrap();
-        let base = buf.as_ptr();
-        for len in [0, 1, 4, 8, 11, 2] {
+    fn staging_alternates_pinned_buffers_without_sending_stale_bytes() {
+        let stream = crate::HipStream::new(StageId::Stage0, crate::StreamKind::Compute).unwrap();
+        for len in [0, 1, 4, 8, 11, 16, 21, 2] {
             let src: Vec<u8> = (0..len).collect();
             let mut out = Vec::new();
-            buf.stage_chunks(&src, |offset, bytes| {
+            let mut buffers = [None; 2];
+            let result = PinnedBuf::stage_chunks(&stream, &src, 4, len, |target, offset, bytes| {
+                assert_eq!(*target, len);
                 assert_eq!(offset, out.len());
-                assert_eq!(bytes.as_ptr(), base);
+                let slot = offset / 4 % 2;
+                assert_ne!(buffers[1 - slot], Some(bytes.as_ptr()));
+                assert_eq!(*buffers[slot].get_or_insert(bytes.as_ptr()), bytes.as_ptr());
                 assert_eq!(bytes.len(), (src.len() - offset).min(4));
                 out.extend_from_slice(bytes);
                 Ok(())
             })
             .unwrap();
+            assert_eq!(result, len);
             assert_eq!(out, src);
         }
     }
 
     #[test]
     fn staging_stops_on_transfer_failure_or_invalid_capacity() {
-        let mut buf = PinnedBuf::alloc_zeroed(4).unwrap();
+        let stream = crate::HipStream::new(StageId::Stage0, crate::StreamKind::Compute).unwrap();
         let mut offsets = Vec::new();
-        let result = buf.stage_chunks(&[0; 12], |off, _| {
+        let result = PinnedBuf::stage_chunks(&stream, &[0; 12], 4, (), |_, off, _| {
             offsets.push(off);
             if off == 4 {
                 return Err(VegaError::Internal("transfer failed".into()));
@@ -407,8 +430,7 @@ mod tests {
         });
         assert!(matches!(result, Err(VegaError::Internal(_))));
         assert_eq!(offsets, [0, 4]);
-        let mut empty = PinnedBuf::alloc_zeroed(0).unwrap();
-        assert!(empty.stage_chunks(&[0], |_, _| unreachable!()).is_err());
+        assert!(PinnedBuf::stage_chunks(&stream, &[0], 0, (), |_, _, _| unreachable!()).is_err());
     }
 
     #[test]

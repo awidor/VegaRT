@@ -267,6 +267,27 @@ pub(super) fn both<T: Send>(
     })
 }
 
+// The pack is mapped read-only. Only the two alternating host buffers are
+// pinned, and each upload owns the device allocation until its fence fires.
+fn upload_weights(stream: &HipStream, data: &[u8]) -> Result<DeviceBuf<u8>> {
+    let mut dst = DeviceBuf::<u8>::alloc_uninit(stream.stage(), data.len())?;
+    let base = dst.as_mut_device_ptr();
+    PinnedBuf::stage_chunks(stream, data, 1 << 20, dst, |_, offset, bytes| {
+        // SAFETY: Each slice is a disjoint range of data.len() bytes. The
+        // transfer guard retains both allocations on this stream, including
+        // on a failed submission or a failed completion fence.
+        check_status("nemo_upload_weights", unsafe {
+            ffi::vegart_memcpy_async(
+                base.add(offset).cast(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                ffi::VEGA_MEMCPY_H2D,
+                stream.raw(),
+            )
+        })
+    })
+}
+
 pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
     let path = cfg
         .model
@@ -299,25 +320,15 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
         let i = id.index();
         let stream = HipStream::new(id, StreamKind::Compute)?;
         let alloc = |len| DeviceBuf::alloc_uninit(id, len);
-        // Never ask the driver to pin pages of the read-only pack. Each
-        // upload worker owns one host buffer; put fences it before reuse.
-        let mut staging = PinnedBuf::alloc_zeroed(64 << 20)?;
-        let mut upload = |offset: usize, len: usize| -> Result<DeviceBuf<u8>> {
-            let mut buf = alloc(len)?;
-            staging.stage_chunks(&data[offset..offset + len], |off, bytes| {
-                buf.put(&stream, off, bytes)
-            })?;
-            Ok(buf)
-        };
         // Keep the seed lookup local to the MTP head. No S0 round trip is
         // needed between draft steps; the on-disk embedding is still shared.
         let embedding = if i == 0 || cfg.speculative.enabled {
-            Some(upload(4096, sizes[0])?)
+            Some(upload_weights(&stream, &data[4096..4096 + sizes[0]])?)
         } else {
             None
         };
         let start = 4096 + sizes[..=i].iter().sum::<usize>();
-        let weights = upload(start, sizes[i + 1])?;
+        let weights = upload_weights(&stream, &data[start..start + sizes[i + 1]])?;
         tracing::info!(stage = i, bytes = sizes[i + 1], "NemoChonk stage uploaded");
         Ok(Stage {
             timer: Timer::new(cfg.pipeline.nemo_timings),
@@ -729,6 +740,23 @@ impl Greedy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_weight_upload_round_trips_partial_and_full_chunks() -> Result<()> {
+        let data: Vec<u8> = (0..(5 << 20) + 71)
+            .map(|i| (i * 43 + i / 37 + i / (1 << 20)) as u8)
+            .collect();
+        for id in [StageId::Stage0, StageId::Stage1] {
+            let stream = HipStream::new(id, StreamKind::Compute)?;
+            for len in [17, 1 << 20, 2 << 20, data.len()] {
+                let buf = upload_weights(&stream, &data[..len])?;
+                let mut actual = vec![0_u8; len];
+                buf.get(&stream, 0, &mut actual)?;
+                assert!(actual == data[..len], "weight mismatch on {id:?} for {len} bytes");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn nano_link_wraps_both_slots_without_byte_changes() -> Result<()> {
