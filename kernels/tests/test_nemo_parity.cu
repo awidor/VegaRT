@@ -173,13 +173,14 @@ void projection_tiles() {
         }
     }
 }
-void paired_experts() {
-    constexpr int n = 17, count = n * 10, rows = 32, cols = 768;
+template<bool up> void paired_experts() {
+    constexpr int n = 17, count = n * 10, rows = 32, cols = up ? 768 : 4096;
+    constexpr int elements = (up ? n : count) * cols;
     Array<uint8_t> w(512 * rows * cols / 32 * 17);
-    Array<float> x(n * cols), ref(count * rows), out(count * rows), temp(n * cols);
+    Array<float> x(elements), ref(count * rows), out(count * rows), temp(elements);
     Array<int> ids(count), size(1);
     Array<Pair> pairs(count);
-    for (int i = 0; i < n * cols; ++i)
+    for (int i = 0; i < elements; ++i)
         x.host[i] = float((i * 23) % 997 - 498) * .001f;
     for (int i = 0; i < count; ++i)
         ids.host[i] = 511 - (i * 7) % 31;
@@ -191,14 +192,15 @@ void paired_experts() {
     x.push();
     ids.push();
     Matrix weights{w.gpu, rows, cols, Mx};
-    experts(nullptr, count, ref.gpu, weights, x.gpu, temp.gpu, ids.gpu, nullptr, nullptr, true);
+    experts(nullptr, count, ref.gpu, weights, x.gpu, temp.gpu, ids.gpu, nullptr, nullptr, up);
     group_routes<2><<<1, 256>>>(pairs.gpu, size.gpu, ids.gpu, count);
-    experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, true);
+    experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, up);
     ref.pull();
     out.pull();
     require(out.host == ref.host, "odd expert groups or rank scatter changed activations");
     group_routes<4><<<1, 256>>>(pairs.gpu, size.gpu, ids.gpu, count);
-    experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, true, true);
+    check(hipMemset(out.gpu, 0xff, count * rows * sizeof(float)));
+    experts(nullptr, count, out.gpu, weights, x.gpu, temp.gpu, ids.gpu, pairs.gpu, size.gpu, up, true);
     out.pull();
     require(out.host == ref.host, "quad rank scatter changed activations");
 }
@@ -355,7 +357,8 @@ int main() {
     expert();
     rms_rounding();
     projection_tiles();
-    paired_experts();
+    paired_experts<true>();
+    paired_experts<false>();
     nano_draws();
     draft_reduction();
     recurrence_and_rollback();

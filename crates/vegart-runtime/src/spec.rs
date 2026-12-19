@@ -883,12 +883,9 @@ impl SpecController {
             return Ok(StepDecodeOutcome::default());
         }
 
-        // Nano runs two speculative groups serially. Under concurrent load
-        // allow a single combined target sweep, then resume MTP immediately
-        // as the number of active decoders drops. Grammar fast-forward stays on.
-        let target_batch = self.cfg.enabled
-            && backend.supports_nano_decode_policy()
-            && target_only_batch(self.cfg.nemo_target_only_at, decoding_indices.len());
+        // The same decoder-count policy applies with and without prefill.
+        // Grammar fast-forward stays available while MTP is paused.
+        let target_batch = self.pause_nano_mtp(backend, decoding_indices.len());
         if target_batch {
             self.stats.nano_target_only_steps += 1;
             self.stats.batch_steps += 1;
@@ -1826,6 +1823,11 @@ impl SpecController {
         }
     }
 
+    fn pause_nano_mtp(&self, backend: &dyn StageBackend, decoders: usize) -> bool {
+        self.cfg.enabled && backend.supports_nano_decode_policy()
+            && target_only_batch(self.cfg.nemo_target_only_at, decoders)
+    }
+
     /// Prepare (reserve 1-token seed rows first, then speculative/FF rows trimmed to
     /// `max_decode_tokens`) all active `Decoding` sequences for piggybacking inside a single
     /// Sarathi `VEGA_BATCH_MIXED` sweep.
@@ -1850,18 +1852,14 @@ impl SpecController {
         }
 
         let n = decoding_indices.len();
+        let target_batch = self.pause_nano_mtp(backend, n);
         let max_draft = if !self.cfg.enabled {
             0
         } else if n == 1 {
             self.solo_window_len
                 .min(active[decoding_indices[0]].remaining_generation_budget().saturating_sub(1))
         } else {
-            let target_k = match n {
-                2 => 3,
-                3 | 4 => 1,
-                _ => 0,
-            };
-            self.cfg.batch_draft_tokens_per_slot.min(target_k)
+            mixed_draft_limit(n, self.cfg.batch_draft_tokens_per_slot, target_batch)
         };
 
         self.set_mode(ExecMode::MixedBatch {
@@ -1878,6 +1876,9 @@ impl SpecController {
             n == 1,
             max_decode_tokens,
         )?;
+        if target_batch && !prep.is_empty() {
+            self.stats.nano_target_only_steps += 1;
+        }
         Ok(Some(prep))
     }
 
@@ -1937,10 +1938,15 @@ impl SpecController {
                 latency_samples: Vec::new(),
             });
         }
-        let result = if self.cfg.nemo_batch_mode == 2 && backend.supports_nano_decode_policy()
+        let result = if backend.supports_nano_decode_policy()
             && prepared.is_speculative && prepared.inputs.len() >= 2
             && prepared.drafted_per_seq.iter().any(|d| !d.is_empty())
             && !target_only_batch(self.cfg.nemo_target_only_at, prepared.inputs.len())
+            && nano_overlap(
+                self.cfg.nemo_batch_mode,
+                prepared.inputs.len(),
+                prepared.runnable_indices.iter().map(|&i| active[i].spec_acceptance_ema),
+            )
         {
             backend.execute_decode_pipeline(&prepared.inputs)
         } else {
@@ -3083,6 +3089,30 @@ fn target_only_batch(threshold: usize, active_decoders: usize) -> bool {
     threshold >= 2 && active_decoders >= threshold
 }
 
+// Two decoders share a single verification sweep. With three, overlap
+// only while all participants clear Nano's high-acceptance threshold.
+// Keep mode 2 behavior for larger groups if the cutoff is disabled.
+fn nano_overlap(mode: u8, width: usize, mut acceptance: impl Iterator<Item = f64>) -> bool {
+    match (mode, width) {
+        (_, 0 | 1) => false,
+        (3, 2) => false,
+        (3, 3) => acceptance.all(|rate| rate >= crate::sequence::NANO_HIGH_ACCEPTANCE),
+        (2 | 3, _) => true,
+        _ => false,
+    }
+}
+
+fn mixed_draft_limit(decoders: usize, cap: usize, paused: bool) -> usize {
+    if paused {
+        return 0;
+    }
+    cap.min(match decoders {
+        2 => 3,
+        3 | 4 => 1,
+        _ => 0,
+    })
+}
+
 fn plain_device_row(params: &SamplingParams) -> bool {
     !params.logprobs
         && params.top_logprobs == 0
@@ -3388,6 +3418,26 @@ mod tests {
         assert_eq!(flags, [false, false, true, true, false, false]);
         assert!(!target_only_batch(0, 8));
         assert!(!target_only_batch(1, 1));
+    }
+
+    #[test]
+    fn nano_auto_selects_verification_without_changing_fixed_modes() {
+        let overlap = |mode, values: &[f64]| nano_overlap(mode, values.len(), values.iter().copied());
+        assert!(!overlap(3, &[1.0, 1.0]));
+        assert!(overlap(3, &[0.65, 0.9, 0.8]));
+        assert!(!overlap(3, &[0.95, 0.64, 0.95]));
+        assert!(overlap(2, &[0.2, 0.1]));
+        assert!(!overlap(1, &[1.0, 1.0, 1.0]));
+        assert!(!overlap(0, &[1.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn mixed_sweeps_pause_and_resume_without_counting_prefill() {
+        let limits = [2, 3, 4, 8, 3, 2].map(|n| mixed_draft_limit(n, 3, target_only_batch(4, n)));
+        assert_eq!(limits, [3, 1, 0, 0, 1, 3]);
+        assert_eq!(mixed_draft_limit(4, 3, false), 1);
+        assert_eq!(mixed_draft_limit(2, 1, false), 1);
+        assert_eq!(mixed_draft_limit(2, 3, target_only_batch(2, 2)), 0);
     }
 
     #[test]

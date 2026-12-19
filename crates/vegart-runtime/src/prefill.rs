@@ -197,10 +197,23 @@ impl CoalescedPrefillPlanner {
                 && seq.image_spans_meta.is_empty()
         };
         let mut dense_batch = false;
+        let short_first = self.cfg.short_prefill_first
+            && self.cfg.srpf_prefill_enabled
+            && !idle
+            && !self.cfg.mixed_batch_enabled
+            && self.shared_sweep_cap.is_none();
 
         for (pos, &(idx, rem_prompt, _, _)) in all_candidates.iter().enumerate() {
             if remaining_budget == 0 || slices.len() >= max_prompts {
                 break;
+            }
+            // Return a block or less of final logits promptly. An unfinished
+            // neighbour would hold those logits until its entire chunk ran.
+            // The ordinary skip counter promotes it on the next sweep.
+            if short_first && all_complete && !slices.is_empty()
+                && total_tokens <= blk_toks && rem_prompt > remaining_budget
+            {
+                continue;
             }
             // Joining a non-empty sweep under a cap: the whole remaining prompt must fit, every
             // slice must complete its prompt, and the total must stay within the cap; otherwise
@@ -444,6 +457,33 @@ mod tests {
         seq.slot_id = Some(SlotId::new(slot));
         seq.phase = SequencePhase::Prefilling;
         seq
+    }
+
+    #[test]
+    fn short_first_coalesces_completions_then_serves_the_skipped_long_prompt() {
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        let mut cache = HiCache::new(HiCacheConfig {
+            l1_block_capacity: 128,
+            ..HiCacheConfig::default()
+        }).unwrap();
+        let planner = CoalescedPrefillPlanner::new(SchedulerConfig {
+            short_prefill_first: true,
+            ..SchedulerConfig::default()
+        }, None);
+        let mut decoder = mk_prefill_seq(4, 3, 10);
+        decoder.phase = SequencePhase::Decoding;
+        let mut active = vec![mk_prefill_seq(1, 0, 2048), mk_prefill_seq(2, 1, 20),
+                              mk_prefill_seq(3, 2, 24), decoder];
+        let plan = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 128)
+            .unwrap().unwrap();
+        assert_eq!(plan.seq_indices, [1, 2]);
+        assert_eq!(plan.total_tokens, 44);
+        assert_eq!(active[0].prefill_skips, 1);
+        assert!(plan.slices.iter().all(|s| s.compute_final_logits));
+        let next = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 128)
+            .unwrap().unwrap();
+        assert_eq!(next.seq_indices[0], 0);
+        assert_eq!(active[0].prefill_skips, 0);
     }
 
     #[test]

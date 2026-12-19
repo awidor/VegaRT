@@ -744,6 +744,9 @@ pub struct BackendStats {
     pub nemo_pipelined_pairs: u64,
     #[serde(default)]
     pub nemo_graph_captures: u64,
+    /// Cumulative host recording and instantiation time across both stages.
+    #[serde(default)]
+    pub nemo_graph_capture_us: u64,
     #[serde(default)]
     pub nemo_graph_replays: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -451,6 +451,8 @@ impl Sequence {
     }
 }
 
+pub(crate) const NANO_HIGH_ACCEPTANCE: f64 = 0.65;
+
 /// Keep time samples local to one request and one decode width. A cheap
 /// target probe establishes a baseline. Periodic probes can resume drafting
 /// even after a long, unpredictable passage. Grammar jumps bypass this.
@@ -480,7 +482,7 @@ impl NanoFeedback {
             self.skip -= 1;
             return 0;
         }
-        if acceptance < 0.32 || (self.draft > self.direct * 1.10 && acceptance < 0.65) {
+        if acceptance < 0.32 || (self.draft > self.direct * 1.10 && acceptance < NANO_HIGH_ACCEPTANCE) {
             self.skip = 5;
             return cap.min(1);
         }

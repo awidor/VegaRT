@@ -952,6 +952,7 @@ impl StageBackend for NemoBackend {
         }
         for stage in &state.stages {
             stats.nemo_graph_captures += stage.graphs.captures();
+            stats.nemo_graph_capture_us += stage.graphs.capture_us();
             stats.nemo_graph_replays += stage.graphs.hits();
         }
         stats

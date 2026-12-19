@@ -264,8 +264,9 @@ row occupies 32 KiB. Monitor `nemo_grammar_rows` and `nemo_grammar_h2d_bytes`
 in the backend counters. Dense fallback remains available for mixed sweeps.
 
 Set `speculative.nemo_target_only_at = 4` to skip drafts during Nano sweeps
-with at least four active decoders. Smaller batches immediately resume the
-usual draft policy. Zero disables this switch. The spec counter
+with at least four active decoders, including combined prefill/decode
+sweeps. Only decoders count. Verified grammar jumps remain available.
+Smaller batches immediately resume the usual draft policy. Zero disables this switch. The spec counter
 `nano_target_only_steps` tracks these sweeps. Both options default to off.
 Compare alternating profiles and check identical outputs on an isolated
 host with `python3 scripts/compare_nano_policy.py --config /path/to/nano.toml`
@@ -282,8 +283,8 @@ unchanged.
 | --- | --- | --- |
 | `speculative` | `nemo_adaptive_mtp` | Measure direct and speculative wall time per committed token within each request and decode group size. Select zero to three drafts using these measurements and acceptance history. Periodically probe for recovery. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
-| `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. The target-only cutoff still takes precedence. |
-| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. Each result scatters to the original rank. |
+| `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
+| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight wave64 rows per block. Each result scatters to the original rank. |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
 | `pipeline` | `nemo_decode_graphs` | Cache up to twelve single-sequence target graphs per stage, after three warmup launches for each shape. Direct dispatch remains available for sparse attention, images, draft passes and other shapes. |
 
@@ -296,7 +297,9 @@ allowlists, EOS overrides and stochastic grammars stay on the CPU.
 The initial prefill distribution is unchanged. On `/v1/status`, inspect
 `backend.nemo_sample_rows` (compact rows in stochastic batches, including
 greedy neighbours), `nemo_sample_fallbacks` (windows), `nemo_pipelined_pairs`,
-`nemo_graph_captures` and `nemo_graph_replays`. The separate
+`nemo_graph_captures` and `nemo_graph_replays`. The latter counts cache hits,
+excluding the initial launch. `nemo_graph_capture_us` sums host time spent
+recording and instantiating graphs across stages, excluding launch. The separate
 `vision.encoding` gauge counts queued or executing image encodes, including
 work before slot admission.
 
@@ -307,6 +310,49 @@ The [driver](scripts/compare_nano_engine.py) records ordered digests with
 the old binary, then reverses the order of the new binary's profiles each
 round. Add `--large` for the 1280×720 probe. Compare wall time and transfer
 counters against the off arm and check the independent reference digest.
+
+### Nano inference trials
+
+Use the isolated eight-slot trial server, a private NVMe temporary directory
+and the HIP test targets. The optional probe locates both board power sensors.
+
+```bash
+python3 scripts/compare_nano_inference.py --config /path/to/nano.toml \
+  --suite pipeline auto scheduler short graphs --rounds 2 --probe kernels/build/bench_nemo_hardware
+python3 kernels/scripts/audit_zero_spill.py kernels/build/CMakeFiles/bench_nemo_prefill.dir/tests/bench_nemo_prefill.cu.o
+kernels/build/bench_nemo_prefill
+```
+
+The [driver](scripts/compare_nano_inference.py) alternates profile order,
+checks concurrent output and compares ordered digests. Pipeline trials use
+greedy, seeded, mixed and predictable streams at widths two and three.
+`pipeline` compares modes 2 and 1. `auto` compares modes 2 and 3. Mode 3
+combines pairs and overlaps triples only when every participating sequence
+has a moving acceptance rate of at least 65%. It leaves larger groups in
+mode 2 if drafting is allowed. Target-only work stays combined.
+Scheduler trials vary short request arrival time beside a long input and
+three or four running streams. Energy includes the cold and warm prompt,
+while group latency excludes the warm replay. Graph trials cover sustained
+decode below the sparse threshold, a crossing of position 2,048 and a
+prompt above it. KV caches start empty per profile. Graphs persist in the
+loaded backend, so inspect capture and reuse deltas per request.
+
+With `scheduler.short_prefill_first = true` and separate SRPF sweeps, a
+batch of completed prompts totaling at most one block can return while
+decoders are active, before appending a long partial prompt. Skipped
+prompts receive the existing age boost. Idle, FIFO, capped and combined
+sweeps keep their normal budgets. The option defaults to false.
+
+The [kernel benchmark](kernels/tests/bench_nemo_prefill.cu) verifies finite,
+bit-identical outputs before timing each set of synthetic shapes. Each
+`PREFILL` row reports operation, rows, active experts or context end
+(zero for Q8), arm, round and microseconds per launch or sequence.
+Arm zero is the reference. Q8 uses 8/4/12 tokens per tile. MXFP4 up uses
+128/64/256 threads and down uses 256/64/128/512/1024. Attention compares
+8/4/2 heads per reduction, fused softmax with LDS, eight heads per logits
+wave and shared queries. Logits and sparse index timings include clearing
+unused output positions. Each timing uses ten repetitions in four
+alternating rounds. Timings cover only the measured components.
 
 ### Native GPU diagnostics and overlap
 

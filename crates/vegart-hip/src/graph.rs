@@ -238,6 +238,7 @@ pub struct GraphCache {
     graphs: HashMap<GraphKey, MonolithicStageGraph>,
     hits: u64,
     captures: u64,
+    capture_us: u64,
     split_captures: u64,
     head_nodes: u32,
 }
@@ -260,6 +261,7 @@ impl GraphCache {
             graphs: HashMap::new(),
             hits: 0,
             captures: 0,
+            capture_us: 0,
             split_captures: 0,
             head_nodes,
         }
@@ -290,8 +292,10 @@ impl GraphCache {
             self.hits += 1;
             return g.replay(stream);
         }
-        self.captures += 1;
+        let started = std::time::Instant::now();
         let mut graph = MonolithicStageGraph::capture(key, stream, self.head_nodes, record_fn)?;
+        self.capture_us += started.elapsed().as_micros() as u64;
+        self.captures += 1;
         if graph.is_split() {
             self.split_captures += 1;
         }
@@ -313,6 +317,11 @@ impl GraphCache {
     #[inline]
     pub fn captures(&self) -> u64 {
         self.captures
+    }
+
+    /// Host time for successful recording and instantiation, excluding first launch.
+    pub fn capture_us(&self) -> u64 {
+        self.capture_us
     }
 
     /// Captures instantiated as head + tail.
@@ -357,6 +366,9 @@ mod tests {
         assert_ne!(key, key_slot1);
         assert!(cache.replay_or_capture(key, &s1, |_| Ok(())).is_err());
 
+        assert_eq!(cache.capture_us(), 0);
+        assert!(cache.replay_or_capture(key, &s0, |_| Err(VegaError::Internal("test".into()))).is_err());
+        assert_eq!(cache.captures(), 0);
         let mut called = 0u32;
         cache
             .replay_or_capture(key, &s0, |_| {
@@ -364,6 +376,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let capture_us = cache.capture_us();
         cache
             .replay_or_capture(key, &s0, |_| {
                 called += 1;
@@ -371,6 +384,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(called, 1);
+        assert_eq!(cache.capture_us(), capture_us);
         assert_eq!(cache.captures(), 1);
         assert_eq!(cache.hits(), 1);
     }

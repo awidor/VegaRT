@@ -119,46 +119,48 @@ def decode(url, before, profile, n, kind, tokens, seed):
     return result, report
 
 
-def overlap_trial(url, before, profile, words, tokens, seed):
+def overlap_trial(url, before, profile, words, tokens, seed, *, delay_ms=80, decoders=3):
     model = before["model_id"]
-    streams = workloads(model, 3, "blend", tokens, seed)
+    streams = workloads(model, decoders, "blend", tokens, seed)
     cold = body(model, "Read this list:" + " green" * words + "\nReply only with the number 713.", 8)
     short = body(model, "What is 4 plus 5? Answer with the number alone.", 6)
-    with ThreadPoolExecutor(4) as pool:
+    with ThreadPoolExecutor(decoders + 1) as pool:
         pending = stream_group(pool, url, streams)
         deadline = time.monotonic() + 8
         while True:
             st = status(url)
-            if st["active_sequences"] == 3 and st["total_tokens_generated"] >= 12:
+            if st["active_sequences"] == decoders and st["total_tokens_generated"] >= 4 * decoders:
                 break
             if time.monotonic() >= deadline or any(f.done() for f in pending):
                 raise AssertionError("missing leading streams")
             time.sleep(.005)
         begin = time.perf_counter()
         prompt = pool.submit(complete, url, cold)
-        time.sleep(.080)
+        time.sleep(delay_ms / 1000)
         if prompt.done():
             raise AssertionError("missing cold prefill")
         small = http_stream_chat(url, short, 30)
         answer, usage = prompt.result()
-        decoders = [f.result() for f in pending]
+        replies = [f.result() for f in pending]
         wall = (time.perf_counter() - begin) * 1000
-    outputs, _ = check_streams(decoders, tokens)
-    if any(not s["t_first"] < begin < s["chunk_times"][-1] for s in decoders):
+    outputs, _ = check_streams(replies, tokens)
+    if any(not s["t_first"] < begin < s["chunk_times"][-1] for s in replies):
         raise AssertionError("missing stream/prefill overlap")
     if usage["tokens"] < 2048 or usage["cached"] or small["content"].strip() != "9":
         raise AssertionError("unexpected short answer or cold prompt")
-    report = metrics(before, check_cache(url, before, 5))
+    report = metrics(before, check_cache(url, before, decoders + 2))
+    if decoders >= 4 and not report["nano_target_only_steps"]:
+        raise AssertionError("MTP pause missing")
     if bool(report["mixed_batch_sweeps"]) != profile.get("mixed", False):
         raise AssertionError("unexpected mixed sweep path")
     warm, hit = complete(url, cold)
-    check_cache(url, before, 6)
+    check_cache(url, before, decoders + 3)
     if answer != warm or hit["cached"] < usage["tokens"] - 16:
         raise AssertionError("warm prefix lost or top-five logprobs changed")
-    gaps = [1000 * (b - a) for s in decoders for a, b in zip(s["chunk_times"], s["chunk_times"][1:])
+    gaps = [1000 * (b - a) for s in replies for a, b in zip(s["chunk_times"], s["chunk_times"][1:])
             if b > begin]
     report.update(wall_ms=round(wall, 2), short_ms=round(small["ttft_ms"], 2),
-                  longest_gap_ms=round(max(gaps), 2), stream_ms=round(max(s["total_ms"] for s in decoders), 2),
+                  longest_gap_ms=round(max(gaps), 2), stream_ms=round(max(s["total_ms"] for s in replies), 2),
                   cold=usage, warm=hit)
     return [outputs, signature(small), answer], report
 

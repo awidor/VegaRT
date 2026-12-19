@@ -37,6 +37,7 @@ struct Profile {
     // Use a single fused prefill + decode turn instead of separate sweeps.
     #[serde(default)]
     mixed: bool,
+    short_prefill_first: Option<bool>,
     // Reopen only the immediately preceding private L3, never the configured directory.
     #[serde(default)]
     reopen_l3: bool,
@@ -82,6 +83,9 @@ impl Profile {
         }
         let mut cfg = base.clone();
         cfg.scheduler.mixed_batch_enabled = self.mixed;
+        if let Some(first) = self.short_prefill_first {
+            cfg.scheduler.short_prefill_first = first;
+        }
         if let Some(seconds) = self.vision_idle_secs {
             if seconds == 0 || !cfg.pipeline.elastic_vision {
                 return Err(VegaError::InvalidConfig("need elastic vision with positive timeout".into()));
@@ -300,6 +304,7 @@ mod tests {
             decoding: 384,
             steps: 3,
             mixed: false,
+            short_prefill_first: None,
             reopen_l3: false,
             l3_mib: None,
             vision_idle_secs: None,
@@ -321,6 +326,18 @@ mod tests {
             async_link: None,
             gpu_sampling: None,
         }
+    }
+
+    #[test]
+    fn auto_verification_and_short_prefill_are_trial_local() {
+        let cfg = RuntimeConfig::default();
+        let mut p = Profile { batch_mode: Some(3), short_prefill_first: Some(true), ..profile() };
+        let trial = p.apply(&cfg).unwrap();
+        assert_eq!(trial.speculative.nemo_batch_mode, 3);
+        assert!(trial.scheduler.short_prefill_first);
+        assert!(!cfg.scheduler.short_prefill_first);
+        p.batch_mode = Some(4);
+        assert!(p.apply(&cfg).is_err());
     }
 
     #[test]

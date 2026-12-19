@@ -167,6 +167,9 @@ pub struct SchedulerConfig {
     /// Enable fair-share / shortest-remaining-prefill-first (SRPF) prefill slicing independently
     /// of `mixed_batch_enabled`. When `false`, coalesced prefill uses FIFO greedy filling.
     pub srpf_prefill_enabled: bool,
+    /// During separate prefill/decode, return a short, complete SRPF batch
+    /// before appending a partial long prompt. Skipped prompts age normally.
+    pub short_prefill_first: bool,
     /// Minimum prefill tokens guaranteed in a mixed sweep when `decode_tokens >= budget` (subject
     /// to `max_batch_tokens`) so prefilling requests never starve under heavy decode concurrency.
     pub min_mixed_prefill_tokens: usize,
@@ -220,7 +223,8 @@ pub struct SpeculativeConfig {
     pub nemo_target_only_at: usize,
     /// Per-request MTP cost and acceptance feedback on the native Nano path.
     pub nemo_adaptive_mtp: bool,
-    /// Native Nano speculative groups: 0 serial, 1 combined, 2 PP overlap.
+    /// Native Nano speculative groups: 0 serial, 1 combined, 2 PP overlap,
+    /// 3 select combined or overlapping verification from width and acceptance.
     pub nemo_batch_mode: u8,
     /// Stage 1 top-k/min-p sampling using the sequence's own random stream.
     pub nemo_gpu_sampling: bool,
@@ -503,6 +507,7 @@ impl Default for SchedulerConfig {
             max_batch_tokens: 2048,
             mixed_batch_enabled: false,
             srpf_prefill_enabled: true,
+            short_prefill_first: false,
             min_mixed_prefill_tokens: 16,
             l2_preemption_enabled: true,
             slo_target_mixed_step_ms: None,
@@ -677,8 +682,8 @@ impl RuntimeConfig {
                 "Nano parallel vision requires native elastic vision and a 0..=60 CU mask".into(),
             ));
         }
-        if self.speculative.nemo_batch_mode > 2 {
-            return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1 or 2".into()));
+        if self.speculative.nemo_batch_mode > 3 {
+            return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1, 2 or 3".into()));
         }
         let threshold = self.speculative.nemo_target_only_at;
         if threshold != 0 && !(2..=usize::from(self.pipeline.max_active_slots)).contains(&threshold) {

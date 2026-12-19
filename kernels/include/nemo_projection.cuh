@@ -401,8 +401,10 @@ inline void experts(Stream s, int count, float *out, Matrix w, const float *x, f
             expert_tile<true, true, 128, 4>
                 <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
         else
-            expert_tile<false, true, 256, 4>
-                <<<dim3(w.rows / 4, jobs), 256, 0, s>>>(out, w, a, ids, pairs, size, activate);
+            // Eight independent wave64 rows per block. Keep each row's two
+            // FMAs, wave reduction and rank destination unchanged.
+            expert_tile<false, true, 512, 4>
+                <<<dim3(w.rows / 8, jobs), 512, 0, s>>>(out, w, a, ids, pairs, size, activate);
     } else if (pairs) {
         int jobs = std::min(count, (count + 512) / 2);
         if (up)
