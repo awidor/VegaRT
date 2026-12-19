@@ -137,6 +137,7 @@ impl Batch {
 struct Inner {
     // Drop copy streams before the stage buffers they reference.
     link: Option<link::Link>,
+    link_min_rows: usize,
     stages: [Stage; 2],
     bounce: PinnedBuf<f32>,
     greedy: device::Greedy,
@@ -152,8 +153,11 @@ impl Inner {
 
     fn handoff(&mut self, b: &Batch) -> Result<()> {
         let [a, z] = &mut self.stages;
-        if let Some(link) = self.link.as_mut() {
+        // Both paths order reuse on the stage streams. In particular a
+        // direct copy following a buffered upload waits on the same stream.
+        if let Some(link) = self.link.as_mut().filter(|_| b.rows >= self.link_min_rows) {
             link.transfer(a, z, b)?;
+            self.stats.nemo_buffered_transfers += 1;
         } else {
             z.upload(b)?;
             let link = &mut self.bounce.as_mut_slice()[..b.rows * H * 4];
@@ -368,6 +372,7 @@ impl NemoBackend {
             }),
             inner: Mutex::new(Inner {
                 link: cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?,
+                link_min_rows: cfg.pipeline.nemo_async_link_min_rows,
                 stages,
                 bounce,
                 greedy: device::Greedy::new()?,
@@ -382,6 +387,7 @@ impl NemoBackend {
         self.quiesce()?;
         let mut state = self.lock();
         state.link = cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?;
+        state.link_min_rows = cfg.pipeline.nemo_async_link_min_rows;
         // A fresh trial must measure the first image as a cold load.
         let mut lane = self.vision.lock().expect("vision lock");
         lane.tower.scratch = None;
@@ -419,6 +425,7 @@ impl NemoBackend {
         &self,
         dec: &[DecodeSeqInput],
         prefill: &[SeqExecutionSlice],
+        mut interrupt: Option<&mut dyn FnMut(usize) -> bool>,
     ) -> Result<MixedBatchOutput> {
         let mut state = self.lock();
         let mut decoded = Vec::with_capacity(dec.len());
@@ -547,6 +554,12 @@ impl NemoBackend {
                     });
                 }
             }
+            // Only execute_prefill_until supplies a callback, always for one
+            // prompt. Keep completed checkpoint captures, then drain stage 1.
+            if interrupt.as_mut().is_some_and(|stop| stop(done[0])) {
+                state.stats.nemo_prefill_yields += 1;
+                break;
+            }
         }
         if pending_stage1 {
             state.stages[1].stream.sync()?;
@@ -600,10 +613,26 @@ impl StageBackend for NemoBackend {
         &self,
         slices: &[SeqExecutionSlice],
     ) -> Result<Vec<PrefillStepOutput>> {
-        Ok(self.execute(&[], slices)?.prefill_outputs)
+        Ok(self.execute(&[], slices, None)?.prefill_outputs)
+    }
+    fn execute_prefill_until(
+        &self,
+        slice: &SeqExecutionSlice,
+        waiting: &dyn Fn() -> bool,
+    ) -> Result<(usize, Vec<PrefillStepOutput>)> {
+        let mut completed = slice.tokens.len();
+        let mut stop = |count: usize| {
+            if slice.tokens.len() - count < BATCH || !waiting() {
+                return false;
+            }
+            completed = count;
+            true
+        };
+        let result = self.execute(&[], std::slice::from_ref(slice), Some(&mut stop))?;
+        Ok((completed, result.prefill_outputs))
     }
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
-        Ok(self.execute(inputs, &[])?.decode_outputs)
+        Ok(self.execute(inputs, &[], None)?.decode_outputs)
     }
     fn execute_decode_pipeline(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
         if inputs.len() < 2 {
@@ -631,7 +660,7 @@ impl StageBackend for NemoBackend {
     }
 
     fn execute_mixed_batch(&self, batch: &MixedBatchInput) -> Result<MixedBatchOutput> {
-        self.execute(&batch.decode_slices, &batch.prefill_slices)
+        self.execute(&batch.decode_slices, &batch.prefill_slices, None)
     }
     fn draft_dflash2_batch(&self, req: &DraftBatchInput) -> Result<DraftBatchOutput> {
         let mut state = self.lock();

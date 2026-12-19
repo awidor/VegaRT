@@ -88,6 +88,8 @@ pub struct PipelineConfig {
     pub nemo_vision_cus: u32,
     /// Use two pinned host slots with event-ordered SDMA streams.
     pub nemo_async_link: bool,
+    /// Use the regular transfer below this row count, even when buffering is enabled.
+    pub nemo_async_link_min_rows: usize,
     /// PLE shard 2 I/O strategy (`ram` default for zero NVMe page faults; `mmap` for low-RAM hosts).
     pub ple_io: PleIoMode,
     /// Keep the main GGUF's pages in the OS page cache after the GPU upload instead of evicting
@@ -122,6 +124,8 @@ pub struct CacheConfig {
     pub l3_shadow_budgets: bool,
     /// Defer low-value short checkpoints until reuse. Zero preserves eager persistence.
     pub l3_short_min_us_per_mib: u64,
+    /// Optional upper bound for cost-based deferral. None preserves the 256-token limit.
+    pub l3_short_max_tokens: Option<usize>,
     /// Periodic dense GDN checkpoint grid interval in tokens (`1024` or `2048`).
     pub periodic_checkpoint_interval: usize,
     /// Minimum spacing in tokens between non-fork checkpoints to avoid redundant captures.
@@ -174,6 +178,8 @@ pub struct SchedulerConfig {
     /// During separate prefill/decode, return a short, complete SRPF batch
     /// before appending a partial long prompt. Skipped prompts age normally.
     pub short_prefill_first: bool,
+    /// Let a queued short request interrupt a solo Nano text prefill between device batches.
+    pub nemo_yield_prefill: bool,
     /// Minimum prefill tokens guaranteed in a mixed sweep when `decode_tokens >= budget` (subject
     /// to `max_batch_tokens`) so prefilling requests never starve under heavy decode concurrency.
     pub min_mixed_prefill_tokens: usize,
@@ -439,6 +445,7 @@ impl Default for PipelineConfig {
             nemo_parallel_vision: false,
             nemo_vision_cus: 0,
             nemo_async_link: false,
+            nemo_async_link_min_rows: 1,
             ple_io: PleIoMode::Ram,
             retain_weight_page_cache: true,
         }
@@ -458,6 +465,7 @@ impl Default for CacheConfig {
             l3_nvme_budget_bytes: 300 * GIB,
             l3_shadow_budgets: false,
             l3_short_min_us_per_mib: 0,
+            l3_short_max_tokens: None,
             periodic_checkpoint_interval: 2048,
             min_checkpoint_spacing: 64,
             min_message_boundary_tokens: 24,
@@ -514,6 +522,7 @@ impl Default for SchedulerConfig {
             mixed_batch_enabled: false,
             srpf_prefill_enabled: true,
             short_prefill_first: false,
+            nemo_yield_prefill: false,
             min_mixed_prefill_tokens: 16,
             l2_preemption_enabled: true,
             slo_target_mixed_step_ms: None,
@@ -679,6 +688,9 @@ impl RuntimeConfig {
                 "model.model_id must not be empty".to_string(),
             ));
         }
+        if !(1..=128).contains(&self.pipeline.nemo_async_link_min_rows) {
+            return Err(VegaError::InvalidConfig("nemo_async_link_min_rows must be in 1..=128".into()));
+        }
         if self.pipeline.nemo_vision_cus > 60
             || (self.pipeline.nemo_vision_cus != 0 && !self.pipeline.nemo_parallel_vision)
             || (self.pipeline.nemo_parallel_vision &&
@@ -705,6 +717,9 @@ impl RuntimeConfig {
                 "pipeline.max_active_slots={} must be in 1..=64",
                 self.pipeline.max_active_slots
             )));
+        }
+        if self.cache.l3_short_max_tokens.is_some_and(|n| !(1..=256).contains(&n)) {
+            return Err(VegaError::InvalidConfig("l3_short_max_tokens must be in 1..=256".into()));
         }
         if self.cache.periodic_checkpoint_interval < 64 {
             return Err(VegaError::InvalidConfig(

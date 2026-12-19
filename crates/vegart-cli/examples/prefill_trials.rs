@@ -38,6 +38,9 @@ struct Profile {
     #[serde(default)]
     mixed: bool,
     short_prefill_first: Option<bool>,
+    yield_prefill: Option<bool>,
+    short_us_per_mib: Option<u64>,
+    short_max_tokens: Option<usize>,
     // Reopen only the immediately preceding private L3, never the configured directory.
     #[serde(default)]
     reopen_l3: bool,
@@ -63,6 +66,7 @@ struct Profile {
     parallel_vision: Option<bool>,
     vision_cus: Option<u32>,
     async_link: Option<bool>,
+    link_min_rows: Option<usize>,
     gpu_sampling: Option<bool>,
 }
 
@@ -85,6 +89,15 @@ impl Profile {
         cfg.scheduler.mixed_batch_enabled = self.mixed;
         if let Some(first) = self.short_prefill_first {
             cfg.scheduler.short_prefill_first = first;
+        }
+        if let Some(enabled) = self.yield_prefill {
+            cfg.scheduler.nemo_yield_prefill = enabled;
+        }
+        if let Some(value) = self.short_us_per_mib {
+            cfg.cache.l3_short_min_us_per_mib = value;
+        }
+        if let Some(limit) = self.short_max_tokens {
+            cfg.cache.l3_short_max_tokens = Some(limit);
         }
         if let Some(seconds) = self.vision_idle_secs {
             if seconds == 0 || !cfg.pipeline.elastic_vision {
@@ -132,6 +145,9 @@ impl Profile {
         }
         if let Some(enabled) = self.async_link {
             cfg.pipeline.nemo_async_link = enabled;
+        }
+        if let Some(limit) = self.link_min_rows {
+            cfg.pipeline.nemo_async_link_min_rows = limit;
         }
         if let Some(enabled) = self.graphs {
             cfg.pipeline.nemo_decode_graphs = enabled;
@@ -305,6 +321,9 @@ mod tests {
             steps: 3,
             mixed: false,
             short_prefill_first: None,
+            yield_prefill: None,
+            short_us_per_mib: None,
+            short_max_tokens: None,
             reopen_l3: false,
             l3_mib: None,
             vision_idle_secs: None,
@@ -324,6 +343,7 @@ mod tests {
             parallel_vision: None,
             vision_cus: None,
             async_link: None,
+            link_min_rows: None,
             gpu_sampling: None,
         }
     }
@@ -336,6 +356,28 @@ mod tests {
         assert_eq!(trial.speculative.nemo_batch_mode, 3);
         assert!(trial.scheduler.short_prefill_first);
         assert!(!cfg.scheduler.short_prefill_first);
+        p.yield_prefill = Some(true);
+        p.short_us_per_mib = Some(4000);
+        let trial = p.apply(&cfg).unwrap();
+        assert!(trial.scheduler.nemo_yield_prefill);
+        assert_eq!(trial.cache.l3_short_min_us_per_mib, 4000);
+        assert!(!cfg.scheduler.nemo_yield_prefill);
+        assert_eq!(cfg.cache.l3_short_min_us_per_mib, 0);
+        p.short_max_tokens = Some(63);
+        assert_eq!(p.apply(&cfg).unwrap().cache.l3_short_max_tokens, Some(63));
+        for n in [0, 257] {
+            p.short_max_tokens = Some(n);
+            assert!(p.apply(&cfg).is_err());
+        }
+        p.short_max_tokens = None;
+        p.link_min_rows = Some(64);
+        assert_eq!(p.apply(&cfg).unwrap().pipeline.nemo_async_link_min_rows, 64);
+        assert_eq!(cfg.pipeline.nemo_async_link_min_rows, 1);
+        for n in [0, 129] {
+            p.link_min_rows = Some(n);
+            assert!(p.apply(&cfg).is_err());
+        }
+        p.link_min_rows = None;
         p.batch_mode = Some(4);
         assert!(p.apply(&cfg).is_err());
     }

@@ -185,6 +185,7 @@ impl CoalescedPrefillPlanner {
         let mut last_oom: Option<VegaError> = None;
         let blk_toks = TOKENS_PER_BLOCK as usize;
         let mut all_complete = true;
+        let mut all_short = true;
         // M16: dense coalescing only while no decoder is active (decoders keep their interleaved
         // single-prompt lane), only for text-only prompts.
         let idle = !active
@@ -199,7 +200,7 @@ impl CoalescedPrefillPlanner {
         let mut dense_batch = false;
         let short_first = self.cfg.short_prefill_first
             && self.cfg.srpf_prefill_enabled
-            && !idle
+            && (!idle || self.cfg.nemo_yield_prefill)
             && !self.cfg.mixed_batch_enabled
             && self.shared_sweep_cap.is_none();
 
@@ -207,12 +208,15 @@ impl CoalescedPrefillPlanner {
             if remaining_budget == 0 || slices.len() >= max_prompts {
                 break;
             }
-            // Return a block or less of final logits promptly. An unfinished
-            // neighbour would hold those logits until its entire chunk ran.
-            // The ordinary skip counter promotes it on the next sweep.
-            if short_first && all_complete && !slices.is_empty()
-                && total_tokens <= blk_toks && rem_prompt > remaining_budget
-            {
+            // During decode keep the one-block aggregate limit. With no
+            // decoder, let a whole burst of individually short prompts
+            // finish before appending a long neighbour. It ages normally.
+            let delay_long = if idle {
+                all_short && rem_prompt > 2 * blk_toks
+            } else {
+                total_tokens <= blk_toks && rem_prompt > remaining_budget
+            };
+            if short_first && all_complete && !slices.is_empty() && delay_long {
                 continue;
             }
             // Joining a non-empty sweep under a cap: the whole remaining prompt must fit, every
@@ -391,6 +395,7 @@ impl CoalescedPrefillPlanner {
             total_tokens += chunk_len;
             remaining_budget -= chunk_len;
             all_complete &= chunk_len == rem_prompt;
+            all_short &= chunk_len <= blk_toks;
         }
 
         // 4) Track per-sequence prefill service so starved requests rotate to the front next tick!
@@ -457,6 +462,53 @@ mod tests {
         seq.slot_id = Some(SlotId::new(slot));
         seq.phase = SequencePhase::Prefilling;
         seq
+    }
+
+    #[test]
+    fn idle_burst_checks_each_member_and_preserves_a_medium_leader() {
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        let planner = CoalescedPrefillPlanner::new(SchedulerConfig {
+            short_prefill_first: true,
+            nemo_yield_prefill: true,
+            ..SchedulerConfig::default()
+        }, None);
+        for (size, expected) in [(31, 7), (64, 7), (65, 8)] {
+            let mut active = vec![mk_prefill_seq(1, 0, 512)];
+            active.extend((1..=7).map(|i| mk_prefill_seq(i + 1, i as u16, size)));
+            let mut cache = HiCache::new(HiCacheConfig {
+                l1_block_capacity: 128, ..HiCacheConfig::default()
+            }).unwrap();
+            let plan = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 2048)
+                .unwrap().unwrap();
+            assert_eq!(plan.slices.len(), expected);
+            assert_eq!(active[0].prefill_skips, usize::from(size <= 64));
+        }
+    }
+
+    #[test]
+    fn idle_short_batch_gets_logits_before_a_long_neighbour_even_if_both_fit() {
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        for (enabled, neighbour, count) in [(true, 293, 2), (false, 293, 3), (true, 128, 3)] {
+            let mut cache = HiCache::new(HiCacheConfig {
+                l1_block_capacity: 128, ..HiCacheConfig::default()
+            }).unwrap();
+            let planner = CoalescedPrefillPlanner::new(SchedulerConfig {
+                short_prefill_first: true,
+                nemo_yield_prefill: enabled,
+                ..SchedulerConfig::default()
+            }, None);
+            let mut active = vec![mk_prefill_seq(1, 0, neighbour), mk_prefill_seq(2, 1, 20),
+                                  mk_prefill_seq(3, 2, 44)];
+            let plan = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 2048)
+                .unwrap().unwrap();
+            assert_eq!(plan.slices.len(), count);
+            if count == 2 {
+                assert_eq!(active[0].prefill_skips, 1);
+                let next = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 2048)
+                    .unwrap().unwrap();
+                assert_eq!(next.seq_indices[0], 0);
+            }
+        }
     }
 
     #[test]

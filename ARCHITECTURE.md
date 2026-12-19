@@ -45,6 +45,19 @@ A ready event fences the host copy before its staging buffer can be reused.
 The transfer stream waits for the previous reader's consumed event before
 overwriting a device layer. Both device layers fit in the original scratch.
 
+[Optional short-arrival handling](README.md#short-arrivals-and-resource-trials)
+checks the first 64 pending actor commands without blocking the GPU
+submission thread. A queued, uncancelled short text submission can
+end a solo text slice of more than 256 tokens at a device batch
+boundary with at least 128 tokens remaining. Stage 1 drains before
+return. The executor releases the unconsumed L1 suffix, refreshes the
+page table and commits just the computed tokens and their snapshots.
+Final logits wait for the real end of the prompt. The command stays in
+the queue for ordinary admission. During idle SRPF, a batch of complete
+prompts of up to 64 tokens each can return before joining a neighbour longer than
+128 tokens, even if both would fit. The skipped neighbour ages as
+usual. The switch leaves ongoing decode budgets unchanged.
+
 In Nano batch mode 2, both disjoint slot groups reserve their windows
 before dispatch. Once group A's link has reached stage 1, stage 0 can launch
 group B. Group A's sampling and host transfers finish before the shared
@@ -80,7 +93,12 @@ a pinned slot while the other stage uploads metadata, and waits on the
 download event on the host. A device-local event orders the upload before
 stage 1 consumes the link. Slot reuse waits for that upload. Both copy
 streams drain on error and before buffer destruction. Peer access is not
-required.
+required. When buffering is enabled, `pipeline.nemo_async_link_min_rows`
+selects the buffered path by the current device batch size. The default
+of one buffers every transfer. Direct transfers retain the ordinary
+stage streams and their fences. Compare `backend.nemo_buffered_transfers`
+with `backend.stage_link_transfers`. The two additional host buffers
+occupy 12 MiB even when the row threshold excludes most batches.
 
 Optional timing counters record prefill, decode, individual MTP passes,
 vision work and stage-link copies. Link bytes count each device's own
@@ -150,8 +168,12 @@ under `cache.l3_nvme.recency`. Older readers ignore the sidecar.
 
 **Short checkpoints.** The default `cache.l3_short_min_us_per_mib = 0`
 keeps the normal write policy. A positive threshold applies to new request
-ends and periodic points of at most 256 tokens. Fork points and message
-boundaries keep their existing priority. Estimate gross prefill microseconds
+ends and periodic points of at most 256 tokens. Set
+`cache.l3_short_max_tokens` (1–256) to narrow that range. Leaving it
+unset preserves the previous 256-token limit. A limit of 63 excludes
+every prefix long enough to gain a full 64-token block over RAM in
+asynchronous L3 restore. Fork points and message boundaries keep their
+existing priority. Estimate gross prefill microseconds
 from prefix length times cumulative validated standalone batch time per
 token, divided by GDN and tap MiB. Before any timing sample, keep normal
 admission. Below threshold the checkpoint remains in RAM until a successful

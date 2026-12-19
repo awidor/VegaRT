@@ -91,7 +91,7 @@ impl VisionWorker {
     }
 }
 
-struct CommandQueue {
+pub(crate) struct CommandQueue {
     queue: Mutex<VecDeque<EngineCommand>>,
     cvar: Condvar,
 }
@@ -109,6 +109,16 @@ impl CommandQueue {
             q.push_back(cmd);
             self.cvar.notify_one();
         }
+    }
+
+    // Never block a device batch or remove commands outside the actor loop.
+    pub(crate) fn short_waiting(&self) -> bool {
+        self.queue.try_lock().is_ok_and(|q| q.iter().take(64).any(|cmd| {
+            matches!(cmd, EngineCommand::Submit { req, reply }
+                if !reply.is_closed() && !req.has_images
+                    && !req.cancel_flag.load(Ordering::Acquire)
+                    && (1..=vegart_core::ids::TOKENS_PER_BLOCK as usize).contains(&req.prompt_tokens.len()))
+        }))
     }
 
     fn try_pop(&self) -> Option<EngineCommand> {
@@ -400,6 +410,7 @@ impl VegaEngine {
         let latest_status = Arc::new(RwLock::new(executor.status()));
         executor.set_status_sink(Arc::clone(&latest_status));
         let cmd_queue = Arc::new(CommandQueue::new());
+        executor.commands = Arc::downgrade(&cmd_queue);
         let engine_alive = Arc::new(AtomicBool::new(true));
 
         let mut vision = parallel.then(|| {

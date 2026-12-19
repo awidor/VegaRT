@@ -715,6 +715,10 @@ pub struct NanoTimings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BackendStats {
     pub prefill_sweeps: u64,
+    #[serde(default)]
+    pub nemo_prefill_yields: u64,
+    #[serde(default)]
+    pub nemo_buffered_transfers: u64,
     pub prefill_tokens_total: u64,
     pub coalesced_multi_prompt_sweeps: u64,
     /// M16: tokens prefilled inside sweeps holding more than one prompt.
@@ -827,6 +831,17 @@ pub trait StageBackend: Send + Sync {
         &self,
         slices: &[SeqExecutionSlice],
     ) -> Result<Vec<PrefillStepOutput>>;
+
+    /// Execute a nonempty solo slice. Return the committed prefix length relative
+    /// to its start and exactly the outputs for that prefix. An early return
+    /// must finish device work before the caller releases unconsumed pages.
+    fn execute_prefill_until(
+        &self,
+        slice: &SeqExecutionSlice,
+        _waiting: &dyn Fn() -> bool,
+    ) -> Result<(usize, Vec<PrefillStepOutput>)> {
+        Ok((slice.tokens.len(), self.execute_prefill_batch(std::slice::from_ref(slice))?))
+    }
 
     /// Execute a unified decode or speculative-verify batch across `1..N` active sequences.
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>>;

@@ -178,9 +178,9 @@ cache from observed reuse and evictions.
 
 The `b7ecec2` baseline assigned LRU positions in directory enumeration order
 and credited reads before the backend accepted them. The candidate restores
-the saved order and counts actual reuse across tiers by default. Keep the
+the saved order and counts actual reuse across tiers by default. The
 [short-prefix threshold and budget replay](ARCHITECTURE.md#l3-recovery-and-measurement)
-disabled unless evaluating them. The VGR3 layout is unchanged.
+are independent opt-ins. See the [subsequent trials](#nano-scheduling-cache-writes-and-gpu-transfers). The VGR3 layout is unchanged.
 
 **CPU checks.** Linux x86-64, Xeon E5-1650 v4, Rust 1.100, test profile,
 temporary synthetic stores on tmpfs, no GPU or power setting involved.
@@ -506,6 +506,225 @@ these comparisons requires a test build with both dispatch paths.
 | 16 | Sparse index scoring |
 | 32 | Vocabulary branch of `precise` |
 | 64 | Attention logits and value gathering |
+
+## Nano scheduling, cache writes and GPU transfers
+
+### Short arrivals during a solo prefill
+
+These [resource trials](README.md#short-arrivals-and-resource-trials)
+use the Nano Q8 kernels at `e340566` with the scheduler and trial
+controls described below. The unmodified build matched the reference
+executable byte for byte. Two dedicated 32 GiB MI50s at 180 W each,
+graphs off, GPU timing on, parallel vision with no CU mask, eight slots,
+1,048,576 tokens, 80 GiB RAM and 64 GiB private L3 with budget replay.
+The engine and private cache start fresh per case except for explicit
+reopens. Weights stay loaded across profiles. Fixed scheduler settings
+are SRPF, short-prefill-first, 2,048 idle tokens and separate 128-token
+prefills alternating with two decode steps when busy. Adaptive MTP
+pauses at four active decoders.
+
+Report medians across paired rounds, reversing arm order each round.
+CPU ms are process user plus system time from Linux process counters.
+Energy integrates both board power readings at roughly 50 ms intervals
+through the final idle check. It excludes CPU, storage and other system
+power. Busy seconds integrate each card's busy percentage and add the
+two results to estimate device work, even when the cards overlap. Host
+wait is elapsed time, not CPU use. No whole-system energy claim follows
+from a board-only difference.
+
+**Arrival test.** Submit a 31-token greedy arithmetic question 80 ms
+after a cold 2,334-token request starts, with no preceding decoder.
+Compare idle budgets of 2,048, 512 and 1,024 to yielding at 2,048.
+The first trial let a complete short batch return before a long
+neighbour only when the short prompts totalled at most 64 tokens.
+Four rounds. Compare short content, finish reason and token counts,
+and the long output including top-five logprobs.
+
+| Policy | Short TTFT ms (range) | Long request ms | CPU ms | Board J | Busy s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 3,135 (3,131–3,139) | 3,268 | 1,535 | 988 | 5.01 |
+| 512 | 1,375 (1,369–1,377) | 3,598 | 2,095 | 1,021 | 5.12 |
+| 1,024 | 2,557 (2,553–2,559) | 3,306 | 1,555 | 987 | 5.11 |
+| Yield | 260 (259–261) | 3,288 | 1,565 | 984 | 5.06 |
+
+The long request cost about 20 ms more with yield while the short
+question saved 2.88 s. A smaller fixed budget increased pipeline
+refill work even when no new request needed attention. With arrivals
+at 450 and 1,350 ms the means fell from 2,771 to 308 ms and 1,871
+to 252 ms. For a solo 2,341/72-token control, two pairs with no
+interruptions took 3,642 ms with either setting.
+
+**Bursts.** Three or seven simultaneous short prompts exceeded the
+aggregate limit. The slowest question still waited 2,815 or 2,929 ms
+with the first version. Reproduce this control by using
+`total_tokens <= blk_toks` in the planner's idle join check. The
+revised check tests each completed member individually during idle
+prefill and retains the aggregate limit during decode. A skipped
+long request ages normally and leads the next sweep.
+
+In the revised build the same two-pair burst test produced the results
+below. Each short request uses 31 tokens. Submit after 80 ms unless
+otherwise specified. The first pair of numbers reports the mean
+slowest short TTFT per run, the second the mean long request duration.
+The counter incremented once per interrupted case and never in controls.
+
+| Short arrivals | Short TTFT ms, direct / yield | Long ms, direct / yield | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 3,132 / 260 | 3,270 / 3,285 | 1,555 / 1,570 | 981 / 983 |
+| 1 at 450 ms | 2,773 / 312 | 3,281 / 3,254 | 1,535 / 1,410 | 991 / 983 |
+| 1 at 1,350 ms | 1,865 / 252 | 3,269 / 3,263 | 1,530 / 1,425 | 997 / 954 |
+| 3 | 3,210 / 379 | 3,373 / 3,440 | 1,715 / 1,785 | 1,022 / 1,034 |
+| 7 | 3,451 / 638 | 3,655 / 3,757 | 2,125 / 2,220 | 1,086 / 1,076 |
+
+Prefer the optional yield path for latency-sensitive service. It
+keeps the normal idle budget. At eight occupied slots the long request
+cost 102 ms more and the server used about 95 ms more CPU time.
+The tests cover an isolated interruption. Repeated arrivals, larger
+prompts with small uncached suffixes and image-prefill interruption
+are outside this timing claim. A waiting text request must have at
+most 64 input tokens before cache lookup to trigger a yield.
+
+### Short checkpoint admission under load
+
+The [admission driver](scripts/compare_nano_resources.py) builds twelve
+unrelated prompts, repeats four in RAM, reopens the private L3 in a new
+engine and sends eight more. The replay case repeats the exact prompts.
+The dialog case appends an assistant response and another user turn.
+The original prompt lengths were 24, 27, 31, 35, 40, 44, 50, 59, 76,
+112, 184 and 297 tokens. Use greedy sampling, up to six output tokens
+and top-five logprobs. No thinking. The two paired rounds compare all
+output texts, finish reasons and logprobs.
+
+A threshold of 2,000 µs/MiB did not change admission in this cold
+sequence. At 4,000 the first twelve writes fell to five, reducing
+published data from 370.25 to 156.10 MiB. At 8,000 there were four
+writes and 125.51 MiB. The time estimate changes with preceding work.
+The value alone cannot specify a stable cutoff by length.
+
+**Length limit.** With asynchronous L3 restore, the disk candidate
+must gain at least 64 tokens over memory. A checkpoint shorter than
+64 cannot meet that condition, even after restart. We compared normal
+admission with 8,000 µs/MiB limited to 63 tokens, preserving eligibility
+from 64 through 256 regardless of prefill speed. No changes to the
+protection of fork points or message boundaries.
+
+The raw case uses two independent token prefixes at each of 32, 48, 64,
+80, 96 and 128 tokens via the completions endpoint. Extend one twin
+in RAM by eight tokens, then both twins after reopening, using a distinct
+suffix and a single greedy output token. Both this and warm replay
+prime the estimator with the same 2,341/72 workload before timing.
+The write totals below include the one 44.74 MiB primer write in those
+two cases. Timing and D2H deltas exclude the primer. Each row aggregates
+the cold, memory and reopened phases once, then averages two runs.
+
+| Case | Writes | Published MiB | KV D2H MiB | CPU ms | Board J | Reused RAM / disk tokens in either arm |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Exact replay | 16 / 8 | 492.62 / 247.88 | 9.43 / 6.29 | 3,445 / 3,165 | 853 / 855 | 108 / 288 |
+| Follow-up | 24 / 10 | 737.75 / 309.46 | 12.96 / 7.46 | 4,020 / 3,440 | 953 / 929 | 108 / 288 |
+| Warm replay | 17 / 9 | 537.36 / 292.62 | 9.43 / 6.29 | 3,400 / 3,160 | 870 / 879 | 108 / 288 |
+| Raw extension | 31 / 23 | 964.86 / 720.12 | 14.14 / 11.00 | 3,455 / 3,205 | 681 / 700 | 448 / 736 |
+
+The bounded policy reduced CPU work and logical writes in each
+comparison. Board energy varied, including a 2.7% rise on raw extensions.
+Two raw second uses enqueued promotions in about 0.65 ms total.
+Both arms recovered eight disk hits. Raw request latencies summed
+to 3,071 / 3,075 ms. One warm replay had an extra half second
+waiting for idle after responses. The timed requests themselves summed
+to 3,653 / 3,625 ms. RAM consumption still includes deferred states.
+The write reduction measures synthetic reuse, not a forecast of
+SSD wear or a reason to shrink any cache budget.
+
+**Why cap the policy?** In a separate pair of reversed sweeps, raw
+extensions after the long primer lost two of eight disk hits at
+4,000 µs/MiB and four at 8,000 without the length cap. Restored
+tokens dropped from 736 to 592 and 368, respectively. Raw board
+energy averaged 704, 768 and 855 J at zero, 4,000 and 8,000. The
+first raw trial stopped on a driver import error before returning
+data. The corrected trial reran both orders. Prefer the 63-token
+limit with 8,000 when reducing write and CPU load on this profile.
+This conclusion depends on the asynchronous reader's minimum gain
+and does not transfer directly to synchronous readers.
+
+### Buffered transfers and load
+
+The [link suite](scripts/compare_nano_resources.py) compares direct
+copies with two additional pinned 6 MiB buffers and event-ordered
+copy streams. Four pairs per case. Cold uses 2,341 input and 72 output
+tokens, greedy with two drafts. Solo, three and eight generate 72
+tokens per stream with alternating seeded and greedy requests. Seed
+851 plus index, temperature 1, top-p 0.95, top-k 20. Overlap adds a
+cold prompt and a short arrival to three 80-token streams. Energy
+includes the subsequent warm replay, elapsed time excludes it.
+Tools uses the [two-turn workload](#full-model-q8-measurements)
+twice per arm, with the same 17,657-token start, 17,656 tokens
+reused on turn two and thinking high only in that case.
+
+| Workload | Elapsed ms | Copy ms | Host wait ms | CPU ms | Board J | Busy s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cold | 3,645 / 3,632 | 19.80 / 18.01 | 888 / 869 | 1,715 / 1,700 | 1,095 / 1,074 | 5.55 / 5.48 |
+| Solo | 943 / 947 | 3.45 / 1.92 | 364 / 355 | 1,025 / 1,040 | 209 / 204 | 0.88 / 0.90 |
+| Three | 1,927 / 1,940 | 5.87 / 3.79 | 719 / 718 | 1,980 / 2,000 | 434 / 445 | 1.84 / 1.82 |
+| Eight | 3,099 / 3,095 | 10.33 / 7.13 | 1,321 / 1,308 | 3,495 / 3,500 | 707 / 709 | 2.89 / 2.88 |
+| Overlap | 5,967 / 5,957 | 26.93 / 22.52 | 2,111 / 2,081 | 4,745 / 4,735 | 1,695 / 1,692 | 7.89 / 7.97 |
+| Tools | 30,010 / 29,942 | 159.82 / 145.82 | 6,627 / 6,434 | 12,870 / 12,720 | 8,958 / 9,077 | 47.20 / 46.55 |
+
+Each cell gives direct / buffered medians. The two transfer directions
+are summed for copy time. Cold improved in all four pairs, saving 7–19 ms
+and 13–33 J. Three streams used more energy in three of four pairs.
+Tools saved host time but increased board energy in both pairs, despite
+the same accepted/proposed counts (166/241 and 161/239). Arrival times
+with three streams differed by less than 1 ms at the medians. Copy
+time alone does not predict service latency.
+
+**Selective buffering.** The next build adds
+`pipeline.nemo_async_link_min_rows`. Default one preserves the earlier
+opt-in behaviour. The trial sets 64. Four alternating pairs per case,
+fresh direct controls. The 2,341-token case buffered 18 of 44 transfers
+per run. Wall time fell from 3,646 to 3,632 ms and energy from 1,090
+to 1,076 J. All pairs saved 3–22 ms and 7–21 J. Median host wait
+fell from 888 to 870 ms. Single-stream decode buffered nothing.
+Three streams used 0–1 buffered transfers per run and eight used 1–2.
+Eight-stream latency was 3,103 / 3,098 ms and energy 709 / 717 J.
+The allocation still costs 12 MiB of pinned memory.
+
+A busy 128-token prefill can split into smaller device batches.
+An initial assertion requiring at least one buffered transfer stopped
+the overlap test. After correcting that test, repeat all four pairs
+with `--suite overlap --link-min-rows 64`. None reached the threshold
+in the repeated series. Median elapsed time was 5,965 / 5,971 ms and
+the longest stream gaps were 268 / 269 ms. With zero buffered transfers
+these differences measure run-to-run variation.
+
+The final long tool trial combined yielding, bounded admission and
+the 64-row link. Two pairs. First output arrived after 23.742 /
+23.683 s. Total elapsed time was 30.030 / 29.911 s, CPU time
+12.875 / 12.705 s and board energy 9.027 / 9.127 kJ. The combined
+arm buffered 149 transfers per run. Both arms published 186,525,449
+bytes, transferred 123,159,296 KV and 664,731,648 state bytes and
+matched the earlier ordered output digest. The different adaptive
+proposal counts (323/475 accepted versus 332/482) limit attribution.
+A combined comparison cannot isolate a link-only energy difference.
+
+**Decision.** Leave buffering off by default. Consider the 64-row gate
+for workloads dominated by cold prefills. Lower copy and wait times
+alone do not establish lower total energy on a mixed service. Revisit
+with a representative workload distribution and host power data.
+Leaving the option off frees both additional buffers. Returning
+`nemo_yield_prefill` to false and `l3_short_min_us_per_mib` to zero
+restores the original scheduling and admission policies. The new
+optional controls leave old configurations and cache formats intact.
+
+**Checks.** Both resource builds passed workspace Clippy with and
+without HIP. The revised build passed 244 workspace tests, seven
+trial-server tests and the audit of 869 unchanged kernels at zero
+scratch bytes. The final driver passed 36 Python tests. The Nano
+device suite, five live parity paths (maximum logprob difference
+zero against the unmodified build without drafting), eight-way
+sampling, decision, alias, structured output, positive-temperature,
+vision, parked, radix, L2 and L3 reopen checks passed with the three
+options together. Tool comparisons used synthetic requests with
+two turns of at most 1,024 completion tokens each. Any performance
+claim is limited to the cases measured here.
 
 ## Dense Q8 after cache recency
 

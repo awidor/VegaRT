@@ -205,6 +205,7 @@ pub struct StageExecutor<B: StageBackend> {
     interleaved_lane_secs: f64,
     /// `BackendStats::quiesce_calls` last seen: any quiesce drops every parked slot.
     seen_quiesce_calls: u64,
+    pub(crate) commands: std::sync::Weak<crate::engine::CommandQueue>,
     status_sink: Option<Arc<std::sync::RwLock<ExecutorStatus>>>,
 }
 
@@ -263,6 +264,7 @@ impl<B: StageBackend> StageExecutor<B> {
         })?;
 
         hicache.configure_l3(cfg.cache.l3_shadow_budgets, cfg.cache.l3_short_min_us_per_mib);
+        hicache.limit_short_admission(cfg.cache.l3_short_max_tokens);
         let max_slots = cfg.pipeline.max_active_slots.min(backend.max_slots());
         let scheduler = LpmScheduler::new(cfg.scheduler.clone(), max_slots)
             .with_slot_parking(cfg.cache.park_idle_slots)
@@ -325,6 +327,7 @@ impl<B: StageBackend> StageExecutor<B> {
             interleaved_prefill_tokens: 0,
             interleaved_lane_secs: 0.0,
             seen_quiesce_calls: 0,
+            commands: std::sync::Weak::new(),
             status_sink: None,
         })
     }
@@ -1374,10 +1377,46 @@ impl<B: StageBackend> StageExecutor<B> {
         e
     }
 
-    fn execute_prefill_plan(&mut self, plan: PrefillBatchPlan) -> Result<bool> {
+    fn run_prefill_plan(&mut self, plan: &mut PrefillBatchPlan) -> Result<Vec<PrefillStepOutput>> {
+        let cfg = &self.cfg.scheduler;
+        let eligible = cfg.nemo_yield_prefill && cfg.short_prefill_first && cfg.srpf_prefill_enabled
+            && !cfg.mixed_batch_enabled && self.backend.supports_nano_decode_policy()
+            && self.scheduler.active_len() == 1 && self.scheduler.free_slot_count() > 0
+            && matches!(plan.slices.as_slice(), [s] if s.tokens.len() > 256 && s.image_spans.is_empty());
+        let Some(commands) = self.commands.upgrade().filter(|_| eligible) else {
+            return self.backend.execute_prefill_batch(&plan.slices);
+        };
+        let slice = &plan.slices[0];
+        let (done, outputs) = self.backend.execute_prefill_until(slice, &|| commands.short_waiting())?;
+        if done != slice.tokens.len() {
+            self.shorten_prefill(plan, done)?;
+        }
+        Ok(outputs)
+    }
+
+    fn shorten_prefill(&mut self, plan: &mut PrefillBatchPlan, done: usize) -> Result<()> {
+        let [slice] = plan.slices.as_mut_slice() else {
+            return Err(VegaError::Internal("expected a solo prefill".into()));
+        };
+        if done == 0 || done >= slice.tokens.len() {
+            return Err(VegaError::Internal("invalid partial prefill length".into()));
+        }
+        let end = slice.start_pos + done;
+        let seq = &mut self.scheduler.active_sequences_mut()[plan.seq_indices[0]];
+        self.hicache.rollback_sequence_blocks(&mut seq.blocks, end)?;
+        slice.page_table = seq.sync_page_table().to_vec();
+        slice.tokens.truncate(done);
+        slice.compute_final_logits = false;
+        slice.checkpoint_lengths.retain(|&pos| pos <= end);
+        slice.park_checkpoint = slice.park_checkpoint.filter(|cp| cp.prefix_len <= end);
+        plan.total_tokens = done;
+        Ok(())
+    }
+
+    fn execute_prefill_plan(&mut self, mut plan: PrefillBatchPlan) -> Result<bool> {
         self.publish_status_snapshot();
         let started = Instant::now();
-        let outputs = match self.backend.execute_prefill_batch(&plan.slices) {
+        let outputs = match self.run_prefill_plan(&mut plan) {
             Ok(out) => out,
             Err(e) => {
                 let _ = self.backend.quiesce();
@@ -1816,6 +1855,44 @@ mod tests {
         c.set(true, at(1_500));
         c.set(false, at(3_000));
         assert!((c.secs_at(at(60_000)) - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn interrupted_prefill_releases_suffix_and_resumes_at_exact_cursor() {
+        let backend = Arc::new(MockStageBackend::new(MockBackendConfig::default()).unwrap());
+        let mut exec = StageExecutor::new(RuntimeConfig::mock_test_profile(), backend.clone()).unwrap();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        exec.submit(InferenceRequest {
+            req_id: ReqId(1),
+            prompt_tokens: (0..481).map(|i| TokenId::new(i % 64)).collect(),
+            image_spans: vec![], image_embeds: vec![], message_boundaries: vec![],
+            sampling: SamplingParams::greedy(4), eos_token_ids: vec![], grammar: None,
+            has_images: false, starts_in_thinking: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)), event_tx: tx,
+        }).unwrap();
+        exec.scheduler.admit_waiting(backend.as_ref(), &mut exec.hicache).unwrap();
+        let PrefillPlanning::Planned(mut plan) = exec.plan_prefill(512).unwrap() else { panic!() };
+        assert_eq!(plan.total_tokens, 481);
+        assert!(exec.shorten_prefill(&mut plan, 0).is_err());
+        assert!(exec.shorten_prefill(&mut plan, 482).is_err());
+        plan.slices[0].checkpoint_lengths = vec![128, 320];
+        plan.slices[0].park_checkpoint = Some(CheckpointParkTarget {
+            prefix_len: 320, slot: SlotId::new(7),
+        });
+        exec.shorten_prefill(&mut plan, 173).unwrap();
+        assert_eq!(plan.total_tokens, 173);
+        assert_eq!(plan.slices[0].checkpoint_lengths, [128]);
+        assert!(plan.slices[0].park_checkpoint.is_none());
+        assert!(!plan.slices[0].compute_final_logits);
+        assert_eq!(plan.slices[0].page_table.len(), 3 * 16);
+        exec.execute_prefill_plan(plan).unwrap();
+        assert_eq!(exec.scheduler.active_sequences()[0].prefill_cursor, 173);
+        let PrefillPlanning::Planned(rest) = exec.plan_prefill(512).unwrap() else { panic!() };
+        assert_eq!(rest.slices[0].start_pos, 173);
+        assert_eq!(rest.total_tokens, 308);
+        assert!(rest.slices[0].compute_final_logits);
+        exec.execute_prefill_plan(rest).unwrap();
+        assert_eq!(exec.scheduler.active_sequences()[0].prefill_cursor, 481);
     }
 
     #[test]

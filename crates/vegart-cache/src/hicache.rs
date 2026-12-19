@@ -222,6 +222,8 @@ pub struct RestoredPrefix {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ShortPrefixStats {
     pub min_us_per_mib: u64,
+    #[serde(default)]
+    pub max_tokens: Option<usize>,
     pub sampled_prefill_tokens: u64,
     pub sampled_prefill_us: u64,
     pub evaluated: u64,
@@ -240,7 +242,7 @@ pub struct ShortPrefixStats {
 
 impl ShortPrefixStats {
     fn defer(&mut self, kind: CheckpointKind, tokens: usize, state_bytes: usize) -> bool {
-        if tokens > 256 {
+        if tokens > self.max_tokens.unwrap_or(256).min(256) {
             return false;
         }
         self.evaluated += 1;
@@ -411,6 +413,11 @@ impl HiCache {
                 l3.enable_shadows();
             }
         }
+    }
+
+    /// Limit deferral independently of the measured cost per token.
+    pub fn limit_short_admission(&mut self, max_tokens: Option<usize>) {
+        self.stats.l3_short.max_tokens = max_tokens;
     }
 
     pub fn record_prefill(&mut self, tokens: usize, elapsed: std::time::Duration) {

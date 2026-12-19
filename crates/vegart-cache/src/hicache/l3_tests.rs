@@ -88,6 +88,24 @@ fn short_value_threshold_and_protected_boundaries() {
 }
 
 #[test]
+fn bounded_admission_keeps_every_disk_restorable_length() {
+    let mut stats = ShortPrefixStats {
+        min_us_per_mib: u64::MAX,
+        max_tokens: Some(L3_RESTORE_MIN_GAIN_TOKENS - 1),
+        sampled_prefill_tokens: 100,
+        sampled_prefill_us: 100_000,
+        ..Default::default()
+    };
+    for n in 1..=257 {
+        assert_eq!(stats.defer(CheckpointKind::RequestEnd, n, 32 << 20), n < L3_RESTORE_MIN_GAIN_TOKENS);
+        assert!(!stats.defer(CheckpointKind::MessageBoundary, n, 32 << 20));
+        assert!(!stats.defer(CheckpointKind::ForkPoint, n, 32 << 20));
+    }
+    stats.min_us_per_mib = 0;
+    assert!(!stats.defer(CheckpointKind::RequestEnd, 31, 32 << 20));
+}
+
+#[test]
 fn short_admission_and_shadow_replay() {
     let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
     for threshold in [0, u64::MAX] {

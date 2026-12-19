@@ -29,7 +29,7 @@ Thinking is off by default. The model ID and its aliases accept the same native 
 
 `/health` reports the usable token limit after both GPUs are sized, up to 1,048,576 tokens **shared across slots**, including the requested output budget. Set `cache.l1_blocks_override = 16384` to require the entire window at startup rather than permit automatic downsizing. Long-context admission does not imply constant prefill latency.
 
-Use a separate private L3 directory for each model. L3 keeps a bounded LRU snapshot across restarts. Set `cache.l3_shadow_budgets = true` to compare four simulated budgets in `/v1/status`. Leave `cache.l3_short_min_us_per_mib = 0` for standard checkpoint admission. See [L3 recovery and measurement](ARCHITECTURE.md#l3-recovery-and-measurement) and [synthetic results](OPTIMIZATIONS.md#l3-recency-and-admission).
+Use a separate private L3 directory for each model. L3 keeps a bounded LRU snapshot across restarts. Set `cache.l3_shadow_budgets = true` to compare four simulated budgets in `/v1/status`. Leave `cache.l3_short_min_us_per_mib = 0` for standard checkpoint admission. For bounded deferral, set `cache.l3_short_max_tokens` (1–256) with a positive threshold. See [L3 recovery and measurement](ARCHITECTURE.md#l3-recovery-and-measurement) and [synthetic results](OPTIMIZATIONS.md#l3-recency-and-admission).
 
 See [the Nano memory layout](ARCHITECTURE.md#native-nano-backend) for the lifetime of pinned host buffers at startup and during image encoding.
 
@@ -405,6 +405,53 @@ wave and shared queries. Logits and sparse index timings include clearing
 unused output positions. Each timing uses ten repetitions in four
 alternating rounds. Timings cover only the measured components.
 
+### Short arrivals and resource trials
+
+With `scheduler.nemo_yield_prefill = true`, an arriving text prompt
+of at most 64 tokens can interrupt a single long Nano text prefill.
+Enable SRPF and `short_prefill_first` and leave mixed batches off.
+A free slot must be available. The feature defaults to false. It
+keeps the normal idle budget if no short request arrives. The
+`backend.nemo_prefill_yields` counter in `/v1/status` counts early
+returns between device batches. See the [scheduling details](ARCHITECTURE.md#native-nano-backend).
+
+Use the [resource driver](scripts/compare_nano_resources.py) on an
+isolated Linux host with two GPUs, board power sensors and a private
+NVMe temporary directory. It needs the same configuration as the
+[Q8 trials](#dense-q8-trials). The trial-only profile fields
+`yield_prefill`, `short_us_per_mib`, `short_max_tokens` and `link_min_rows`
+override the corresponding scheduler, admission and transfer settings
+for one run. See the [paired results](OPTIMIZATIONS.md#short-arrivals-during-a-solo-prefill).
+
+```bash
+cargo build --release -p vegart-cli --features hip --example prefill_trials
+cmake --build kernels/build --target audit_zero_spill bench_nemo_hardware
+opts=(--config "$NANO_CONFIG" --binary target/release/examples/prefill_trials --probe kernels/build/bench_nemo_hardware)
+python3 scripts/compare_nano_resources.py "${opts[@]}" --suite arrival link --rounds 4
+python3 scripts/compare_nano_resources.py "${opts[@]}" --suite late burst control cache dialogue --rounds 2
+python3 scripts/compare_nano_resources.py "${opts[@]}" --suite tools --rounds 2
+python3 scripts/compare_nano_resources.py "${opts[@]}" --suite raw warmchat --rounds 2
+python3 scripts/compare_nano_resources.py "${opts[@]}" --capped --suite cache dialogue raw warmchat --rounds 2
+python3 scripts/compare_nano_resources.py "${opts[@]}" --link-min-rows 64 --suite link --rounds 4
+python3 scripts/compare_nano_resources.py "${opts[@]}" --link-min-rows 64 --combined --suite tools --rounds 2
+```
+
+Only `tools` enables thinking. The driver reverses order each round and
+compares ordered response digests across configurations. CPU time comes
+from the trial process, resident size includes mapped weights and energy
+covers both boards. The cache suite separates first use, memory replay
+and reopen. Its write counters are cumulative within one engine and
+reset on reopen. Published bytes are logical writes. Actual flash wear
+and whole-system power require separate measurements.
+
+The `raw` suite extends paired token prefixes without message boundaries.
+Both `raw` and `warmchat` prime the prefill estimator with a long cold
+request, included in cumulative write counters but excluded from the
+timed short batches. Use `--capped` to compare standard admission with
+`cache.l3_short_min_us_per_mib = 8000` and `cache.l3_short_max_tokens = 63`.
+The optional `--combined` flag adds this policy and yielding to the
+buffered arm in link or tool trials.
+
 ### Dense Q8 trials
 
 The [Q8 sweep](kernels/tests/bench_nemo_q8.cu) is an explicit build target.
@@ -456,7 +503,7 @@ and retain the same weights and tokenizer for every build.
 
 ### Native GPU diagnostics and overlap
 
-The following `[pipeline]` controls default to off. They are independent
+The following `[pipeline]` switches default to off. They are independent
 of speculative batch mode and do not reserve text slots.
 
 | Key | Behavior |
@@ -465,6 +512,7 @@ of speculative batch mode and do not reserve text slots.
 | `nemo_parallel_vision` | Use a single Pixtral worker with a private compute stream, staging buffers and scratch. The tiled path checks for cancellation after each group of three layers. |
 | `nemo_vision_cus` | Zero leaves the encoder stream unrestricted. For an explicit mask, enable parallel vision and request 1–60 compute units on a 60-CU device. The stream must pass a mask readback check. |
 | `nemo_async_link` | Use two pinned host slots and dedicated D2H and H2D streams for the stage link. |
+| `nemo_async_link_min_rows` | Minimum rows per buffered transfer (1–128, default 1). Smaller batches use direct copies. |
 
 Build the HIP test targets and the `prefill_trials` example. Run the
 following on an isolated dual-GPU host, with a matching eight-slot
