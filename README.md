@@ -408,12 +408,27 @@ alternating rounds. Timings cover only the measured components.
 ### Short arrivals and resource trials
 
 With `scheduler.nemo_yield_prefill = true`, an arriving text prompt
-of at most 64 tokens can interrupt a single long Nano text prefill.
+of at most 64 tokens by default can interrupt a single long Nano text prefill.
 Enable SRPF and `short_prefill_first` and leave mixed batches off.
 A free slot must be available. The feature defaults to false. It
 keeps the normal idle budget if no short request arrives. The
 `backend.nemo_prefill_yields` counter in `/v1/status` counts early
 returns between device batches. See the [scheduling details](ARCHITECTURE.md#native-nano-backend).
+
+Set `scheduler.nemo_yield_tokens` (64–256) to change both the arrival
+limit and the idle per-prompt completion limit. With
+`scheduler.nemo_yield_cached = true`, the arrival check also estimates
+remaining work for a bounded set of longer text prompts using in-memory
+checkpoints. The default checks only the input length.
+
+`scheduler.nemo_compact_labels = true` enables a compact transfer for
+single-prompt, one-token greedy logprob reads with 1–128 allowed IDs,
+no grammar, penalties or bias. Native decision reads still need the
+unmasked distribution. The default is dense. Track compact transfers
+in `backend.nemo_label_h2d_bytes` (IDs) and `nemo_label_d2h_bytes`
+(status and logits) separately from `nemo_logits_d2h_bytes` (dense).
+The trial profile accepts `yield_tokens`, `yield_cached` and
+`compact_labels` for these settings.
 
 Use the [resource driver](scripts/compare_nano_resources.py) on an
 isolated Linux host with two GPUs, board power sensors and a private

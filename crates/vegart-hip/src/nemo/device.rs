@@ -538,6 +538,31 @@ impl Greedy {
         })
     }
 
+    pub(super) fn labels(&mut self, stage: &mut Stage, ids: &[u32]) -> Result<Vec<f32>> {
+        if !(1..=BATCH).contains(&ids.len()) || ids.iter().any(|&i| i as usize >= VOCAB) {
+            return Err(VegaError::InvalidRequest("invalid Nano labels".into()));
+        }
+        region(&stage.logits, 0, VOCAB * 4)?;
+        let src = &mut self.staging.as_mut_slice()[..ids.len()];
+        src.copy_from_slice(ids);
+        self.params.put(&stage.stream, 0, src)?;
+        // SAFETY: one complete row and at most BATCH IDs, reusing the draw
+        // buffers and their zero status word on the same ordered stream.
+        check_status("nemo_labels", unsafe {
+            ffi::vegart_nemo_labels(
+                stage.logits.as_device_ptr().cast(), self.params.as_device_ptr().cast(),
+                ids.len() as u32, self.output.as_mut_device_ptr().cast(), stage.stream.raw(),
+            )
+        })?;
+        let data = &mut self.host.as_mut_slice()[..=ids.len()];
+        self.output.get(&stage.stream, 0, data)?;
+        if data[0] != 0 {
+            self.output.clear(0, 4)?;
+            return Err(VegaError::Internal("invalid Nano label row".into()));
+        }
+        Ok(data[1..].iter().copied().map(f32::from_bits).collect())
+    }
+
     pub(super) fn select(
         &mut self,
         stage: &mut Stage,

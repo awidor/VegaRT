@@ -859,6 +859,13 @@ unsafe extern "C" {
         desc: *const VegaSampleDesc,
         stream: VegaStreamHandle,
     ) -> VegaStatus;
+    pub fn vegart_nemo_labels(
+        logits: *const f32,
+        ids: *const u32,
+        count: u32,
+        output: *mut u32,
+        stream: VegaStreamHandle,
+    ) -> VegaStatus;
     pub fn vegart_nemo_sample(
         desc: *const VegaSampleDesc,
         params: *const u32,

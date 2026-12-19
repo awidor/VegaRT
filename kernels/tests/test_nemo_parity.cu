@@ -30,6 +30,35 @@ template <class T> struct Array {
     void push() { check(hipMemcpy(gpu, host.data(), host.size() * sizeof(T), hipMemcpyHostToDevice)); }
     void pull() { check(hipMemcpy(host.data(), gpu, host.size() * sizeof(T), hipMemcpyDeviceToHost)); }
 };
+void labels() {
+    Array<float> row(262144);
+    Array<unsigned> ids(128), out(129);
+    for (unsigned i = 0; i < row.host.size(); ++i) row.host[i] = float(i) - 1024.f;
+    for (unsigned i = 0; i < 128; ++i) ids.host[i] = 262143 - i * 1987;
+    ids.host[1] = 0;
+    auto run = [&](unsigned count) {
+        out.host[0] = 0;
+        row.push();
+        ids.push();
+        out.push();
+        require(vegart_nemo_labels(row.gpu, ids.gpu, count, out.gpu, nullptr) == 0, "labels");
+        out.pull();
+        return out.host[0];
+    };
+    for (unsigned n : {1, 2, 9, 104, 128}) {
+        require(run(n) == 0, "finite labels");
+        for (unsigned i = 0; i < n; ++i)
+            require(!std::memcmp(&row.host[ids.host[i]], &out.host[1 + i], 4), "label bits");
+    }
+    for (float x : {NAN, INFINITY, -INFINITY}) {
+        row.host[222222] = x;
+        require(run(2) != 0, "masked invalid logit");
+    }
+    row.host[222222] = 0;
+    ids.host[1] = 262144;
+    require(run(2) != 0, "invalid label");
+    std::puts("PASS Nano label bits and finite guard");
+}
 void selection() {
     Array<Row> rows(1);
     Array<unsigned> ids(TOP);
@@ -565,6 +594,7 @@ void recurrence_and_rollback() {
 } // namespace
 int main() {
     check(hipSetDevice(0));
+    labels();
     selection();
     sparse_graphs();
     routing();

@@ -39,6 +39,9 @@ struct Profile {
     mixed: bool,
     short_prefill_first: Option<bool>,
     yield_prefill: Option<bool>,
+    yield_tokens: Option<usize>,
+    yield_cached: Option<bool>,
+    compact_labels: Option<bool>,
     short_us_per_mib: Option<u64>,
     short_max_tokens: Option<usize>,
     // Reopen only the immediately preceding private L3, never the configured directory.
@@ -92,6 +95,15 @@ impl Profile {
         }
         if let Some(enabled) = self.yield_prefill {
             cfg.scheduler.nemo_yield_prefill = enabled;
+        }
+        if let Some(n) = self.yield_tokens {
+            cfg.scheduler.nemo_yield_tokens = n;
+        }
+        if let Some(on) = self.yield_cached {
+            cfg.scheduler.nemo_yield_cached = on;
+        }
+        if let Some(on) = self.compact_labels {
+            cfg.scheduler.nemo_compact_labels = on;
         }
         if let Some(value) = self.short_us_per_mib {
             cfg.cache.l3_short_min_us_per_mib = value;
@@ -322,6 +334,9 @@ mod tests {
             mixed: false,
             short_prefill_first: None,
             yield_prefill: None,
+            yield_tokens: None,
+            yield_cached: None,
+            compact_labels: None,
             short_us_per_mib: None,
             short_max_tokens: None,
             reopen_l3: false,
@@ -357,6 +372,18 @@ mod tests {
         assert!(trial.scheduler.short_prefill_first);
         assert!(!cfg.scheduler.short_prefill_first);
         p.yield_prefill = Some(true);
+        for n in [63, 257] {
+            p.yield_tokens = Some(n);
+            assert!(p.apply(&cfg).is_err());
+        }
+        p.yield_tokens = Some(128);
+        p.yield_cached = Some(true);
+        p.compact_labels = Some(true);
+        let scheduler = p.apply(&cfg).unwrap().scheduler;
+        assert_eq!(scheduler.nemo_yield_tokens, 128);
+        assert!(scheduler.nemo_yield_cached && scheduler.nemo_compact_labels);
+        assert_eq!(cfg.scheduler.nemo_yield_tokens, 64);
+        assert!(!cfg.scheduler.nemo_yield_cached && !cfg.scheduler.nemo_compact_labels);
         p.short_us_per_mib = Some(4000);
         let trial = p.apply(&cfg).unwrap();
         assert!(trial.scheduler.nemo_yield_prefill);

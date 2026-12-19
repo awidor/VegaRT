@@ -767,6 +767,11 @@ pub struct BackendStats {
     /// Dense Nano target logits downloaded, including final prefill rows.
     #[serde(default)]
     pub nemo_logits_d2h_bytes: u64,
+    /// Compact prefill IDs sent and status plus selected logits returned.
+    #[serde(default)]
+    pub nemo_label_h2d_bytes: u64,
+    #[serde(default)]
+    pub nemo_label_d2h_bytes: u64,
     pub mixed_batch_sweeps: u64,
     pub mixed_decode_tokens: u64,
     pub mixed_prefill_tokens: u64,
@@ -835,11 +840,16 @@ pub trait StageBackend: Send + Sync {
     /// Execute a nonempty solo slice. Return the committed prefix length relative
     /// to its start and exactly the outputs for that prefix. An early return
     /// must finish device work before the caller releases unconsumed pages.
+    /// Nonempty labels request a compact final row in exactly that order.
     fn execute_prefill_until(
         &self,
         slice: &SeqExecutionSlice,
         _waiting: &dyn Fn() -> bool,
+        labels: &[u32],
     ) -> Result<(usize, Vec<PrefillStepOutput>)> {
+        if !labels.is_empty() {
+            return Err(vegart_core::VegaError::InvalidRequest("unsupported compact row".into()));
+        }
         Ok((slice.tokens.len(), self.execute_prefill_batch(std::slice::from_ref(slice))?))
     }
 

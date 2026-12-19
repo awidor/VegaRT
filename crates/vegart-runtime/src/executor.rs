@@ -714,6 +714,7 @@ impl<B: StageBackend> StageExecutor<B> {
                                         &plan.slices,
                                         &mixed_out.prefill_outputs,
                                         self.backend.as_ref(),
+                                        &[],
                                     )
                                 })
                         {
@@ -728,7 +729,7 @@ impl<B: StageBackend> StageExecutor<B> {
                             return Err(e);
                         }
 
-                        self.commit_prefill_outputs(&plan, mixed_out.prefill_outputs);
+                        self.commit_prefill_outputs(&plan, mixed_out.prefill_outputs, &[]);
                         let dec_out = self.spec.finish_mixed_decode(
                             self.backend.as_ref(),
                             &mut self.hicache,
@@ -1332,13 +1333,13 @@ impl<B: StageBackend> StageExecutor<B> {
                 Err(e) => return Err(self.fail_interleaved_prefill(None, seq_idx, e)),
             };
             if let Err(e) =
-                validate_prefill_outputs(&plan.slices, std::slice::from_ref(&out), backend.as_ref())
+                validate_prefill_outputs(&plan.slices, std::slice::from_ref(&out), backend.as_ref(), &[])
             {
                 return Err(self.fail_interleaved_prefill(None, seq_idx, e));
             }
             self.interleaved_prefill_tokens += plan.slices[0].tokens.len() as u64;
             self.interleaved_lane_secs += lane_started.elapsed().as_secs_f64();
-            self.commit_prefill_outputs(&plan, vec![out]);
+            self.commit_prefill_outputs(&plan, vec![out], &[]);
         }
 
         if let Some(e) = decode_err {
@@ -1377,17 +1378,35 @@ impl<B: StageBackend> StageExecutor<B> {
         e
     }
 
-    fn run_prefill_plan(&mut self, plan: &mut PrefillBatchPlan) -> Result<Vec<PrefillStepOutput>> {
+    fn compact_labels(&self, plan: &PrefillBatchPlan) -> Vec<u32> {
+        if self.cfg.scheduler.nemo_compact_labels && self.backend.supports_nano_decode_policy()
+            && matches!(plan.slices.as_slice(), [s] if s.compute_final_logits)
+        {
+            let seq = &self.scheduler.active_sequences()[plan.seq_indices[0]];
+            if seq.grammar.is_none() {
+                return seq.sampling.compact_labels(self.backend.vocab_size());
+            }
+        }
+        Vec::new()
+    }
+
+    fn run_prefill_plan(
+        &mut self, plan: &mut PrefillBatchPlan, labels: &[u32],
+    ) -> Result<Vec<PrefillStepOutput>> {
         let cfg = &self.cfg.scheduler;
         let eligible = cfg.nemo_yield_prefill && cfg.short_prefill_first && cfg.srpf_prefill_enabled
             && !cfg.mixed_batch_enabled && self.backend.supports_nano_decode_policy()
             && self.scheduler.active_len() == 1 && self.scheduler.free_slot_count() > 0
             && matches!(plan.slices.as_slice(), [s] if s.tokens.len() > 256 && s.image_spans.is_empty());
-        let Some(commands) = self.commands.upgrade().filter(|_| eligible) else {
+        let commands = eligible.then(|| self.commands.upgrade()).flatten();
+        if commands.is_none() && labels.is_empty() {
             return self.backend.execute_prefill_batch(&plan.slices);
-        };
+        }
         let slice = &plan.slices[0];
-        let (done, outputs) = self.backend.execute_prefill_until(slice, &|| commands.short_waiting())?;
+        let waiting = || commands.as_ref().is_some_and(|queue| {
+            queue.short_waiting(cfg.nemo_yield_tokens, cfg.nemo_yield_cached.then_some(&self.hicache))
+        });
+        let (done, outputs) = self.backend.execute_prefill_until(slice, &waiting, labels)?;
         if done != slice.tokens.len() {
             self.shorten_prefill(plan, done)?;
         }
@@ -1416,7 +1435,8 @@ impl<B: StageBackend> StageExecutor<B> {
     fn execute_prefill_plan(&mut self, mut plan: PrefillBatchPlan) -> Result<bool> {
         self.publish_status_snapshot();
         let started = Instant::now();
-        let outputs = match self.run_prefill_plan(&mut plan) {
+        let labels = self.compact_labels(&plan);
+        let outputs = match self.run_prefill_plan(&mut plan, &labels) {
             Ok(out) => out,
             Err(e) => {
                 let _ = self.backend.quiesce();
@@ -1431,7 +1451,7 @@ impl<B: StageBackend> StageExecutor<B> {
         };
 
         let elapsed = started.elapsed();
-        if let Err(e) = validate_prefill_outputs(&plan.slices, &outputs, self.backend.as_ref()) {
+        if let Err(e) = validate_prefill_outputs(&plan.slices, &outputs, self.backend.as_ref(), &labels) {
             let _ = self.backend.quiesce();
             for &seq_idx in &plan.seq_indices {
                 self.scheduler.active_sequences_mut()[seq_idx].emit_error(e.to_string());
@@ -1442,7 +1462,7 @@ impl<B: StageBackend> StageExecutor<B> {
         }
 
         self.hicache.record_prefill(plan.slices.iter().map(|s| s.tokens.len()).sum(), elapsed);
-        self.commit_prefill_outputs(&plan, outputs);
+        self.commit_prefill_outputs(&plan, outputs, &labels);
         Ok(true)
     }
 
@@ -1465,6 +1485,7 @@ impl<B: StageBackend> StageExecutor<B> {
         &mut self,
         plan: &PrefillBatchPlan,
         outputs: Vec<PrefillStepOutput>,
+        labels: &[u32],
     ) {
         // Advance ALL cursors first so backend state and sequence cursors stay 100% synchronized!
         for (&seq_idx, slice) in plan.seq_indices.iter().zip(plan.slices.iter()) {
@@ -1586,12 +1607,13 @@ impl<B: StageBackend> StageExecutor<B> {
                             }
                             None => None,
                         };
-                        let sampled = seq.sampler.sample(
-                            &final_logits,
-                            &seq.sampling,
-                            &seq.token_counts,
-                            mask.as_ref(),
-                        )?;
+                        let sampled = if labels.is_empty() {
+                            seq.sampler.sample(
+                                &final_logits, &seq.sampling, &seq.token_counts, mask.as_ref(),
+                            )?
+                        } else {
+                            seq.sampler.sample_labels(&final_logits, labels)?
+                        };
                         let (finished, lat) = commit_one_token(seq, sampled, false)?;
                         Ok((finished, Some(lat)))
                     })();
@@ -1745,13 +1767,14 @@ impl<B: StageBackend> StageExecutor<B> {
 /// Strictly validate EVERY prefill output BEFORE advancing cursors or persisting checkpoints:
 /// - exact output count & `seq_id` order,
 /// - exact `final_logits.is_some() == slice.compute_final_logits` (rejects unexpected logits on incomplete chunk!),
-/// - exact `vocab_size` and finiteness of all logits,
+/// - exact dense or requested compact width and finiteness of returned logits,
 /// - exact requested `checkpoint.prefix_len` subset (no out-of-range / duplicate offsets that could poison or panic!),
 /// - exact GDN and tap snapshot byte sizes.
 fn validate_prefill_outputs(
     slices: &[vegart_hip::SeqExecutionSlice],
     outputs: &[PrefillStepOutput],
     backend: &dyn StageBackend,
+    labels: &[u32],
 ) -> Result<()> {
     if outputs.len() != slices.len() {
         return Err(VegaError::Internal(format!(
@@ -1760,7 +1783,7 @@ fn validate_prefill_outputs(
             slices.len()
         )));
     }
-    let vocab_size = backend.vocab_size();
+    let width = if labels.is_empty() { backend.vocab_size() } else { labels.len() };
     let gdn_bytes = backend.gdn_snapshot_bytes();
     let tap_bytes = backend.tap_snapshot_bytes();
 
@@ -1780,9 +1803,9 @@ fn validate_prefill_outputs(
             )));
         }
         if let Some(logits) = &o.final_logits {
-            if logits.len() != vocab_size {
+            if logits.len() != width {
                 return Err(VegaError::Internal(format!(
-                    "prefill output logit width {} != vocab_size {vocab_size} for {}",
+                    "prefill output logit width {} != expected {width} for {}",
                     logits.len(),
                     s.seq_id
                 )));

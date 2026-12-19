@@ -162,6 +162,21 @@ impl SamplingParams {
             || self.presence_penalty != 0.0
     }
 
+    /// Sorted IDs preserve both dense FP64 summation order and argmax ties.
+    pub fn compact_labels(&self, vocab: usize) -> Vec<u32> {
+        if self.max_tokens != 1 || self.temperature != 0.0 || !self.logprobs
+            || !self.logprob_token_ids.is_empty() || self.has_penalties()
+            || !self.logit_bias.is_empty() || !(1..=128).contains(&self.allowed_token_ids.len())
+            || self.allowed_token_ids.iter().any(|&i| i as usize >= vocab)
+        {
+            return Vec::new();
+        }
+        let mut ids = self.allowed_token_ids.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     #[inline]
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0 || self.top_k == 1
@@ -633,6 +648,22 @@ impl SequenceSampler {
 
     pub fn next_uniform_f64(&mut self) -> f64 {
         self.rng.r#gen::<f64>()
+    }
+
+    /// The caller has already checked the full row and excluded grammar and penalties.
+    pub fn sample_labels(&mut self, row: &[f32], ids: &[u32]) -> Result<SampledToken> {
+        if row.len() != ids.len() || ids.is_empty() || ids.windows(2).any(|p| p[0] >= p[1]) {
+            return Err(VegaError::Internal("invalid compact label row".into()));
+        }
+        let params = SamplingParams {
+            logprobs: true, top_logprobs: ids.len(), ..SamplingParams::greedy(1)
+        };
+        let mut result = self.sample(row, &params, &HashMap::new(), None)?;
+        result.token_id = TokenId::new(ids[result.token_id.as_usize()]);
+        for entry in &mut result.top_logprobs {
+            entry.token_id = TokenId::new(ids[entry.token_id.as_usize()]);
+        }
+        Ok(result)
     }
 
     /// Sample one token and compute exact FP64 logprobs on the prepared logits.
@@ -1145,6 +1176,29 @@ mod tests {
         assert_eq!(read.top_logprobs[1], baseline.top_logprobs[1]);
         params.logprob_token_ids.push(TokenId(4));
         assert!(sampler.sample(&logits, &params, &HashMap::new(), None).is_err());
+    }
+
+    #[test]
+    fn compact_labels_match_dense_ties_extremes_and_nonmonotonic_ids() {
+        let mut sampler = SequenceSampler::new(None);
+        let mut p = SamplingParams {
+            allowed_token_ids: vec![6, 2, 1, 6, 4], logprobs: true, top_logprobs: 1,
+            ..SamplingParams::greedy(1)
+        };
+        for peak in [7.0, f32::MAX, -0.5] {
+            let row = [9., -2., peak, 0., -100., 0., peak];
+            let ids = p.compact_labels(row.len());
+            assert_eq!(ids, [1, 2, 4, 6]);
+            let short: Vec<_> = ids.iter().map(|&i| row[i as usize]).collect();
+            let dense = sampler.sample(&row, &p, &HashMap::new(), None).unwrap();
+            assert_eq!(sampler.sample_labels(&short, &ids).unwrap(), dense);
+        }
+        assert!(p.compact_labels(6).is_empty());
+        p.temperature = 0.5;
+        assert!(p.compact_labels(7).is_empty());
+        p.temperature = 0.0;
+        p.frequency_penalty = 0.4;
+        assert!(p.compact_labels(7).is_empty());
     }
 
     #[test]

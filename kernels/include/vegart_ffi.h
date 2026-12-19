@@ -472,6 +472,12 @@ VegaStatus vegart_gpu_sample_batch(
 );
 /* Device params: min_p float bits, uncapped flag, uniform low/high words.
  * An output of UINT32_MAX requests dense CPU sampling for that sequence. */
+/* One dense Nano row, count device IDs (1..128), output status + count FP32 words.
+ * Status must be zero on entry. Checks every vocabulary entry, including masked IDs. */
+VegaStatus vegart_nemo_labels(
+    const float* logits, const uint32_t* ids, uint32_t count,
+    uint32_t* output, VegaStreamHandle stream
+);
 VegaStatus vegart_nemo_sample(
     const VegaSampleDesc* desc, const uint32_t* params,
     void* scratch, size_t scratch_bytes, VegaStreamHandle stream

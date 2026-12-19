@@ -585,6 +585,202 @@ prompts with small uncached suffixes and image-prefill interruption
 are outside this timing claim. A waiting text request must have at
 most 64 input tokens before cache lookup to trigger a yield.
 
+### Single-token reads and longer arrivals
+
+The reference was `e4ea697` with the optional 64-token yield policy
+enabled. On the same two 32 GiB MI50s at 180 W each, replayed the
+reference settings in the candidate and alternated them with
+`nemo_yield_tokens = 128`, `nemo_yield_cached = true` and
+`nemo_compact_labels = true`. The [trial server](crates/vegart-cli/examples/prefill_trials.rs)
+rebuilt the engine and private L3 per arm. Eight slots, SRPF, separate
+2048/128 prefill budgets, two decode steps, adaptive drafts up to three,
+batch mode 3, tiled parallel vision, device timings, buffered stage
+link from 64 rows, graphs off. On-demand clocks with a 30 s hold.
+Reversed arm order every round. All reads used temperature zero,
+one output token, logprobs and no thinking.
+
+A synthetic client asked for a capital with two options, then swapped
+them. The four-read repeat case used both orders twice. The distinct
+case used both orders, a binary question and a three-level scale.
+Wall times include loopback HTTP and client processing. CPU ms combine
+server and harness. Board joules include both devices through the reply.
+Short samples have limited power resolution. Four paired rounds,
+medians with ranges across rounds. Each warm round averages 12 identical
+calls after one primer. CPU and energy for warm calls are per call.
+
+| Input | Reference ms | Candidate ms | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: |
+| 107 tokens cold | 269 (267–279) | 265 (261–266) | 240 / 229 | 49.8 / 48.1 |
+| Warm, 3 tokens replayed | 25.6 (25.4–26.7) | 23.9 (23.3–24.8) | 31.3 / 29.6 | 5.1 / 4.2 |
+| Four reads with repeats, serial | 522 (516–557) | 515 (512–519) | 534 / 519 | 105 / 106 |
+| Four distinct reads, serial | 759 (753–761) | 756 (751–769) | 741 / 746 | 172 / 171 |
+
+For two allowed IDs, counters showed 8 B H2D and 12 B D2H (including
+status) in place of a 1,048,576 B dense download. Four distinct solo
+rows returned 52 B. The forward still computes the full vocabulary.
+Gathering reduces transfer and host normalization work. The small cold
+timing differences alone are inconclusive. Native unmasked reads retain
+the full distribution for absolute probability mass and argmax diagnostics.
+
+Client-side reuse of identical validated reads within one request cut
+the repeated case to 466 ms, 437 CPU ms and 96 J. Submitting all four
+concurrently cost 630 ms and 115 J for repeats but took 725 ms and 145 J
+for distinct questions. With a serial first read and up to three in
+flight afterwards, distinct questions took 731 ms and 150 J. Two at a
+time took 772 ms. Concurrent submissions can recompute shared prefixes
+and coalesced rows retain dense downloads. No automatic fan-out or
+cross-request result cache was added.
+
+With 2,112 padding tokens before the same tasks (two reversed rounds),
+the four serial reads took 6.22 / 6.21 s for the old / compact path.
+Uncached work totalled 4,642 tokens. The first changed instructions
+reused only 1,024 tokens. A later fork checkpoint let the fourth read
+reuse 2,168. Parallel submission of all four took 8.05 s, 5,786
+uncached tokens and 2,429 J versus 1,936 J serial. Launching three
+after the first ranged from 4.74 to 7.80 s. Prefix availability at
+admission matters more here than saving the logit download.
+Two rounds per native route with four mixed questions gave 448 / 450 ms
+for Decisions and 448 / 447 ms for System One, with four dense rows each.
+A 320 × 180 image and one masked question took 1,023 / 997 ms with
+overlapping ranges. A seven-question set including 104 labels and a
+ten-level scale returned 528 B of status and logits versus 7 MiB.
+
+**Arrival test.** Submit the 107-token question 80 ms after a cold
+2,334-token prefill becomes active. Four rounds. The longer prompt
+requested at most eight tokens with top-five logprobs. Time through the
+one-token reply, long time to first content and long total time in ms.
+
+| Limit and options | Question (range) | Long first / total | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: |
+| 64 | 3,374 (3,368–3,384) | 3,472 / 3,490 | 1,858 | 1,007 |
+| 128, dense | 438 (437–442) | 3,389 / 3,408 | 1,597 | 1,010 |
+| 128, cached and compact | 436 (436–439) | 3,392 / 3,411 | 1,597 | 1,012 |
+| 256, cached and compact | 437 (435–441) | 3,394 / 3,412 | 1,603 | 1,017 |
+
+The latency gain comes from scheduling. The sum of both cards'
+prefill, decode, draft and vision event times increased from 5.19 to
+5.26 s with the 128-token policy. Board energy was close. For a
+174-token arrival only the 256-token setting reduced the wait
+(3,393 to 532 ms, long total 3,512 to 3,503 ms, two pairs).
+A 296-token arrival waited about 3.57 s throughout. At a 450 ms offset
+the 107-token case went from 3,005 to 485 ms with the 128-token policy.
+With a concurrent 640 × 360 image, waits were 567 / 542 ms, image
+completion 1,755 / 1,681 ms and neither run interrupted image work.
+
+After priming a 2,220-token question, replaying the final four tokens
+beside a long prefill took 2,494 / 202 ms. The neighbour took 3,118 /
+3,191 ms, CPU time rose from 1,229 to 1,415 ms and board energy was
+947 J in both arms. With the choices swapped, 1,196 tokens still had
+to run, so there was no yield and latency stayed near 4.68 s.
+Two pairs per case. Long cache probes are bounded and advisory. The
+read-only check cannot see checkpoints stored only on disk.
+
+Add one to six short arithmetic streams beside the 107-token
+question and long prefill, two pairs per size. Median wait in ms with
+64 / 128 (cached, compact). A pending arithmetic stream already
+triggers an interruption at 64. The idle completion rule determines
+whether all short requests return before the resumed long neighbour.
+
+| Slots | Question | Slowest additional first token | Long total | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 | 3,058 / 527 | 3,055 / 523 | 3,803 / 3,546 | 2,157 / 1,820 | 1,040 / 1,019 |
+| 4 | 3,081 / 589 | 3,079 / 586 | 3,840 / 3,624 | 2,195 / 1,912 | 1,076 / 1,056 |
+| 5 | 3,155 / 638 | 3,153 / 636 | 4,034 / 3,685 | 2,566 / 1,958 | 1,097 / 1,054 |
+| 6 | 3,179 / 707 | 3,177 / 705 | 4,080 / 3,765 | 2,616 / 2,048 | 1,059 / 1,080 |
+| 7 | 3,161 / 782 | 3,159 / 779 | 4,139 / 3,857 | 2,543 / 2,156 | 1,090 / 1,088 |
+| 8 | 3,192 / 836 | 3,190 / 833 | 4,175 / 3,931 | 2,602 / 2,224 | 1,123 / 1,098 |
+
+At eight slots the question ranged from 3,191–3,194 / 830–842 ms.
+The compact path correctly stayed inactive on coalesced rows. Energy
+varied in both directions. No general energy saving follows from these
+small samples.
+
+**Attribution and checks.** A separate diagnostic build timed two
+paired rounds. For the 107-token question beside a long prefill,
+template plus tokenization took 0.52 / 0.40 ms, waiting for the
+actor's submission reply 2,463 / 178 ms, then 908 / 257 ms to the
+first token. That last interval includes admission, other scheduled
+work, prefill and sampling. An isolated warm read spent 2.81 / 2.59 ms
+matching and restoring cache state and 1.07 / 0.005 ms sampling
+(24 calls per arm). The final synchronized read took 8.31 / 8.24 ms
+including outstanding device work. These are nested intervals.
+No isolated PCIe latency is inferred from them.
+
+Across 202 profiles (10 reference, 176 candidate including controls,
+16 diagnostic), all 24 workloads matched their answer and logprob
+checks. Single-token classification exceeded 95% mass in both option
+orders. Native distributions matched. Checks included 247 workspace
+tests, seven trial tests, Clippy, zero spill on 876 kernels and all
+13 CTests. [Kernel parity](kernels/tests/test_nemo_parity.cu) checked
+bitwise gather and masked NaN/Inf rejection. The five-path gate had
+zero maximum logprob difference. Sampling at positive temperature,
+structured output, elastic vision, parked, radix, L2, L3 reopen and
+fork-point replays passed. The two-turn [tool workload](scripts/compare_nano_q8.py)
+used the recommended seeded sampling with thinking, two rounds per
+binary in reverse order. Both output digests matched, with 17,656
+cached tokens in turn two. Decode was 87.6–90.6 tokens/s, ITL
+11.04–11.41 ms, acceptance 67.1–68.6%, 664,731,648 B state and
+123,159,296 B KV downloads per run, two L3 writes and no L3 errors.
+
+**Decision.** Retain 64, cache estimation off and compact labels off
+as portable defaults. Prefer the 128-token cached and compact profile
+on this hardware for interactive, masked one-token work. It bounds
+each short member at half the larger trial limit and has coverage
+through eight slots. Evaluate 256 separately with repeated medium
+arrivals and multiple competing streams before broadening that
+recommendation. Revert the three trial controls to their defaults
+to recover the previous policy.
+
+**Reproduction.** Build the [loopback trial server](README.md#short-arrivals-and-resource-trials)
+and use the settings above. Run the following transfer and scheduling
+probe from the repository root with `NANO_CONFIG` set. It uses synthetic
+token IDs to match the request lengths. Client rendering and HTTP
+wrapper costs in the tables depend on the caller. For the semantic
+checks run [verify_decisions.py](scripts/verify_decisions.py) against a
+separate private trial profile.
+
+```bash
+PYTHONPATH=scripts python3 - <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import os, time
+from compare_prefill import body, complete, profiles, status, wait_idle
+from compare_nano_engine import SCHEDULER
+from verify_and_bench import http_json
+arms = [(64, False, False), (128, True, True), (128, False, False), (256, True, True)]
+with profiles("target/release/examples/prefill_trials", os.environ["NANO_CONFIG"]) as (start, _, advance):
+    for n in (107, 174, 296, 2220):
+        for i in range(4 if n == 107 else 2):
+            for limit, cached, compact in arms[::1 if i % 2 == 0 else -1]:
+                url = start(dict(SCHEDULER, short_prefill_first=True, yield_prefill=True,
+                                 yield_tokens=limit, yield_cached=cached, compact_labels=compact))
+                req = dict(prompt=[1234]*n, temperature=0, max_tokens=1,
+                           allowed_token_ids=[26875,4513], logprobs=1)
+                def read():
+                    return http_json(url, "/v1/completions", req, timeout=60)
+                if n == 2220:
+                    http_json(url, "/v1/completions", dict(req, prompt=req["prompt"][:-4]))
+                    wait_idle(url)
+                text = "Read this list:" + " green"*2304 + "\nReply only with the number 713."
+                lead = body(status(url)["model_id"], text, 8)
+                with ThreadPoolExecutor(1) as pool:
+                    f = pool.submit(complete, url, lead)
+                    deadline = time.monotonic() + 5
+                    while not status(url)["active_sequences"]:
+                        if f.done() or time.monotonic() >= deadline:
+                            raise RuntimeError("no active prefill")
+                        time.sleep(.005)
+                    time.sleep(.08)
+                    result, ms = read()
+                    _, usage = f.result()
+                stats = wait_idle(url)["backend"]
+                print(n, limit, cached, compact, ms, usage["ms"], stats["nemo_prefill_yields"], result["usage"])
+                advance()
+PY
+```
+
+For the 2,220-token probe, inspect the reported cache hit before
+interpreting the result. The primer saves a 2,216-token request-end checkpoint to model a short suffix.
+
 ### Short checkpoint admission under load
 
 The [admission driver](scripts/compare_nano_resources.py) builds twelve

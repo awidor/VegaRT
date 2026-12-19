@@ -1562,6 +1562,33 @@ extern "C" VegaStatus vegart_gpu_sample_batch_fast(
 
 // params consists of four device planes: min_p as float bits, uncapped
 // flag, and low/high words of the previewed double-precision uniform.
+namespace {
+__global__ void nano_labels(const float* logits, const uint32_t* ids, uint32_t count,
+                            uint32_t* output) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    bool bad = false;
+    for (unsigned j = i; j < 262144; j += gridDim.x * blockDim.x)
+        bad |= !isfinite(logits[j]);
+    if (i < count) {
+        const unsigned id = ids[i];
+        if (id < 262144)
+            output[1 + i] = __float_as_uint(logits[id]);
+        else
+            bad = true;
+    }
+    if (bad) atomicOr(output, 1u);
+}
+}
+
+extern "C" VegaStatus vegart_nemo_labels(
+    const float* logits, const uint32_t* ids, uint32_t count,
+    uint32_t* output, VegaStreamHandle stream
+) {
+    if (!logits || !ids || !output || !count || count > 128) return VEGA_ERR_INVALID_ARG;
+    nano_labels<<<256, 256, 0, reinterpret_cast<hipStream_t>(stream)>>>(logits, ids, count, output);
+    return vegart::status_from_hip(hipGetLastError());
+}
+
 extern "C" VegaStatus vegart_nemo_sample(
     const VegaSampleDesc* desc, const uint32_t* params,
     void* scratch, size_t scratch_bytes, VegaStreamHandle stream

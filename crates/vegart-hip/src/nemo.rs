@@ -426,6 +426,7 @@ impl NemoBackend {
         dec: &[DecodeSeqInput],
         prefill: &[SeqExecutionSlice],
         mut interrupt: Option<&mut dyn FnMut(usize) -> bool>,
+        labels: &[u32],
     ) -> Result<MixedBatchOutput> {
         let mut state = self.lock();
         let mut decoded = Vec::with_capacity(dec.len());
@@ -506,9 +507,17 @@ impl NemoBackend {
                 break;
             }
             state.forward(&b)?;
-            let mut logits = state.collect_rows(
-                &b, if first { dec } else { &[] }, decode_rows, members.is_empty(), &mut decoded,
-            )?;
+            let mut logits = if !labels.is_empty() && b.outputs != 0 {
+                let Inner { greedy, stages, stats, .. } = &mut *state;
+                let row = greedy.labels(&mut stages[1], labels)?;
+                stats.nemo_label_h2d_bytes += 4 * labels.len() as u64;
+                stats.nemo_label_d2h_bytes += 4 * (labels.len() as u64 + 1);
+                vec![row].into_iter()
+            } else {
+                state.collect_rows(
+                    &b, if first { dec } else { &[] }, decode_rows, members.is_empty(), &mut decoded,
+                )?
+            };
             pending_stage1 = b.outputs == 0;
             first = false;
             if members.is_empty() {
@@ -613,12 +622,13 @@ impl StageBackend for NemoBackend {
         &self,
         slices: &[SeqExecutionSlice],
     ) -> Result<Vec<PrefillStepOutput>> {
-        Ok(self.execute(&[], slices, None)?.prefill_outputs)
+        Ok(self.execute(&[], slices, None, &[])?.prefill_outputs)
     }
     fn execute_prefill_until(
         &self,
         slice: &SeqExecutionSlice,
         waiting: &dyn Fn() -> bool,
+        labels: &[u32],
     ) -> Result<(usize, Vec<PrefillStepOutput>)> {
         let mut completed = slice.tokens.len();
         let mut stop = |count: usize| {
@@ -628,11 +638,11 @@ impl StageBackend for NemoBackend {
             completed = count;
             true
         };
-        let result = self.execute(&[], std::slice::from_ref(slice), Some(&mut stop))?;
+        let result = self.execute(&[], std::slice::from_ref(slice), Some(&mut stop), labels)?;
         Ok((completed, result.prefill_outputs))
     }
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
-        Ok(self.execute(inputs, &[], None)?.decode_outputs)
+        Ok(self.execute(inputs, &[], None, &[])?.decode_outputs)
     }
     fn execute_decode_pipeline(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>> {
         if inputs.len() < 2 {
@@ -660,7 +670,7 @@ impl StageBackend for NemoBackend {
     }
 
     fn execute_mixed_batch(&self, batch: &MixedBatchInput) -> Result<MixedBatchOutput> {
-        self.execute(&batch.decode_slices, &batch.prefill_slices, None)
+        self.execute(&batch.decode_slices, &batch.prefill_slices, None, &[])
     }
     fn draft_dflash2_batch(&self, req: &DraftBatchInput) -> Result<DraftBatchOutput> {
         let mut state = self.lock();

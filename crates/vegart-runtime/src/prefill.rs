@@ -212,7 +212,7 @@ impl CoalescedPrefillPlanner {
             // decoder, let a whole burst of individually short prompts
             // finish before appending a long neighbour. It ages normally.
             let delay_long = if idle {
-                all_short && rem_prompt > 2 * blk_toks
+                all_short && rem_prompt > (2 * blk_toks).max(self.cfg.nemo_yield_tokens)
             } else {
                 total_tokens <= blk_toks && rem_prompt > remaining_budget
             };
@@ -395,7 +395,7 @@ impl CoalescedPrefillPlanner {
             total_tokens += chunk_len;
             remaining_budget -= chunk_len;
             all_complete &= chunk_len == rem_prompt;
-            all_short &= chunk_len <= blk_toks;
+            all_short &= chunk_len <= self.cfg.nemo_yield_tokens;
         }
 
         // 4) Track per-sequence prefill service so starved requests rotate to the front next tick!
@@ -482,6 +482,27 @@ mod tests {
                 .unwrap().unwrap();
             assert_eq!(plan.slices.len(), expected);
             assert_eq!(active[0].prefill_skips, usize::from(size <= 64));
+        }
+    }
+
+    #[test]
+    fn idle_limit_applies_per_remaining_prompt_and_preserves_aging() {
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        for (limit, size, count) in [(64, 107, 2), (128, 128, 1), (128, 129, 2), (256, 200, 1)] {
+            let mut cache = HiCache::new(HiCacheConfig {
+                l1_block_capacity: 128, ..HiCacheConfig::default()
+            }).unwrap();
+            let planner = CoalescedPrefillPlanner::new(SchedulerConfig {
+                short_prefill_first: true,
+                nemo_yield_prefill: true,
+                nemo_yield_tokens: limit,
+                ..SchedulerConfig::default()
+            }, None);
+            let mut active = vec![mk_prefill_seq(1, 0, 900), mk_prefill_seq(2, 1, size)];
+            let plan = planner.build_batch_with_budget(&backend, &mut cache, &mut active, 2048)
+                .unwrap().unwrap();
+            assert_eq!(plan.slices.len(), count);
+            assert_eq!(active[0].prefill_skips, usize::from(count == 1));
         }
     }
 

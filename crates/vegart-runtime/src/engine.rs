@@ -112,12 +112,35 @@ impl CommandQueue {
     }
 
     // Never block a device batch or remove commands outside the actor loop.
-    pub(crate) fn short_waiting(&self) -> bool {
-        self.queue.try_lock().is_ok_and(|q| q.iter().take(64).any(|cmd| {
-            matches!(cmd, EngineCommand::Submit { req, reply }
-                if !reply.is_closed() && !req.has_images
-                    && !req.cancel_flag.load(Ordering::Acquire)
-                    && (1..=vegart_core::ids::TOKENS_PER_BLOCK as usize).contains(&req.prompt_tokens.len()))
+    pub(crate) fn short_waiting(
+        &self,
+        limit: usize,
+        cache: Option<&vegart_cache::HiCache>,
+    ) -> bool {
+        let Ok(q) = self.queue.try_lock() else { return false };
+        let mut probes = Vec::new();
+        // Bound both lock-held copying and lookup work. The queue stays
+        // untouched and the real admission lookup remains authoritative.
+        let mut budget = 32_768;
+        for cmd in q.iter().take(64) {
+            let EngineCommand::Submit { req, reply } = cmd else { continue };
+            if reply.is_closed() || req.has_images || req.cancel_flag.load(Ordering::Acquire) {
+                continue;
+            }
+            let n = req.prompt_tokens.len();
+            if (1..=limit).contains(&n) {
+                return true;
+            }
+            if cache.is_some() && n > limit && n <= budget && probes.len() < 4 {
+                probes.push(req.prompt_tokens.clone());
+                budget -= n;
+            }
+        }
+        drop(q);
+        cache.is_some_and(|cache| probes.iter().any(|tokens| {
+            // Admission always replays at least the last token for logits.
+            let atoms = vegart_core::PrefixAtom::build_sequence(&tokens[..tokens.len()-1], &[]);
+            tokens.len().saturating_sub(cache.peek_lpm_score(&atoms)) <= limit
         }))
     }
 
@@ -133,6 +156,50 @@ impl CommandQueue {
         let (mut q, _) = self.cvar.wait_timeout(q, timeout).ok()?;
         q.pop_front()
     }
+}
+
+#[test]
+fn short_waiting_is_bounded_read_only_and_ignores_cancelled_or_image_work() {
+    use vegart_cache::{HiCache, HiCacheConfig};
+    use vegart_core::{PrefixAtom, ReqId, TokenId};
+    use vegart_hip::{MockBackendConfig, MockStageBackend};
+    let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+    let mut cache = HiCache::new(HiCacheConfig {
+        l1_block_capacity: 64, ..HiCacheConfig::default()
+    }).unwrap();
+    let prefix = vec![TokenId::new(5); 512];
+    let mut blocks = Vec::new();
+    cache.ensure_sequence_blocks_for_append(&backend, &mut blocks, 0, prefix.len()).unwrap();
+    cache.insert_checkpoint(
+        &backend, &PrefixAtom::build_sequence(&prefix, &[]), &blocks,
+        vec![0; backend.gdn_snapshot_bytes()], vec![0; backend.tap_snapshot_bytes()], false, false,
+    ).unwrap();
+    cache.release_sequence_blocks(&blocks).unwrap();
+    let queue = CommandQueue::new();
+    for (n, image, direct, cached) in [
+        (107, false, true, true), (107, true, false, false),
+        (512, false, false, false), (640, false, false, true), (641, false, false, false), (640, true, false, false),
+    ] {
+        let (reply, rx) = oneshot::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let req = InferenceRequest {
+            req_id: ReqId(1), prompt_tokens: vec![TokenId::new(5); n], image_spans: vec![],
+            image_embeds: vec![], message_boundaries: vec![], sampling: Default::default(),
+            eos_token_ids: vec![], grammar: None, has_images: image, starts_in_thinking: false,
+            cancel_flag: cancel_flag.clone(), event_tx: mpsc::unbounded_channel().0,
+        };
+        queue.push(EngineCommand::Submit { req: Box::new(req), reply });
+        assert!(!queue.short_waiting(64, None));
+        assert_eq!(queue.short_waiting(128, None), direct);
+        assert_eq!(queue.short_waiting(128, Some(&cache)), cached);
+        cancel_flag.store(true, Ordering::Release);
+        assert!(!queue.short_waiting(128, Some(&cache)));
+        cancel_flag.store(false, Ordering::Release);
+        drop(rx);
+        assert!(!queue.short_waiting(128, Some(&cache)));
+        assert!(queue.try_pop().is_some());
+    }
+    assert_eq!(cache.stats().prefix_queries, 0);
 }
 
 trait LiveBackendOverlay: Send + Sync {

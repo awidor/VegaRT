@@ -180,6 +180,12 @@ pub struct SchedulerConfig {
     pub short_prefill_first: bool,
     /// Let a queued short request interrupt a solo Nano text prefill between device batches.
     pub nemo_yield_prefill: bool,
+    /// Maximum remaining tokens per short idle prefill (64..=256).
+    pub nemo_yield_tokens: usize,
+    /// Also consider bounded text prompts with a short in-memory suffix.
+    pub nemo_yield_cached: bool,
+    /// Transfer only allowlisted logits on eligible single-token Nano requests.
+    pub nemo_compact_labels: bool,
     /// Minimum prefill tokens guaranteed in a mixed sweep when `decode_tokens >= budget` (subject
     /// to `max_batch_tokens`) so prefilling requests never starve under heavy decode concurrency.
     pub min_mixed_prefill_tokens: usize,
@@ -523,6 +529,9 @@ impl Default for SchedulerConfig {
             srpf_prefill_enabled: true,
             short_prefill_first: false,
             nemo_yield_prefill: false,
+            nemo_yield_tokens: 64,
+            nemo_yield_cached: false,
+            nemo_compact_labels: false,
             min_mixed_prefill_tokens: 16,
             l2_preemption_enabled: true,
             slo_target_mixed_step_ms: None,
@@ -752,6 +761,11 @@ impl RuntimeConfig {
         if self.cache.l1_auto_max_blocks == 0 || self.cache.l1_auto_max_blocks > 16_384 {
             return Err(VegaError::InvalidConfig(
                 "cache.l1_auto_max_blocks must be in 1..=16384".to_string(),
+            ));
+        }
+        if !(64..=256).contains(&self.scheduler.nemo_yield_tokens) {
+            return Err(VegaError::InvalidConfig(
+                "scheduler.nemo_yield_tokens must be in 64..=256".into(),
             ));
         }
         if self.scheduler.max_coalesced_prompts == 0 {

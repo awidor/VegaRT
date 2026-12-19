@@ -66,9 +66,21 @@ return. The executor releases the unconsumed L1 suffix, refreshes the
 page table and commits just the computed tokens and their snapshots.
 Final logits wait for the real end of the prompt. The command stays in
 the queue for ordinary admission. During idle SRPF, a batch of complete
-prompts of up to 64 tokens each can return before joining a neighbour longer than
-128 tokens, even if both would fit. The skipped neighbour ages as
-usual. The switch leaves ongoing decode budgets unchanged.
+prompts up to the configured per-member limit (default 64) can return before
+joining a neighbour longer than both 128 tokens and that limit. The skipped
+neighbour ages as usual. The switch leaves ongoing decode budgets unchanged.
+Optional cached-arrival estimation copies up to four text prompts (32,768
+tokens combined), releases the queue lock and probes the radix tree without
+updating recency. It excludes the last token as admission must replay it.
+A miss, an over-budget prompt or an L3-only checkpoint can still wait for
+the normal scheduling boundary.
+
+The optional compact Nano path gathers a solo final row in ascending
+allowed-ID order. A device scan checks every logit for NaN and infinity,
+including excluded entries. A status word and the selected FP32 values
+reuse the stage 1 draw buffers. The host validates the requested width and
+uses the same FP64 normalizer and lowest-ID tie rule on that subset.
+Coalesced output rows, mixed sweeps and unmasked reads retain dense logits.
 
 In Nano batch mode 2, both disjoint slot groups reserve their windows
 before dispatch. Once group A's link has reached stage 1, stage 0 can launch
