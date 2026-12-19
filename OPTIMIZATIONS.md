@@ -95,6 +95,163 @@ when interpreting transfers. Broad distributions and ambiguous numerical
 boundaries can trigger CPU fallback. A request for logprobs keeps dense
 logits available.
 
+### Greedy windows alongside dense logprob requests
+
+Reference `f2fc742` with timing-only counters, compared with the
+[heterogeneous greedy reduction](crates/vegart-hip/src/nemo.rs) in this
+revision. Both binaries used two gfx906 MI50s at 180 W each, fixed high
+clocks, eight slots, 1,048,576 positions, 64 GiB private L3, adaptive MTP
+and target-only at four decoders. Each profile began with cold prefix
+caches. Outputs were paired in reference, candidate, candidate, reference
+order. The dense cases alternate greedy streams without logprobs and
+requests for exact top-five logprobs, with up to 96 output tokens each.
+The schema case runs strict JSON and a dense request concurrently.
+
+| Workload | Wall ms | CPU ms | Dense MiB | Host copy ms | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 streams | 2,432 / 2,242 | 2,435 / 2,235 | 188.5 / 115 | 38.6 / 22.4 | 427 / 407 |
+| 4 streams | 4,013 / 3,595 | 4,215 / 3,785 | 384 / 194 | 144.1 / 36.3 | 580 / 573 |
+| 8 streams | 6,615 / 5,579 | 6,880 / 5,805 | 765 / 389 | 165.8 / 65.6 | 1,032 / 989 |
+| Schema and dense | 1,622 / 1,517 | 1,575 / 1,450 | 155 / 98 | 78.1 / 21.4 | 296 / 261 |
+
+Means of two trials per arm. The eight-stream durations were 6,639 and
+6,591 ms against 5,588 and 5,570 ms. Energy in the same order was 1,014
+and 1,050 J against 1,071 and 907 J. The stronger repeatability is in
+wall time, CPU work and bytes, with board energy variable at this load.
+At four streams the worst first-content time of the plain requests was
+297/298 versus 319/312 ms and the longest stream gap 70/270 versus
+219/216 ms. At eight streams the corresponding measurements were
+655/613 versus 595/583 ms and 129/292 versus 129/312 ms. A smaller total
+runtime does not guarantee a smaller individual gap.
+
+The eight-stream decode event totals were 1,470/1,773 ms on stages 0/1
+versus 1,468/1,769 ms. The GPU reduction also consumes the prior queued
+work before the remaining dense readback, so the sharp fall in the
+blocking-read counter cannot be treated as pure DMA time. Validation
+and host copy time is measured after the readback. The target kernels
+and exact CPU probability calculations are unchanged. Stage 1 produces
+an unused compact ID for each dense row to preserve original offsets.
+Dense rows keep their logits, and grammar masks and token order keep
+their existing semantics. Stochastic or combined prefill/decode paths
+keep their existing selection rules.
+
+All 68 measurements across 17 workloads matched their paired output
+and requested probability digests. For seeded/greedy groups at widths one through eight and standalone
+strict JSON, throughput was
+within 1% at the medians. Short, long, warm, mixed and concurrent image
+workloads used the same private cache and residency sequence per arm.
+Three concurrent streams plus a cold 2,304-word input and short arrival
+finished in 6.972 / 6.947 s including a warm replay. The mean short
+arrival was 364 / 363 ms. Dense transfers were 8 MiB and L3 published
+75.33 MiB per run in either arm. Peak VRAM at eight text streams was
+30,595 / 30,797 MiB per device. With 640 × 360 image encoding the peaks
+were 32,003 / 30,801 MiB. Sampled resident memory includes mapped weights.
+No device reservation was added.
+
+The single paired thinking-high tool test used temperature 1, top-p
+0.95, top-k 20 and identical seeds. The second turn reused 17,656 of
+19,018 prompt tokens after a 17,657-token first turn. Content, reasoning,
+tool arguments, finish reasons and token counts matched. Total response
+and idle-cache time was 29.916 / 29.911 s, CPU 12.75 / 12.82 s, and board
+energy 9.101 / 9.002 kJ. Accepted drafts were 161/239 and 162/236.
+Both downloaded 123,159,296 KV bytes and 664,731,648 state bytes and
+published 186,525,449 L3 bytes. No performance gain is inferred from
+this one pair.
+
+Clippy passed with and without HIP, 247 workspace tests, all 13 GPU
+parity tests and the zero-spill audit of 876 gfx906 kernels. The five
+live paths passed with zero logprob difference on the long cached
+request. A further 22 native-default cases matched by digest including
+radix, RAM, NVMe, forks, JSON, sampled batches and images. Both decision
+APIs passed probability and ordering checks. The four-seed positive-
+temperature probe matched digit histograms and CPU logprobs.
+
+Keep the greedy-window selection under the existing `nemo_gpu_greedy`
+control. It reduces CPU and transfer work on heterogeneous batches.
+Dense and stochastic fallback remain available. The setting defaults to
+off. The additional byte counters distinguish the actual compact wire
+rows from the subset of selected tokens. They were added after these
+measurements, whose transfer table reports dense bytes. Reverting the revision restores
+the previous whole-window policy. See the [cost driver](scripts/compare_nano_costs.py)
+and [measurement instructions](README.md#nano-transfer-counters).
+
+### Sampling location, MTP depth and decoder load
+
+The same `f2fc742` timing build compared existing sampling controls on
+fresh profiles twice per arm in opposite order. Disabling both device
+selectors kept the entire verification row on the CPU. The mixed dense
+reference already downloads the greedy neighbours, so it is a useful
+control for the new heterogeneous path.
+
+| Workload | Active / CPU wall ms | CPU ms | Dense MiB | Board J |
+| --- | ---: | ---: | ---: | ---: |
+| 4 alternating greedy and logprob streams | 3,817 / 4,039 | 4,020 / 4,240 | 384 / 384 | 589 / 598 |
+| 2 seeded number sequences | 1,214 / 1,785 | 1,135 / 1,710 | 2 / 196 | 273 / 303 |
+| Strict JSON | 517 / 574 | 475 / 525 | 1 / 60 | 107 / 125 |
+
+All 12 output digests matched. The remaining dense rows include final
+prefill distributions, exact top-logprob normalization, probability
+modifiers and stochastic fallback. Replacing the complete CPU probability
+calculation would need its own numerical parity proof.
+
+The depth comparison uses the active adaptive profile, the same policy
+capped at one or two proposals, and direct target-only decoding. All 64
+runs matched by workload. Means of two runs per arm for 96 output tokens
+per stream follow. Each cell gives wall ms / board J. `Blend` alternates
+seeded and greedy prose or code. `Count` produces seeded numbers with
+high proposal acceptance.
+
+| Streams | Adaptive | Cap 1 | Cap 2 | Target |
+| --- | ---: | ---: | ---: | ---: |
+| Blend 1 | 1,268 / 269 | 1,144 / 242 | 1,237 / 258 | 1,252 / 264 |
+| Blend 2 | 1,794 / 398 | 1,587 / 350 | 1,781 / 392 | 1,613 / 335 |
+| Blend 3 | 2,548 / 563 | 2,202 / 492 | 2,365 / 530 | 1,999 / 423 |
+| Count 1 | 772 / 179 | 936 / 208 | 818 / 186 | 1,273 / 277 |
+| Count 2 | 1,218 / 266 | 1,356 / 288 | 1,339 / 295 | 1,666 / 346 |
+| Count 3 | 1,606 / 387 | 1,821 / 467 | 1,738 / 429 | 2,045 / 454 |
+| Blend 4 | 2,361 / 524 | 2,394 / 525 | 2,365 / 525 | 2,350 / 519 |
+| Blend 8 | 3,932 / 909 | 3,888 / 907 | 3,921 / 917 | 3,927 / 905 |
+
+For blended widths one, two and three the adaptive profile accepted
+30/78, 168/272 and 216/421 proposals over both runs, with 24, 54 and 104
+rollbacks. Cap one accepted 52/84, 138/190 and 170/244, with 32, 52 and
+74 rollbacks. At width three direct decoding saved 21.5% wall time and
+24.9% board energy. At width two cap one saved 11.5% time and 12.1%
+energy, while direct saved 10.1% time and 15.8% energy. For the predictable
+counts, adaptive accepted 140/144, 280/288 and 420/432. It was fastest
+and used the least energy at all three widths. At width four the load
+cutoff pauses proposals in every capped arm. At width eight only a few
+proposals are made as the active decoder count falls at the end.
+
+The separate load comparison changes only the pause threshold. The comparison
+completed 32 measurements across four workloads and four thresholds. Means of two runs, wall ms / board J.
+
+| Workload | Pause at 3 | Pause at 4 | Pause at 5 | No pause |
+| --- | ---: | ---: | ---: | ---: |
+| Count 4 | 2,460 / 532 | 2,473 / 547 | 1,997 / 509 | 1,992 / 512 |
+| Count 8 | 4,096 / 949 | 4,129 / 956 | 4,149 / 962 | 3,470 / 837 |
+| Blend 4 | 2,364 / 503 | 2,365 / 514 | 3,103 / 763 | 3,106 / 743 |
+| Blend 8 | 3,929 / 910 | 3,903 / 907 | 3,923 / 913 | 5,255 / 1,327 |
+
+Without the pause, four and eight counting streams accepted 556/578
+and 1,102/1,124 drafts. Blended streams accepted 307/619 and 600/1,237,
+with 158 and 311 rollbacks. Allowing proposals at four improved the
+count case at a corresponding 31% wall-time and 48% energy cost for
+blended prose. Removing the pause at eight saved 16% wall time and 12%
+board energy for counts, but increased wall time by 35% and energy by
+46% for blends. All outputs were identical.
+
+Keep the general cutoff at four and the adaptive depth for now. A new
+policy needs to distinguish actual proposal depth and accepted output
+work. The current [feedback](crates/vegart-runtime/src/sequence.rs) times
+verification until [before rollback and publication](crates/vegart-runtime/src/spec.rs).
+Measure after finalization with the actual number of committed tokens,
+keep separate direct and per-depth estimates for each decode width, and
+probe a small draft window after a load or acceptance change. Board
+power is sampled about every 50 ms, too coarse to assign reliably to an
+individual decode window. Use paired workload energy to select thresholds
+and to quantify exploration overhead before considering a new policy.
+
 ## Verification across two stages
 
 Mode 1 combines verification. Mode 2 overlaps two groups on separate
@@ -923,6 +1080,59 @@ options together. Tool comparisons used synthetic requests with
 two turns of at most 1,024 completion tokens each. Any performance
 claim is limited to the cases measured here.
 
+### Stage overlap and selective transfer cost
+
+The `f2fc742` timing reference retained the same 128-token mixed-load
+budget and two decode steps. Two runs per arm, 96 tokens per stream.
+Means of two trials, wall ms / CPU ms / board J.
+
+| Workload | Mode 3 auto | Mode 1 combined | Mode 2 overlap |
+| --- | ---: | ---: | ---: |
+| 3 blended streams | 2,562 / 2,510 / 587 | 2,555 / 2,505 / 584 | 2,539 / 2,560 / 637 |
+| 3 seeded number sequences | 1,599 / 1,515 / 408 | 1,711 / 1,615 / 402 | 1,599 / 1,520 / 402 |
+
+For blended streams the automatic mode overlapped two pairs across
+both runs, fixed overlap 86. Stage 0/1 prefill, target and draft event
+totals rose from 1,010/1,454 to 1,156/1,585 ms with fixed overlap.
+Host blocking wait fell from 955 to 787 ms. The two fixed-overlap energy
+readings were 694 and 581 J, against 578 and 595 J for automatic mode.
+For predictable streams auto and fixed overlap both used 48 overlaps,
+and each saved 6.5% wall time and about 6% CPU compared with combined
+verification. The board energy difference between the combined and
+automatic modes was small and varied. Retain mode 3.
+
+The selective transfer comparison used thresholds of 64 rows, 32 rows
+and direct copies. Each case had two alternating rounds. Means of two
+trials, wall ms / CPU ms / board J.
+
+| Workload | 64 rows | 32 rows | Direct |
+| --- | ---: | ---: | ---: |
+| 4,096 words plus 384 tokens | 8,183 / 4,465 / 2,307 | 8,175 / 4,445 / 2,319 | 8,196 / 4,480 / 2,316 |
+| Three decoders, long prefill, short arrival and warm replay | 6,989 / 5,005 / 1,780 | 6,968 / 4,990 / 1,769 | 6,969 / 4,990 / 1,770 |
+| 640 × 360 image and three text requests | 2,001 / 2,195 / 411 | 2,049 / 2,265 / 417 | 1,982 / 2,210 / 414 |
+
+At 4,096 words the two buffered thresholds used 32 and 33 transfers
+per run, and the sum of the device copy times was 38.52, 38.23 and
+39.78 ms. Host blocking wait was 2,012, 2,015 and 2,045 ms. Mixed
+load at threshold 32 buffered 55 transfers per run compared with zero
+at 64. Wall time and energy were effectively unchanged. The smaller
+threshold did not help the concurrent image. All 30 verification and
+transfer runs matched their output digests. Retain the 64-row threshold.
+
+The text path puts MTP and the vocabulary head on stage 1. In a single
+seeded stream its target and draft events took about 624 ms versus 488 ms
+on stage 0. For eight dense streams the target event totals were about
+1,773 versus 1,470 ms. With concurrent vision, the combined prefill,
+decode, draft and vision event totals at the 64-row threshold were
+1,870 / 471 ms on stages 0/1. Timed event categories can overlap, and
+subtraction from wall time would overstate exact idle time. Sampled GPU
+busy values for the eight-stream dense cases varied widely. The fixed
+layer split is part of the native pack and state geometry. Moving MTP or
+vision to the other device would need separate device memory, transfer
+and full-context validation. The measured margin with vision remains
+about 749 MiB on the first card. Retain the stage layout and the existing
+parallel image worker.
+
 ## Dense Q8 after cache recency
 
 The reference is `5a6831a`. The previous 574–581 ms saving compares
@@ -1530,6 +1740,34 @@ This is one comparison across two builds. Adaptive draft length also varied.
 Use the same-build table above to assess graph overhead. Before enabling
 a range, repeat with multiple seeds, long prose and code, including requests
 just below and above bucket boundaries and the 32,768-position selector switch.
+
+### Matching long context and sustained decode
+
+The `f2fc742` timing reference compared graphs off/on/on/off at fixed
+high clocks, 180 W per board and cold prefix caches. Graph state was
+retained across profiles. All requests produced 384 tokens. The count
+workloads use 4,096 and 16,384 context words, and prose uses 4,096
+context words with temperature 1, top-p 0.95, top-k 20 and seed 852.
+The paired results include setup and recording in wall time.
+
+| Workload | Direct wall ms | Graph wall ms | Direct / graph decode | Board J direct / graph |
+| --- | ---: | ---: | ---: | ---: |
+| 4,096 count | 8,176 / 8,198 | 8,195 / 8,185 | 2,791 / 2,799 ms | 2,312 / 2,320 |
+| 16,384 count | 25,169 / 25,214 | 24,974 / 25,229 | 2,882 / 2,903 ms | 7,555 / 7,677 |
+| 4,096 prose | 10,523 / 10,523 | 10,661 / 10,660 | 13.38 / 13.75 ms/token | 2,815 / 2,839 |
+
+For the count cases mean decode time is measured from the first output,
+with recording and subsequent graph use included. The 4,096-word graph
+runs captured 2/0 graphs in 8.52/0 ms and replayed 182/190. At 16,384
+words they captured 2/0 in 9.49/0 ms with 186/194 replays. Prose captured
+4/2 graphs in 20.05/9.10 ms and replayed 692/708. Its acceptance varied
+from 35/97 in each direct run to 31/93 and 27/87 with graphs. All 12
+outputs matched. Even warmed count graphs showed no decode advantage.
+Neither the longer input nor the long free-form output warrants a
+change to the graph default. The 32,768-word threshold and the
+16,384-word seeded code comparison were deferred at the maintenance
+deadline. Multiple seeds and the remaining bucket-boundary costs remain
+open for a future graph-specific trial.
 
 ### Quality checks
 

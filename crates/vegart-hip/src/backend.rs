@@ -744,6 +744,12 @@ pub struct BackendStats {
     pub nemo_sample_rows: u64,
     #[serde(default)]
     pub nemo_sample_fallbacks: u64,
+    /// Packed draw parameters, including unused rows for dense neighbours.
+    #[serde(default)]
+    pub nemo_sample_h2d_bytes: u64,
+    /// Draw token IDs and one status word, including unused rows.
+    #[serde(default)]
+    pub nemo_sample_d2h_bytes: u64,
     #[serde(default)]
     pub nemo_pipelined_pairs: u64,
     #[serde(default)]
@@ -758,6 +764,9 @@ pub struct BackendStats {
     /// Number of compact ID downloads, each including one status word.
     #[serde(default)]
     pub nemo_greedy_batches: u64,
+    /// Greedy IDs and status, including unused IDs for dense neighbours.
+    #[serde(default)]
+    pub nemo_greedy_d2h_bytes: u64,
     /// Greedy rows with an explicit grammar mask, excluding unmasked neighbours.
     #[serde(default)]
     pub nemo_grammar_rows: u64,
@@ -767,6 +776,13 @@ pub struct BackendStats {
     /// Dense Nano target logits downloaded, including final prefill rows.
     #[serde(default)]
     pub nemo_logits_d2h_bytes: u64,
+    /// Host elapsed time in the blocking logit download, including any
+    /// previously queued target work on the same stream.
+    #[serde(default)]
+    pub nemo_logits_wait_us: u64,
+    /// Host validation and copying of dense rows after download.
+    #[serde(default)]
+    pub nemo_logits_host_us: u64,
     /// Compact prefill IDs sent and status plus selected logits returned.
     #[serde(default)]
     pub nemo_label_h2d_bytes: u64,

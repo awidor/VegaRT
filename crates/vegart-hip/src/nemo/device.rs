@@ -566,9 +566,12 @@ impl Greedy {
     pub(super) fn select(
         &mut self,
         stage: &mut Stage,
-        requests: &[&crate::GpuRowSampleRequest],
+        requests: &[Option<&crate::GpuRowSampleRequest>],
     ) -> Result<Vec<crate::GpuSampledRow>> {
-        let masks: Vec<_> = requests.iter().map(|r| r.grammar_mask.as_deref()).collect();
+        // Dense neighbours get an unused unmasked argmax. Their full rows
+        // remain available for the CPU sampler.
+        let masks: Vec<_> = requests.iter()
+            .map(|r| r.and_then(|r| r.grammar_mask.as_deref())).collect();
         self.reduce(&stage.stream, &stage.logits, &mut stage.work, &masks)
     }
 

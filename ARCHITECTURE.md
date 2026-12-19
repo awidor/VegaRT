@@ -80,7 +80,15 @@ allowed-ID order. A device scan checks every logit for NaN and infinity,
 including excluded entries. A status word and the selected FP32 values
 reuse the stage 1 draw buffers. The host validates the requested width and
 uses the same FP64 normalizer and lowest-ID tie rule on that subset.
-Coalesced output rows, mixed sweeps and unmasked reads retain dense logits.
+Coalesced prefill output rows, combined prefill/decode sweeps and unmasked
+probability reads retain dense logits.
+
+In pure decode sweeps the backend preserves the row order even when only
+some sequence windows qualify for greedy GPU sampling. The reduction can
+return unused IDs for dense neighbours. The backend downloads their original
+logits and returns the selected IDs only for eligible windows. Grammar masks
+are packed at the original row offsets. Stochastic windows keep their
+existing device sampler and CPU fallback.
 
 In Nano batch mode 2, both disjoint slot groups reserve their windows
 before dispatch. Once group A's link has reached stage 1, stage 0 can launch

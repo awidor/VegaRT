@@ -300,10 +300,12 @@ Set `speculative.nemo_gpu_greedy = true` to opt in to device-side token
 selection on Stage 1. This covers greedy Nano decode (`temperature=0` or
 `top_k=1`) without output probabilities, grammar, bias, token restrictions,
 penalties or an EOS override. It preserves the CPU tie break by lowest
-token ID and checks non-finite logits across the whole row. Greedy-only
-sweeps that also need dense logits take the original path. Prefill and
-decisions with logprobs retain their existing sampling behavior.
-The default is off. This setting is independent of MTP depth.
+token ID and checks non-finite logits across the whole row. In a pure
+decode sweep, greedy windows can use the compact path alongside windows
+that need dense logits. The latter keep their original CPU sampling and
+probability calculations. A combined prefill/decode sweep keeps dense
+rows. Prefill and decision sampling are unchanged. The default is off.
+This setting is independent of MTP depth.
 
 For greedy structured responses, also enable `speculative.nemo_gpu_grammar`.
 The runtime supplies the same llguidance bitsets to the GPU. Each uploaded
@@ -648,9 +650,14 @@ No prompts, responses or peer addresses are included in the output.
 
 The `backend` section of `/v1/status` counts compact target rows
 (`nemo_greedy_rows`), their batches (`nemo_greedy_batches`) and dense
-logit bytes (`nemo_logits_d2h_bytes`). Each compact transfer uses four bytes
-per row plus a four-byte status word per batch. These counts exclude the
-draft head and other state transfers.
+logit bytes (`nemo_logits_d2h_bytes`). `nemo_greedy_d2h_bytes` counts all
+returned IDs and the status word, including unused IDs for dense neighbours.
+Stochastic draws report the packed parameters and returned IDs in
+`nemo_sample_h2d_bytes` and `nemo_sample_d2h_bytes`. These counts exclude
+the draft head and other state transfers. With `pipeline.nemo_timings`
+enabled, `nemo_logits_wait_us` measures the host time in the blocking
+readback, including queued target work, and `nemo_logits_host_us` measures
+validation and copying of the dense rows after download.
 
 On an isolated host, build the trial server above and use a base
 configuration with native MTP enabled and at least four slots.
@@ -667,6 +674,27 @@ accept `gpu_greedy` and either `mtp` (fixed depth, with backoff and grammar
 jump-forward disabled) or `cap` (production replay with the configured
 heuristics). Zero means target-only, using the same resident weights.
 Each timing includes the request's prefill and HTTP round trip.
+
+The [cost driver](scripts/compare_nano_costs.py) pairs fresh-cache profiles
+at the same output lengths and seeds. It covers mixed greedy and dense
+logprob windows, draft-depth and decoder-count policies, verification
+modes, stage copies and long-context graph reuse. It records process CPU
+and I/O, sampled peak RSS and per-board power, utilization and VRAM.
+Use a private `TMPDIR` on a Linux host with two 180 W MI50s and the full
+native eight-slot configuration. The `tools` case explicitly requests
+thinking high, and other cases leave thinking off.
+
+```bash
+python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --probe kernels/build/bench_nemo_hardware \
+  --suite engine --cases dense-2 dense-4 dense-8 schema-dense mixed vision warm \
+  --rounds 2
+```
+
+Use `--reference` with the JSONL from a known-good build for exact output
+digest comparison and `--reverse` to reverse the first profile order.
+
 Use `python3 scripts/verify_thinking_schema.py http://127.0.0.1:8080`
 to check strict schema output on a separate local test server.
 

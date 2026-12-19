@@ -10,6 +10,7 @@ use crate::backend::*;
 use crate::{PinnedBuf, ffi};
 use device::{Stage, Tower, Transfer};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use vegart_core::sampling::guard_no_nan_inf;
 use vegart_core::{
     BlockId, EncodedImage, ImageSpanEmbed, PageId, PreparedImage, Result, RuntimeConfig, SlotId,
@@ -182,15 +183,18 @@ impl Inner {
         let stochastic = decode_rows > 0 && pure_decode && dec.iter()
             .flat_map(|d| d.gpu_sample_rows.iter().flatten())
             .any(|r| r.nano_draw.is_some());
-        let greedy = decode_rows > 0 && pure_decode && dec.iter().all(|d| {
-            d.gpu_sample_rows.as_ref().is_some_and(|requests| {
+        // A dense neighbour must keep its exact logits without forcing an
+        // otherwise eligible greedy sequence to download its entire window.
+        fn greedy_window(d: &DecodeSeqInput) -> Option<&[GpuRowSampleRequest]> {
+            d.gpu_sample_rows.as_deref().filter(|requests| {
                 requests.len() == d.tokens.len()
                     && requests.iter().all(|r| {
-                        r.temperature == 0.0 && !r.compute_logprob
-                            && r.draft.is_none()
+                        r.temperature == 0.0 && !r.compute_logprob && r.draft.is_none()
                     })
             })
-        });
+        }
+        let greedy = decode_rows > 0 && pure_decode
+            && dec.iter().any(|d| greedy_window(d).is_some());
 
         let mut ids = Vec::new().into_iter();
         let mut draws = Vec::new();
@@ -204,21 +208,25 @@ impl Inner {
             }
             let Inner { greedy, stages, .. } = self;
             draws = greedy.draw(&mut stages[1], &requests)?;
+            self.stats.nemo_sample_h2d_bytes += 7 * 4 * decode_rows as u64;
+            self.stats.nemo_sample_d2h_bytes += 4 * (decode_rows as u64 + 1);
             Vec::new().into_iter()
         } else if greedy {
             let Inner { greedy, stages, stats, .. } = self;
             let z = &mut stages[1];
-            let requests: Vec<_> = dec.iter()
-                .flat_map(|d| d.gpu_sample_rows.iter().flatten())
-                .collect();
-            let masked = requests.iter().filter(|r| r.grammar_mask.is_some()).count();
+            let requests: Vec<_> = dec.iter().flat_map(|d| {
+                let window = greedy_window(d);
+                (0..d.tokens.len()).map(move |i| window.map(|rs| &rs[i]))
+            }).collect();
+            let masked = requests.iter().flatten().filter(|r| r.grammar_mask.is_some()).count();
             ids = greedy.select(z, &requests)?.into_iter();
             if masked != 0 {
                 stats.nemo_grammar_rows += masked as u64;
                 stats.nemo_grammar_h2d_bytes += (decode_rows * (VOCAB / 8)) as u64;
             }
-            stats.nemo_greedy_rows += decode_rows as u64;
+            stats.nemo_greedy_rows += requests.iter().flatten().count() as u64;
             stats.nemo_greedy_batches += 1;
+            stats.nemo_greedy_d2h_bytes += 4 * (decode_rows as u64 + 1);
             Vec::new().into_iter()
         } else {
             self.read_logits(0, b.outputs as usize)?.into_iter()
@@ -245,8 +253,15 @@ impl Inner {
                         self.stats.nemo_sample_fallbacks += u64::from(eligible);
                         (self.read_logits(offset, len)?, None)
                     }
+                } else if greedy {
+                    let samples: Vec<_> = ids.by_ref().take(len).collect();
+                    if greedy_window(d).is_some() {
+                        (Vec::new(), Some(samples))
+                    } else {
+                        (self.read_logits(offset, len)?, None)
+                    }
                 } else {
-                    (logits.by_ref().take(len).collect(), greedy.then(|| ids.by_ref().take(len).collect()))
+                    (logits.by_ref().take(len).collect(), None)
                 };
                 offset += len;
                 decoded.push(DecodeSeqOutput {
@@ -273,9 +288,17 @@ impl Inner {
         while logits.len() < rows {
             let count = (rows - logits.len()).min(bounce.len() / VOCAB);
             let data = &mut bounce[..count * VOCAB];
+            let wait_started = z.timer.enabled().then(Instant::now);
             z.logits.get(&z.stream, (start + logits.len()) * VOCAB * 4, data)?;
+            if let Some(t) = wait_started {
+                self.stats.nemo_logits_wait_us += t.elapsed().as_micros() as u64;
+            }
+            let host_started = z.timer.enabled().then(Instant::now);
             guard_no_nan_inf(data)?;
             logits.extend(data.chunks_exact(VOCAB).map(<[f32]>::to_vec));
+            if let Some(t) = host_started {
+                self.stats.nemo_logits_host_us += t.elapsed().as_micros() as u64;
+            }
         }
         Ok(logits)
     }
