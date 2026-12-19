@@ -438,6 +438,14 @@ limit and the idle per-prompt completion limit. With
 remaining work for a bounded set of longer text prompts using in-memory
 checkpoints. The default checks only the input length.
 
+To admit queued text before the L3 read starts, enable
+`scheduler.nemo_yield_l3_arrival` together with cached and ready
+yields, SRPF, short-first and asynchronous L3 restore. The default
+is off. A published index match must leave a short suffix and meet
+the minimum gain over RAM. This only returns control to the normal
+scheduler. Active or queued image work excludes this extra path.
+See [arrival trials](OPTIMIZATIONS.md#queued-text-before-an-l3-read).
+
 Set `scheduler.nemo_yield_l3_ready = true` to extend the existing
 solo text-prefill yield to a verified background L3 result with
 at most `nemo_yield_tokens` remaining input tokens. The option
@@ -465,7 +473,7 @@ unmasked distribution. The default is dense. Track compact transfers
 in `backend.nemo_label_h2d_bytes` (IDs) and `nemo_label_d2h_bytes`
 (status and logits) separately from `nemo_logits_d2h_bytes` (dense).
 The trial profile accepts `yield_tokens`, `yield_cached`,
-`yield_l3_ready` and `compact_labels` for these settings.
+`yield_l3_ready`, `yield_l3_arrival` and `compact_labels` for these settings.
 
 Use the [resource driver](scripts/compare_nano_resources.py) on an
 isolated Linux host with two GPUs, board power sensors and a private

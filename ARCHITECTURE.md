@@ -248,6 +248,23 @@ second uses, promotion enqueues, errors and host time. Deferred bytes can
 include checkpoints normally written only at eviction. Compare actual
 `cache.l3_nvme.published_bytes` (manifest plus new block bytes) separately.
 
+**Queued text before a read.** With `scheduler.nemo_yield_l3_arrival`,
+the bounded short-arrival scan can also consult published L3 keys
+after releasing the command lock. The actor is the only consumer.
+A local bitset avoids repeating a request's L3 probe in one prefill
+slice. For input length N and usable RAM prefix R, probe indexed
+lengths from max(N minus the short limit, R plus the configured
+minimum gain) through N minus one. The gain floor is one block.
+An incremental hash includes the model, layout and KV format.
+The probe does no I/O, mutates no recency or hit counters and
+excludes pending writes. The actor must still admit the request
+and validate the restored data. An eviction, cancellation or failed
+validation may make the interruption unnecessary. The existing
+read-ready path can yield again on completion. No command is removed
+from the queue or assigned a slot in the probe.
+`cache.async_l3_arrival_prefill_yields` counts actual early returns
+separately from read-ready returns.
+
 **Additional message boundary.** With the normal sparse message-boundary
 policy, `cache.penultimate_message_boundary_min_tokens` optionally retains
 the penultimate eligible message boundary when the new suffix meets the

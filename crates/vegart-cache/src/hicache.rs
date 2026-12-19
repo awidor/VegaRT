@@ -385,6 +385,9 @@ pub struct HiCacheStats {
     pub async_l3_redundant_reads: u64,
     #[serde(default)]
     pub async_l3_ready_prefill_yields: u64,
+    /// Early returns for queued text before the normal asynchronous read starts.
+    #[serde(default)]
+    pub async_l3_arrival_prefill_yields: u64,
     #[serde(default)]
     pub async_l3_ready_vision_active_yields: u64,
     #[serde(default)]
@@ -503,6 +506,10 @@ impl HiCache {
 
     pub fn configure_l3_ready_yield(&mut self, enabled: bool) {
         self.l3_ready_yield = enabled;
+    }
+
+    pub fn record_l3_arrival_prefill_yield(&mut self) {
+        self.stats.async_l3_arrival_prefill_yields += 1;
     }
 
     pub fn record_l3_ready_prefill_yield(&mut self) {
@@ -745,6 +752,19 @@ impl HiCache {
     pub fn peek_lpm_score(&self, atoms: &[PrefixAtom]) -> usize {
         let (_matched, usable) = self.radix.peek_match_len(atoms);
         usable
+    }
+
+    /// The caller excludes the final input token, just as normal admission does.
+    pub fn peek_short_l3(&self, atoms: &[PrefixAtom], ram: usize, limit: usize, gain: usize) -> bool {
+        let n = atoms.len() + 1;
+        if limit == 0 || n.saturating_sub(ram) <= limit {
+            return false;
+        }
+        let minimum = n.saturating_sub(limit)
+            .max(ram.saturating_add(gain.max(L3_RESTORE_MIN_GAIN_TOKENS)));
+        self.l3.as_ref().is_some_and(|store| store.has_published_prefix(
+            &self.cfg.model_id, &self.cfg.layout_fingerprint, atoms, minimum,
+        ))
     }
 
     /// Find the longest usable prefix match across L1/L2 radix tree AND L3 NVMe persistence.
@@ -3905,6 +3925,19 @@ mod tests {
         assert_eq!(m.radix_usable_len, 128);
         assert_eq!(m.l3_candidates.first().map(|c| c.0), Some(256));
         assert_eq!(m.l3_gain(), 128);
+        let before = cache.stats().prefix_queries;
+        assert!(cache.peek_short_l3(&atoms[..319], 128, 64, 128));
+        assert!(!cache.peek_short_l3(&atoms[..319], 128, 63, 128));
+        assert!(!cache.peek_short_l3(&atoms[..319], 128, 64, 129));
+        assert!(!cache.peek_short_l3(&atoms[..255], 128, 64, 64));
+        assert!(!cache.peek_short_l3(&atoms[..319], 193, 64, 1));
+        assert!(cache.peek_short_l3(&atoms[..319], 192, 64, 1));
+        assert!(!cache.peek_short_l3(&atoms[..319], 256, 64, 64));
+        let mut changed = atoms[..319].to_vec();
+        changed[255] = PrefixAtom::Token(TokenId::new(700));
+        assert!(!cache.peek_short_l3(&changed, 128, 64, 128));
+        assert_eq!(cache.stats().prefix_queries, before);
+        assert_eq!(cache.l3_restores_inflight(), 0);
 
         // (d) Cancel mid-read: holds released, nothing leaks.
         cache.configure_l3_ready_yield(true);

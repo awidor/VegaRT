@@ -1532,6 +1532,13 @@ impl<B: StageBackend> StageExecutor<B> {
             && l3_hints.iter().all(|(seq, _)| seq.remaining_generation_budget() == 1);
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum ReadyYield { None, Text, ActiveVision, QueuedVision }
+        let arrival_gain = (eligible && cfg.nemo_yield_l3_arrival && cfg.nemo_yield_l3_ready
+            && cfg.nemo_yield_cached && self.cfg.cache.async_l3_restore
+            && self.scheduler.free_slot_count() > self.scheduler.restoring_len()
+            && !self.scheduler.has_active_images())
+            .then_some(self.cfg.cache.async_l3_min_gain_tokens);
+        let checked = Cell::new(0);
+        let arrival_triggered = Cell::new(false);
         let l3_triggered = Cell::new(ReadyYield::None);
         let waiting = |count| {
             if l3_hints.iter().any(|(seq, signal)| signal.is_ready() && !seq.is_cancelled()) {
@@ -1573,7 +1580,20 @@ impl<B: StageBackend> StageExecutor<B> {
                 }
             }
             commands.as_ref().is_some_and(|queue| {
-                queue.short_waiting(cfg.nemo_yield_tokens, cfg.nemo_yield_cached.then_some(&self.hicache))
+                let idle_vision = || self.image_work.load(std::sync::atomic::Ordering::Acquire) == 0;
+                match queue.short_waiting(
+                    cfg.nemo_yield_tokens,
+                    cfg.nemo_yield_cached.then_some(&self.hicache),
+                    arrival_gain.filter(|_| idle_vision()),
+                    &checked,
+                ) {
+                    Some(crate::engine::ShortArrival::Indexed) if idle_vision() => {
+                        arrival_triggered.set(true);
+                        true
+                    }
+                    Some(crate::engine::ShortArrival::Text) => true,
+                    _ => false,
+                }
             })
         };
         let (done, outputs) = self.backend.execute_prefill_until_position(slice, &waiting, labels)?;
@@ -1583,6 +1603,9 @@ impl<B: StageBackend> StageExecutor<B> {
         if done != slice.tokens.len() {
             let end = slice.start_pos + slice.tokens.len();
             self.shorten_prefill(plan, done)?;
+            if arrival_triggered.get() {
+                self.hicache.record_l3_arrival_prefill_yield();
+            }
             if l3_triggered.get() != ReadyYield::None {
                 self.hicache.record_l3_ready_prefill_yield();
             }

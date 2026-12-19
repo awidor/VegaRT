@@ -1901,6 +1901,121 @@ retained zero drafted tokens. The final opt-in is the bounded mode 5;
 the default remains 0. Modes 1–4 retain the experimental comparison
 behavior described above.
 
+### Early admission of queued text with a published L3 match
+
+The reference is the code at `2e1af34` (documentation tip `37bd72f`).
+The binary rebuilt byte for byte. The candidate runs with
+`scheduler.nemo_yield_l3_arrival` off and on, reversing order each
+round. Use two exclusive 32 GiB MI50s at 180 W each, automatic DPM,
+eight slots, a 1,024-token grid, 80 GiB L2 and a private 64 GiB L3.
+Enable asynchronous restore and the redundant-read recheck, SRPF,
+short-first, cached yields, verified L3 yields, a 128-token short
+limit, first decode and vision mode 5. Use separate 2,048/128
+prefill budgets, two decode steps and device timing. Greedy,
+thinking off, no reserved capacity. Prime each synthetic prefix,
+reopen the private store and populate a shorter RAM checkpoint.
+Start a long text with 2,304 filler words before submitting the
+foreground. Include logprobs in foreground comparisons.
+
+```bash
+python3 scripts/compare_nano_arrivals.py --binary "$TRIAL" \
+  --config "$NANO_CONFIG" --hardware "$HARDWARE_PROBE" --rounds 2
+```
+
+Four pairs each for 448 and 2,048 saved tokens with 236 tokens of
+gain over RAM and eight remaining. Two pairs for each control.
+The 128/129 suffix controls use 448 saved tokens. The 64/63 gain
+controls use 80 remaining. Miss changes the last saved token.
+Bursts include one long neighbour in the job count. The label
+case adds four pairs with a different synthetic client. Two
+allowlisted, related single-token questions create a shared
+checkpoint. After reopening, a changed 2,197-token question
+reuses 2,164 tokens while long text is already active.
+
+Medians off / on. Times in ms, energy in joules across both
+boards through idle. Short is median first token within each group,
+Worst the maximum, Long the neighbouring text duration. For the
+single-label response timing includes receipt of the complete
+response. Queue, ready wait and file time are per completed L3
+restore, zero when none were recorded. GPU prefill sums both stages.
+
+| Case | Short | Worst | Long | CPU | J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Label | 2938 / 618 | 2938 / 618 | 3273 / 3335 | 1515 / 1700 | 992 / 958 |
+| 448 | 2878 / 561 | 2878 / 561 | 3217 / 3282 | 1475 / 1670 | 975 / 942 |
+| 2048 | 2891 / 564 | 2891 / 564 | 3227 / 3293 | 1490 / 1665 | 985 / 961 |
+| 128 left | 3059 / 737 | 3059 / 737 | 3395 / 3459 | 1555 / 1740 | 1028 / 1029 |
+| 129 left | 3319 / 3320 | 3319 / 3320 | 3298 / 3298 | 1360 / 1370 | 1026 / 1036 |
+| +64 | 2992 / 668 | 2992 / 668 | 3330 / 3394 | 1525 / 1695 | 1017 / 995 |
+| +63 | 3359 / 3362 | 3359 / 3362 | 3400 / 3404 | 1535 / 1540 | 1012 / 1033 |
+| Miss | 3494 / 3490 | 3494 / 3490 | 3535 / 3530 | 1535 / 1520 | 1078 / 1079 |
+| Idle | 62 / 63 | 62 / 63 | – / – | 110 / 105 | 20 / 20 |
+| Text and image | 3250 / 3372 | 3250 / 3372 | 3439 / 3572 | 6785 / 6945 | 2349 / 2368 |
+| 3 jobs | 2913 / 578 | 2915 / 580 | 3263 / 3322 | 1580 / 1760 | 993 / 957 |
+| 4 jobs | 2927 / 601 | 2931 / 606 | 3291 / 3357 | 1675 / 1850 | 987 / 997 |
+| 5 jobs | 2950 / 625 | 2956 / 631 | 3329 / 3393 | 1745 / 1945 | 989 / 975 |
+| 6 jobs | 2973 / 652 | 2981 / 660 | 3365 / 3432 | 1870 / 2055 | 1005 / 970 |
+| 7 jobs | 2993 / 671 | 3004 / 681 | 3395 / 3459 | 1940 / 2120 | 1000 / 1003 |
+| 8 jobs | 3016 / 692 | 3028 / 704 | 3436 / 3504 | 2020 / 2250 | 1017 / 1002 |
+
+| Case | Queue | Ready wait | File | GPU prefill | L3 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Label | 2551 / 254 | 250 / 232 | 8.08 / 7.49 | 5088 / 5067 | 76 / 76 |
+| 448 | 2553 / 259 | 257 / 238 | 7.72 / 6.47 | 5021 / 5000 | 75 / 75 |
+| 2048 | 2564 / 259 | 258 / 238 | 6.8 / 6.56 | 5033 / 5013 | 75 / 75 |
+| 128 left | 2560 / 260 | 258 / 240 | 6.78 / 6.39 | 5295 / 5270 | 76 / 76 |
+| 129 left | 2560 / 2559 | 479 / 480 | 6.58 / 7.08 | 5288 / 5287 | 76 / 76 |
+| +64 | 2560 / 258 | 261 / 241 | 6.78 / 6.74 | 5194 / 5171 | 76 / 76 |
+| +63 | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 5269 / 5272 | 76 / 76 |
+| Miss | 0.0 / 0.0 | 0.0 / 0.0 | 0.0 / 0.0 | 5518 / 5517 | 76 / 76 |
+| Idle | 0.05 / 0.03 | 0.4 / 0.96 | 6.41 / 6.4 | 32 / 32 | 31 / 31 |
+| Text and image | 2590 / 2589 | 486 / 491 | 6.5 / 6.64 | 7753 / 7868 | 113 / 113 |
+| 3 jobs | 2567 / 257 | 249 / 226 | 7.3 / 7.25 | 5046 / 5023 | 106 / 106 |
+| 4 jobs | 2559 / 259 | 242 / 214 | 6.14 / 6.02 | 5057 / 5034 | 137 / 137 |
+| 5 jobs | 2558 / 258 | 227 / 206 | 6.49 / 6.54 | 5074 / 5055 | 167 / 167 |
+| 6 jobs | 2558 / 259 | 209 / 196 | 7.07 / 6.61 | 5093 / 5071 | 198 / 198 |
+| 7 jobs | 2557 / 257 | 204 / 180 | 7.2 / 7.37 | 5108 / 5086 | 228 / 228 |
+| 8 jobs | 2558 / 257 | 195 / 173 | 6.23 / 6.41 | 5124 / 5103 | 259 / 259 |
+
+For the related label read (33 tokens left), time to the single
+answer fell from 2,921–2,941 to 618–619 ms. Median CPU time rose
+12% and the long neighbour finished 62 ms later. Both schedules
+processed 2,364 prefill tokens, transferred 43.54 MiB H2D and
+136.07 MiB D2H for KV and state, and published 75.72 MiB each.
+Across the two main text cases the new times were 559–562 and
+563–568 ms. In each positive case one early return let the actor
+start reading and a second one handled the verified state. At
+eight jobs even the slowest short stream reached first output in
+704 ms (median of maxima). No extra admission return occurred for
+the 129-token suffix, 63-token gain, equal-length miss, idle or
+image control. Output and requested logprob digests matched.
+Energy is variable and does not include CPU energy.
+
+Two additional image pairs had zero arrival returns. Long text took
+5,506 and 3,597 ms off versus 3,567 and 3,439 ms on, reversing
+the direction of the initial two-pair difference. Concurrent image
+timings vary significantly. No speedup is attributed to the option
+for this control.
+
+Clippy with and without HIP, 274 Rust and trial tests, the 876-kernel
+zero-spill audit and 13 GPU tests passed. All five parity paths had
+zero maximum logprob difference. Positive-temperature sampling,
+structured responses, native decisions, vision and cache restores
+passed. Two reversed pairs of seeded two-turn tool dialogues with
+thinking matched exactly, reusing 17,656 tokens. Acceptance was
+68.0–69.2%, with 664,731,648 state and 123,159,296 KV bytes
+downloaded per dialogue. First-turn decode ranged from 69.08 to
+78.49 tokens/s on the reference and 71.38 to 72.76 on the candidate,
+second-turn rates from 83.88 to 84.13 and 85.00 to 85.06. Inter-token
+times spanned 11.76–14.48 ms. No L3 errors were observed.
+
+Prefer the opt-in for interactive text when a short disk-backed
+suffix arrives during another prefill. The CPU and long-request
+costs weigh against making it the portable default. Leave it off
+for throughput-oriented service until tested with sustained
+arrivals. The bounded probe can miss candidates beyond the scanning
+budget and cannot guarantee successful disk validation.
+
 ### Matched inference and cache comparison
 
 [Paired replay](scripts/compare_nano_pair.py) of the combined changes.

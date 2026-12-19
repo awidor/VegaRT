@@ -42,6 +42,7 @@ struct Profile {
     yield_tokens: Option<usize>,
     yield_cached: Option<bool>,
     yield_l3_ready: Option<bool>,
+    yield_l3_arrival: Option<bool>,
     yield_l3_vision_mode: Option<u8>,
     compact_labels: Option<bool>,
     short_us_per_mib: Option<u64>,
@@ -115,6 +116,9 @@ impl Profile {
         }
         if let Some(on) = self.yield_cached {
             cfg.scheduler.nemo_yield_cached = on;
+        }
+        if let Some(on) = self.yield_l3_arrival {
+            cfg.scheduler.nemo_yield_l3_arrival = on;
         }
         if let Some(on) = self.yield_l3_ready {
             cfg.scheduler.nemo_yield_l3_ready = on;
@@ -401,6 +405,7 @@ mod tests {
             yield_tokens: None,
             yield_cached: None,
             yield_l3_ready: None,
+            yield_l3_arrival: None,
             yield_l3_vision_mode: None,
             compact_labels: None,
             short_us_per_mib: None,
@@ -473,6 +478,9 @@ mod tests {
         }
         p.yield_tokens = Some(128);
         p.yield_cached = Some(true);
+        p.yield_l3_arrival = Some(true);
+        assert!(p.apply(&cfg).unwrap().scheduler.nemo_yield_l3_arrival);
+        assert!(!cfg.scheduler.nemo_yield_l3_arrival);
         p.yield_l3_ready = Some(true);
         p.yield_l3_vision_mode = Some(6);
         assert!(p.apply(&cfg).is_err());

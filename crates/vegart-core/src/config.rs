@@ -196,6 +196,8 @@ pub struct SchedulerConfig {
     pub nemo_yield_cached: bool,
     /// Yield to a verified short L3 suffix during exclusive text work.
     pub nemo_yield_l3_ready: bool,
+    /// Yield to admit queued text with a matching published L3 prefix and short suffix.
+    pub nemo_yield_l3_arrival: bool,
     /// Allow short L3 restores during parallel vision (0: disabled, 1: running encoder,
     /// 2: also preserve queued-image dispatch, 3: preserve the boundary and try a small joint sweep,
     /// 4: keep queued dispatch and only interrupt an active encoder at a planned checkpoint,
@@ -566,6 +568,7 @@ impl Default for SchedulerConfig {
             nemo_yield_tokens: 64,
             nemo_yield_cached: false,
             nemo_yield_l3_ready: false,
+            nemo_yield_l3_arrival: false,
             nemo_yield_l3_vision_mode: 0,
             nemo_first_decode_immediate: false,
             nemo_compact_labels: false,

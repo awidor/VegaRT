@@ -742,6 +742,32 @@ impl L3NvmeStore {
         &self.known_prefix_lengths
     }
 
+    /// Read-only admission hint. Do not poll completions, touch recency, probe
+    /// the filesystem or count a hit. Only already published keys qualify.
+    pub(crate) fn has_published_prefix(
+        &self, model: &str, layout: &str, atoms: &[PrefixAtom], minimum: usize,
+    ) -> bool {
+        if minimum == 0 || minimum > atoms.len() {
+            return false;
+        }
+        let mut lengths = self.known_prefix_lengths.range(minimum..=atoms.len());
+        let Some(&first) = lengths.next() else { return false };
+        let mut next = first;
+        let mut hash = L3Key::new_incremental_hasher(model, layout);
+        for (i, &atom) in atoms.iter().enumerate() {
+            L3Key::feed_atom(&mut hash, atom);
+            if i + 1 == next {
+                let key = L3Key(*hash.finalize().as_bytes());
+                if self.index.contains_key(&key) {
+                    return true;
+                }
+                let Some(&length) = lengths.next() else { break };
+                next = length;
+            }
+        }
+        false
+    }
+
     pub fn contains(&self, key: &L3Key) -> bool {
         self.index.contains_key(key) || self.pending_async.contains_key(key)
     }

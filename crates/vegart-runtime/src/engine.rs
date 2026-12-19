@@ -97,6 +97,12 @@ pub(crate) struct CommandQueue {
     cvar: Condvar,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortArrival {
+    Text,
+    Indexed,
+}
+
 impl CommandQueue {
     fn new() -> Self {
         Self {
@@ -112,37 +118,55 @@ impl CommandQueue {
         }
     }
 
-    // Never block a device batch or remove commands outside the actor loop.
+    // The actor is the only consumer. Positions in the first 64 commands
+    // stay stable until this prefill returns. Check each published key at
+    // most once per slice, even on repeated misses at device boundaries.
     pub(crate) fn short_waiting(
         &self,
         limit: usize,
         cache: Option<&vegart_cache::HiCache>,
-    ) -> bool {
-        let Ok(q) = self.queue.try_lock() else { return false };
+        l3_gain: Option<usize>,
+        checked: &std::cell::Cell<u64>,
+    ) -> Option<ShortArrival> {
+        let q = self.queue.try_lock().ok()?;
         let mut probes = Vec::new();
-        // Bound both lock-held copying and lookup work. The queue stays
-        // untouched and the real admission lookup remains authoritative.
         let mut budget = 32_768;
-        for cmd in q.iter().take(64) {
+        let mut images = false;
+        for (i, cmd) in q.iter().take(64).enumerate() {
             let EngineCommand::Submit { req, reply, .. } = cmd else { continue };
-            if reply.is_closed() || req.has_images || req.cancel_flag.load(Ordering::Acquire) {
+            if reply.is_closed() || req.cancel_flag.load(Ordering::Acquire) {
+                continue;
+            }
+            if req.has_images {
+                images = true;
                 continue;
             }
             let n = req.prompt_tokens.len();
             if (1..=limit).contains(&n) {
-                return true;
+                return Some(ShortArrival::Text);
             }
             if cache.is_some() && n > limit && n <= budget && probes.len() < 4 {
-                probes.push(req.prompt_tokens.clone());
+                probes.push((1u64 << i, req.prompt_tokens.clone(), req.cancel_flag.clone()));
                 budget -= n;
             }
         }
         drop(q);
-        cache.is_some_and(|cache| probes.iter().any(|tokens| {
-            // Admission always replays at least the last token for logits.
+        let cache = cache?;
+        let mut indexed = None;
+        for (bit, tokens, cancel) in probes {
             let atoms = vegart_core::PrefixAtom::build_sequence(&tokens[..tokens.len()-1], &[]);
-            tokens.len().saturating_sub(cache.peek_lpm_score(&atoms)) <= limit
-        }))
+            let ram = cache.peek_lpm_score(&atoms);
+            if tokens.len().saturating_sub(ram) <= limit {
+                return Some(ShortArrival::Text);
+            }
+            if let Some(gain) = l3_gain.filter(|_| !images && indexed.is_none() && checked.get() & bit == 0) {
+                checked.set(checked.get() | bit);
+                if cache.peek_short_l3(&atoms, ram, limit, gain) && !cancel.load(Ordering::Acquire) {
+                    indexed = Some(ShortArrival::Indexed);
+                }
+            }
+        }
+        indexed
     }
 
     /// At a batch boundary, determine whether every image lease still belongs
@@ -185,6 +209,7 @@ fn short_waiting_is_bounded_read_only_and_ignores_cancelled_or_image_work() {
     ).unwrap();
     cache.release_sequence_blocks(&blocks).unwrap();
     let queue = CommandQueue::new();
+    let waiting = |limit, cache| queue.short_waiting(limit, cache, None, &std::cell::Cell::new(0)).is_some();
     for (n, image, direct, cached) in [
         (107, false, true, true), (107, true, false, false),
         (512, false, false, false), (640, false, false, true), (641, false, false, false), (640, true, false, false),
@@ -198,14 +223,17 @@ fn short_waiting_is_bounded_read_only_and_ignores_cancelled_or_image_work() {
             cancel_flag: cancel_flag.clone(), event_tx: mpsc::unbounded_channel().0,
         };
         queue.push(EngineCommand::Submit { req: Box::new(req), reply, enqueued_at: Instant::now() });
-        assert!(!queue.short_waiting(64, None));
-        assert_eq!(queue.short_waiting(128, None), direct);
-        assert_eq!(queue.short_waiting(128, Some(&cache)), cached);
+        assert!(!waiting(64, None));
+        assert_eq!(waiting(128, None), direct);
+        assert_eq!(waiting(128, Some(&cache)), cached);
+        let checked = std::cell::Cell::new(0);
+        let _ = queue.short_waiting(128, Some(&cache), Some(64), &checked);
+        assert_eq!(checked.get(), u64::from(!image && !direct && !cached));
         cancel_flag.store(true, Ordering::Release);
-        assert!(!queue.short_waiting(128, Some(&cache)));
+        assert!(!waiting(128, Some(&cache)));
         cancel_flag.store(false, Ordering::Release);
         drop(rx);
-        assert!(!queue.short_waiting(128, Some(&cache)));
+        assert!(!waiting(128, Some(&cache)));
         assert!(queue.try_pop().is_some());
     }
     assert_eq!(cache.stats().prefix_queries, 0);
