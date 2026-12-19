@@ -67,6 +67,14 @@ impl CoalescedPrefillPlanner {
         }
     }
 
+    /// Allow a single bounded sweep to advance the long neighbour along with
+    /// complete short restores, using the ordinary capacity and SRPF planner.
+    pub(crate) fn small_joined_resume(&self) -> Self {
+        let mut planner = self.clone();
+        planner.cfg.short_prefill_first = false;
+        planner
+    }
+
     /// The M16 dense coalescing limits in effect (`None`: off).
     pub fn dense_limits(&self) -> Option<CoalescedPrefillLimits> {
         self.dense
@@ -529,6 +537,33 @@ mod tests {
                     .unwrap().unwrap();
                 assert_eq!(next.seq_indices[0], 0);
             }
+        }
+    }
+
+    #[test]
+    fn bounded_joined_resume_keeps_short_completion_and_advances_long_neighbor() {
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        let planner = CoalescedPrefillPlanner::new(SchedulerConfig {
+            short_prefill_first: true,
+            nemo_yield_prefill: true,
+            ..SchedulerConfig::default()
+        }, None);
+        for (joined, expected) in [(false, 1), (true, 2)] {
+            let mut active = vec![mk_prefill_seq(1, 0, 900), mk_prefill_seq(2, 1, 8)];
+            let mut cache = HiCache::new(HiCacheConfig {
+                l1_block_capacity: 128, ..HiCacheConfig::default()
+            }).unwrap();
+            let test_planner = if joined { planner.small_joined_resume() } else { planner.clone() };
+            let plan = test_planner.build_batch_with_budget(&backend, &mut cache, &mut active, 128)
+                .unwrap().unwrap();
+            assert_eq!(plan.slices.len(), expected);
+            assert_eq!(plan.seq_indices[0], 1);
+            assert!(plan.slices[0].compute_final_logits);
+            if joined {
+                assert_eq!(plan.seq_indices[1], 0);
+                assert!(plan.slices[1].tokens.len() >= 64 && !plan.slices[1].compute_final_logits);
+            }
+            assert!(plan.total_tokens <= 128);
         }
     }
 

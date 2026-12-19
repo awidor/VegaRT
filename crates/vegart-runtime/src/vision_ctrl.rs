@@ -12,6 +12,9 @@ pub struct VisionStatus {
     /// Outstanding encoder commands, independent of sequence admission.
     #[serde(default)]
     pub encoding: usize,
+    /// Number of native vision encodes that actually started on the backend.
+    #[serde(default)]
+    pub encoder_starts: Option<u64>,
     pub loaded: bool,
     pub vram_bytes: u64,
     pub load_count: u64,
@@ -96,6 +99,7 @@ impl ElasticVisionController {
         VisionStatus {
             enabled: self.enabled,
             encoding: 0,
+            encoder_starts: backend.nano_vision_epoch(),
             loaded: backend.is_vision_loaded(),
             vram_bytes: if backend.is_vision_loaded() {
                 self.vram_bytes

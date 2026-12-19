@@ -613,6 +613,11 @@ impl StageBackend for NemoBackend {
     fn nano_vision_epoch(&self) -> Option<u64> {
         Some(self.vision_epoch.load(Ordering::Acquire))
     }
+    fn nano_parallel_vision_active(&self) -> bool {
+        // While the text batch owns Inner, only the parallel encoder can own
+        // the vision lane. The encoder never waits for Inner while holding it.
+        matches!(self.vision.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    }
     fn supports_unmasked_gpu_greedy(&self) -> bool {
         true
     }
@@ -659,9 +664,17 @@ impl StageBackend for NemoBackend {
         waiting: &dyn Fn() -> bool,
         labels: &[u32],
     ) -> Result<(usize, Vec<PrefillStepOutput>)> {
+        self.execute_prefill_until_position(slice, &|_| waiting(), labels)
+    }
+    fn execute_prefill_until_position(
+        &self,
+        slice: &SeqExecutionSlice,
+        waiting: &dyn Fn(usize) -> bool,
+        labels: &[u32],
+    ) -> Result<(usize, Vec<PrefillStepOutput>)> {
         let mut completed = slice.tokens.len();
         let mut stop = |count: usize| {
-            if slice.tokens.len() - count < BATCH || !waiting() {
+            if slice.tokens.len() - count < BATCH || !waiting(count) {
                 return false;
             }
             completed = count;

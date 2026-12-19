@@ -869,6 +869,17 @@ pub trait StageBackend: Send + Sync {
         Ok((slice.tokens.len(), self.execute_prefill_batch(std::slice::from_ref(slice))?))
     }
 
+    /// Position-aware solo prefill interruption. Backends that support it
+    /// provide the committed token count relative to the slice start.
+    fn execute_prefill_until_position(
+        &self,
+        slice: &SeqExecutionSlice,
+        waiting: &dyn Fn(usize) -> bool,
+        labels: &[u32],
+    ) -> Result<(usize, Vec<PrefillStepOutput>)> {
+        self.execute_prefill_until(slice, &|| waiting(0), labels)
+    }
+
     /// Execute a unified decode or speculative-verify batch across `1..N` active sequences.
     fn execute_decode_batch(&self, inputs: &[DecodeSeqInput]) -> Result<Vec<DecodeSeqOutput>>;
 
@@ -963,6 +974,11 @@ pub trait StageBackend: Send + Sync {
     /// measurements can discard overlapping encoder work.
     fn nano_vision_epoch(&self) -> Option<u64> {
         None
+    }
+
+    /// Non-blocking query while a Nano text batch owns its execution lock.
+    fn nano_parallel_vision_active(&self) -> bool {
+        false
     }
 
     /// Largest token total of a sweep holding more than one sequence for which every sequence

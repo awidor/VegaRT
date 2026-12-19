@@ -385,6 +385,10 @@ pub struct HiCacheStats {
     pub async_l3_redundant_reads: u64,
     #[serde(default)]
     pub async_l3_ready_prefill_yields: u64,
+    #[serde(default)]
+    pub async_l3_ready_vision_active_yields: u64,
+    #[serde(default)]
+    pub async_l3_ready_vision_queued_yields: u64,
     /// Background restores in flight right now.
     #[serde(default)]
     pub async_l3_restores_inflight: usize,
@@ -503,6 +507,14 @@ impl HiCache {
 
     pub fn record_l3_ready_prefill_yield(&mut self) {
         self.stats.async_l3_ready_prefill_yields += 1;
+    }
+
+    pub fn record_l3_ready_vision_yield(&mut self, queued: bool) {
+        if queued {
+            self.stats.async_l3_ready_vision_queued_yields += 1;
+        } else {
+            self.stats.async_l3_ready_vision_active_yields += 1;
+        }
     }
 
     pub fn record_l3_request_queue(&mut self, elapsed: std::time::Duration, engine_queue_us: u64) {
@@ -2639,6 +2651,12 @@ impl HiCache {
         restore.ready_signal.as_deref()
     }
 
+    /// Initial additional tokens over the in-memory match. Recheck can reduce
+    /// useful restore work before admission.
+    pub fn l3_restore_gain(&self, ticket: L3RestoreTicket) -> Option<usize> {
+        self.l3_restores.get(&ticket.0).map(|restore| restore.gain)
+    }
+
     pub fn l3_restore_started_at(&self, ticket: L3RestoreTicket) -> Option<Instant> {
         self.l3_restores.get(&ticket.0).map(|r| r.started)
     }
@@ -3902,12 +3920,14 @@ mod tests {
         assert_eq!(cache.l3_restore_state(t), L3RestoreState::Pending);
         assert!(cache.l3_short_ready_signal(t, atoms.len(), 64).is_some());
         assert!(cache.l3_short_ready_signal(t, atoms.len(), 63).is_none());
+        assert!(cache.l3_restore_gain(t).is_some());
         for (&b, &r) in radix_blocks.iter().zip(&refs_before) {
             assert_eq!(cache.l1_pool().ref_count(b).unwrap(), r + 1, "skip block held");
         }
         cache.audit_invariants(&[]).unwrap();
         cache.cancel_l3_restore(t);
         assert!(cache.l3_short_ready_signal(t, atoms.len(), 64).is_none());
+        assert!(cache.l3_restore_gain(t).is_none());
         for (&b, &r) in radix_blocks.iter().zip(&refs_before) {
             assert_eq!(cache.l1_pool().ref_count(b).unwrap(), r, "hold released");
         }

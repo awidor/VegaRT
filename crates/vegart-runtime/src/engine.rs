@@ -145,6 +145,14 @@ impl CommandQueue {
         }))
     }
 
+    /// At a batch boundary, determine whether every image lease still belongs
+    /// to a queued command. A worker that already owns a lease is excluded.
+    pub(crate) fn only_queued_image_work(&self, image_count: usize) -> bool {
+        let Ok(q) = self.queue.try_lock() else { return false };
+        image_count > 0 && q.len() <= 64
+            && q.iter().filter(|cmd| matches!(cmd, EngineCommand::EncodeImage { .. })).count() == image_count
+    }
+
     fn try_pop(&self) -> Option<EngineCommand> {
         self.queue.lock().ok()?.pop_front()
     }
@@ -205,11 +213,15 @@ fn short_waiting_is_bounded_read_only_and_ignores_cancelled_or_image_work() {
 
 trait LiveBackendOverlay: Send + Sync {
     fn prefill_counters(&self) -> Option<(u64, u64)>;
+    fn vision_encoder_starts(&self) -> Option<u64>;
 }
 
 impl<B: StageBackend> LiveBackendOverlay for B {
     fn prefill_counters(&self) -> Option<(u64, u64)> {
         self.live_prefill_counters()
+    }
+    fn vision_encoder_starts(&self) -> Option<u64> {
+        self.nano_vision_epoch()
     }
 }
 
@@ -407,6 +419,7 @@ impl EngineHandle {
             st.backend.prefill_tokens_total = st.backend.prefill_tokens_total.max(live_tokens);
         }
         st.vision.encoding = self.encoding.load(Ordering::Acquire);
+        st.vision.encoder_starts = self.live_overlay.vision_encoder_starts();
         st.extend_busy_clocks(std::time::Instant::now());
         Ok(st)
     }
@@ -493,7 +506,10 @@ impl VegaEngine {
                 loop {
                     const MAX_CMDS_PER_TICK: usize = 64;
                     let mut should_shutdown = false;
-                    for _ in 0..MAX_CMDS_PER_TICK {
+                    // An early L3 return may split a text command's original
+                    // prefill chunk. Keep its existing command-dispatch boundary.
+                    let command_budget = if executor.defer_commands_for_l3_vision() { 0 } else { MAX_CMDS_PER_TICK };
+                    for _ in 0..command_budget {
                         match q_worker.try_pop() {
                             Some(cmd) => {
                                 if handle_cmd(&mut executor, cmd, &alive_worker, &mut vision) {
@@ -624,6 +640,32 @@ fn image_work_remains_visible_until_the_command_completes() {
     drop(first);
     assert_eq!(count.load(Ordering::Acquire), 1);
     drop(second);
+    assert_eq!(count.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn queued_image_probe_distinguishes_worker_leases_without_reordering() {
+    let queue = CommandQueue::new();
+    let count = Arc::default();
+    let lease = ImageLease::new(&count);
+    let (reply, _rx) = oneshot::channel();
+    queue.push(EngineCommand::EncodeImage {
+        lease,
+        prepared: Box::new(PreparedImage {
+            width: 28, height: 28, nx: 1, ny: 1,
+            hash: ImageHash::from_bytes(&[1]), chw_f32: vec![0.0; 28 * 28 * 3],
+        }),
+        reply,
+    });
+    assert!(queue.only_queued_image_work(1));
+    let running = ImageLease::new(&count);
+    assert!(!queue.only_queued_image_work(2));
+    let image = queue.try_pop().unwrap();
+    assert!(matches!(&image, EngineCommand::EncodeImage { .. }));
+    assert!(!queue.only_queued_image_work(2));
+    drop(running);
+    assert!(!queue.only_queued_image_work(1));
+    drop(image);
     assert_eq!(count.load(Ordering::Acquire), 0);
 }
 

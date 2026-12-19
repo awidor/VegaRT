@@ -1738,6 +1738,156 @@ kernel inventory comprised 876 audited kernels without spills. The
 five live parity paths had zero logprob difference and the eight
 concurrent seeded sampling responses matched exactly.
 
+#### Ready L3 restores alongside vision work
+
+The serving reference was `0106955`, with the candidate based on
+`2b5cce2`. MTP cost and energy feedback and immediate first decode
+were disabled. The two 32-GiB MI50s retained 180 W each, eight slots,
+1,048,576 positions, private 64-GiB L3, 64-token minimum L3 gain,
+30-second demand clock hold and identical Q8 and vision paths.
+The foreground gained 236 cached tokens beyond RAM from a 448-token
+synthetic prefix with eight new tokens and one output token. Background
+work used a 2,304-word text prompt and a synthetic 1,280-pixel image.
+Each arm reopened its own private L3. Arm order reversed each round;
+foreground tokens and top-five logprobs and both background outputs
+were compared across arms.
+
+The preceding unguarded experiment increased stage-0 prefill event
+sum from roughly 4.9 to 7.2 s with one restore and 5.4 to 7.6 s with
+six restores. Stage 1 remained near 3.6 s. `vision.encoding` includes
+queued encoder commands and actual work. The native start counter
+`vision.encoder_starts`, visible through the live status overlay,
+identifies when the vision worker enters its own lane.
+
+The new trials consider only already-started L3 reads with a short
+uncached suffix and one output token. One mode yields while a single
+parallel encoder is already running. A second mode also yields when
+every image lease is still represented by an actor-queued command.
+After this latter yield, normal admission and SRPF prefill retain the
+original long chunk's dispatch boundary. The actor keeps queued commands
+until that cursor is reached, up to four additional steps and with
+fallback on cancellation or lack of progress. A third mode tries one
+joint prefill sweep of at most 128 rows when up to 64 uncached tokens
+belong to successfully restored short requests. Existing cache,
+capacity and admission checks remain authoritative.
+
+Two paired screening rounds with the image command queued gave
+these medians. A separate two-run current serving reference produced
+2,645 ms short TTFT, 4,308 ms long text and 9,003 ms image completion.
+
+| Mode | Short TTFT ms | Long text ms | Image ms | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| guarded | 2,650 | 4,270 | 9,030 | 7,905 | 2,359 |
+| preserved dispatch boundary | 309 | 3,278 | 9,391 | 6,750 | 2,381 |
+| also joined short sweep | 433 | 3,337 | 9,447 | 6,810 | 2,357 |
+
+The preserved-boundary mode reduced long text time by 977/1,007 ms
+and increased image time by 379/342 ms across the two pairs. The
+observed encoder start occurred around 2.73–2.75 s in the guarded arm
+after 2,056 prefill tokens, and around 3.50–3.52 s after 2,339 tokens
+in both candidates. Stage-0/1 prefill event times were about 4.88/3.59 s
+and 4.00/3.59 s. Encoder event time fell from 4.87 to 4.58 s. Less
+actual overlap explains the latency trade-off. Cache writes (113.4 MiB),
+prefill sweep counts and memory peaks remained close. Each enabled
+candidate yielded once for the queued-image case. The joined sweep
+was slightly slower in all three request latencies in this screening.
+
+Two paired rounds with confirmed encoder start before foreground
+submission exercised the initial active-encoder-only mode. Short
+TTFT was 5,341/613 ms, long text 6,682/6,900 ms with paired changes
++614/−178 ms, image 8,644/8,710 ms, CPU 12,890/12,830 ms and board
+energy 2,376/2,309 J. Ready-to-poll wait changed from 4,978 to 390 ms.
+This motivated the second candidate's joined sweep and original chunk
+boundary protection during an already-running encoder as well.
+
+Four additional rounds per mode and width tested the confirmed
+running encoder with immediate yield and with the joined sweep plus
+preserved chunk boundary. All 24 digests matched.
+
+| Restores | Mode | Short TTFT ms | Long text ms | Image ms | CPU ms | Board J |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | guarded | 5,358 | 6,681 | 8,679 | 12,945 | 2,340 |
+| 1 | immediate | 618 | 7,237 | 8,758 | 13,150 | 2,353 |
+| 1 | joined | 734 | 7,247 | 8,753 | 13,130 | 2,319 |
+| 6 | guarded | 5,786 | 7,309 | 8,820 | 13,390 | 2,365 |
+| 6 | immediate | 1,137 | 7,324 | 8,834 | 13,540 | 2,351 |
+| 6 | joined | 837 | 7,293 | 8,803 | 13,490 | 2,339 |
+
+At eight total requests the joined sweep shortened long text by
+9–23 ms in every pair and image completion by 13–30 ms. CPU increased
+80–140 ms and board energy fell 11–32 J. At one restore long text
+was slower by 564–588 ms in three pairs and faster by 11 ms in one.
+This leaves the general active-encoder case unproven for this early
+interruption point.
+
+With immediate first decode enabled in both arms, another three paired
+rounds per width tested a checkpoint-only interruption for the running
+encoder. The normal prefill callback runs after the planned checkpoint
+capture and before the next device batch.
+
+| Restores | Short TTFT ms | Long text ms | Image ms | CPU ms | Board J |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,899 / 3,025 | 6,458 / 7,031 | 8,666 / 8,678 | 12,290 / 12,890 | 2,333 / 2,342 |
+| 6 | 5,725 / 3,127 | 7,043 / 7,083 | 8,701 / 8,738 | 13,210 / 13,250 | 2,336 / 2,370 |
+
+Paired long-text changes were +65/+367/+827 ms at one restore and
++389/+20/+32 ms at six. The checkpoint mode was rejected for running
+vision. A supplementary queued-image pair with immediate first decode
+enabled reproduced 2,670/308 ms short TTFT, 4,286/3,282 ms long text and
+9,028/9,395 ms image completion. The broader queued repeat was stopped
+after the complete pair to make time for the restricted-mode acceptance.
+
+The restricted mode 5 limits the opt-in to a cold solo 2,048-token
+prefill chunk, a single image lease, one output token per foreground
+request, up to eight remaining tokens and four blocks of additional
+gain per restore. Every foreground restore must be verified. For a queued
+image command it requires one or six foreground restores and preserves
+the original dispatch boundary. For an already-running image encoder it
+requires six and tries the joined short sweep. All other image cases
+retain the existing guard. The independent first-decode control is
+explicitly enabled during the combined acceptance fixture.
+
+```bash
+python3 scripts/compare_nano_cache_costs.py --binary "$TRIAL" \
+  --config "$CONFIG" --hardware "$HARDWARE_PROBE" --restore-first --load both \
+  --profile '{"idle":2048,"decoding":128,"steps":2,"grid":1024,"timings":true,"async_l3_recheck_gain":true,"first_decode_immediate":true}' \
+  --rounds 2 --lengths 448 --gains 236 --slots 1 6 --tiers l3 --thresholds 64 \
+  --l3-vision-modes 0 5 --vision-first
+```
+
+Omit `--vision-first` for the queued-image fixture.
+
+Two new pairs per width, with immediate first decode enabled, verified
+mode 5 during a running encoder. The one-restore negative control
+produced zero extra yields in both arms. With six restores the enabled
+arm yielded once per trial. Median short TTFT was 5,767/835 ms,
+worst 5,778/845 ms, long completion 7,089/7,077 ms, image 8,742/8,731 ms,
+CPU 13,250/13,415 ms and board energy 2,354/2,334 J. Long completion
+was 8–16 ms earlier in both pairs, and image completion was 4–17 ms
+earlier. Stage-0 device prefill time fell by 292–388 ms. Logical writes
+and sweep counts matched. All foreground and background digests matched.
+
+
+Two additional paired rounds at each width with a queued image command
+also passed the narrow scope checks. Values are guarded / mode 5.
+
+| Restores | Short TTFT ms | Long text ms | Image ms | CPU ms | Board J |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,659 / 311 | 4,277 / 3,283 | 9,038 / 9,404 | 7,930 / 6,755 | 2,369 / 2,377 |
+| 6 | 3,444 / 420 | 4,756 / 3,456 | 9,077 / 9,570 | 8,715 / 7,185 | 2,423 / 2,440 |
+
+Long text improved by 986–1,002 ms and 1,289–1,313 ms in the two
+respective widths. Image completion increased by 358–374 ms and
+492–495 ms; host CPU fell about 15–18%, with small board energy changes.
+Every enabled trial yielded once. All output digests and probabilities
+matched. The restricted mode addresses the measured long-text regression
+with a modest image-latency trade-off for queued encoding. Outside its
+narrow admission conditions the default guard remains in effect.
+
+The restricted mode passed workspace and HIP Clippy, workspace and
+trial-profile tests and 43 Python tests. No kernel changes were made;
+the unchanged 876 gfx906 kernels were audited at zero scratch spill.
+
 ### Matched inference and cache comparison
 
 [Paired replay](scripts/compare_nano_pair.py) of the combined changes.

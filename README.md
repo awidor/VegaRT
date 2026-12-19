@@ -442,10 +442,20 @@ Set `scheduler.nemo_yield_l3_ready = true` to extend the existing
 solo text-prefill yield to a verified background L3 result with
 at most `nemo_yield_tokens` remaining input tokens. The option
 defaults to false. It uses the same free-slot, SRPF and device
-batch boundary conditions during text-only work; pending or active
-image work keeps the existing overlap path. Normal admission still validates the
-checkpoint and available capacity. `cache.async_l3_ready_prefill_yields`
-counts actual early returns triggered by uncollected L3 results.
+batch boundary conditions during text-only work. The default vision
+mode (`scheduler.nemo_yield_l3_vision_mode = 0`) preserves overlap when
+image work is pending or active. Mode 5 limits this extra interruption
+to the measured short single-output cases: one queued image command
+with one or six ready L3 restores, or one running encoder with six.
+All restores must be verified, each with at most eight new tokens
+and up to four KV blocks of additional gain, during the first solo
+2,048-token prefill chunk. The original command-dispatch boundary is
+preserved, and an active encoder uses a bounded joined sweep. Normal
+admission still validates the checkpoint and available capacity.
+`cache.async_l3_ready_prefill_yields` counts actual early returns;
+`cache.async_l3_ready_vision_active_yields` and
+`cache.async_l3_ready_vision_queued_yields` distinguish image states.
+Modes 1–4 are comparison variants documented in [OPTIMIZATIONS.md](OPTIMIZATIONS.md#ready-l3-restores-alongside-vision-work).
 
 
 `scheduler.nemo_compact_labels = true` enables a compact transfer for

@@ -196,6 +196,11 @@ pub struct SchedulerConfig {
     pub nemo_yield_cached: bool,
     /// Yield to a verified short L3 suffix during exclusive text work.
     pub nemo_yield_l3_ready: bool,
+    /// Allow short L3 restores during parallel vision (0: disabled, 1: running encoder,
+    /// 2: also preserve queued-image dispatch, 3: preserve the boundary and try a small joint sweep,
+    /// 4: keep queued dispatch and only interrupt an active encoder at a planned checkpoint,
+    /// 5: restrict to verified small one-token restores at the measured solo-chunk boundary).
+    pub nemo_yield_l3_vision_mode: u8,
     /// Allow one first decode after a text-only prefill when no decoder was active before it.
     pub nemo_first_decode_immediate: bool,
     /// Transfer only allowlisted logits on eligible single-token Nano requests.
@@ -561,6 +566,7 @@ impl Default for SchedulerConfig {
             nemo_yield_tokens: 64,
             nemo_yield_cached: false,
             nemo_yield_l3_ready: false,
+            nemo_yield_l3_vision_mode: 0,
             nemo_first_decode_immediate: false,
             nemo_compact_labels: false,
             hinted_boundary_min_tokens: None,
@@ -815,6 +821,11 @@ impl RuntimeConfig {
         if !(64..=256).contains(&self.scheduler.nemo_yield_tokens) {
             return Err(VegaError::InvalidConfig(
                 "scheduler.nemo_yield_tokens must be in 64..=256".into(),
+            ));
+        }
+        if self.scheduler.nemo_yield_l3_vision_mode > 5 {
+            return Err(VegaError::InvalidConfig(
+                "scheduler.nemo_yield_l3_vision_mode must be in 0..=5".into(),
             ));
         }
         if self.scheduler.hinted_boundary_min_tokens == Some(0) {

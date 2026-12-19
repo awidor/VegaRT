@@ -177,6 +177,15 @@ impl ExecutorStatus {
     }
 }
 
+/// Original end of a solo long prefill chunk interrupted for a short L3 restore.
+#[derive(Debug)]
+struct L3VisionResume {
+    seq_id: SeqId,
+    end: usize,
+    steps_left: usize,
+    join_pending: bool,
+}
+
 /// Core synchronous execution engine wiring `StageBackend` + `HiCache` + `LpmScheduler` +
 /// `CoalescedPrefillPlanner` + unified `SpecController` + Sarathi mixed batching +
 /// L2-RAM zero-loss preemption + `ElasticVisionController` + `DpmController`.
@@ -207,6 +216,7 @@ pub struct StageExecutor<B: StageBackend> {
     /// `BackendStats::quiesce_calls` last seen: any quiesce drops every parked slot.
     seen_quiesce_calls: u64,
     pub(crate) commands: std::sync::Weak<crate::engine::CommandQueue>,
+    l3_vision_resume: Option<L3VisionResume>,
     status_sink: Option<Arc<std::sync::RwLock<ExecutorStatus>>>,
 }
 
@@ -340,6 +350,7 @@ impl<B: StageBackend> StageExecutor<B> {
             interleaved_lane_secs: 0.0,
             seen_quiesce_calls: 0,
             commands: std::sync::Weak::new(),
+            l3_vision_resume: None,
             status_sink: None,
         })
     }
@@ -498,7 +509,14 @@ impl<B: StageBackend> StageExecutor<B> {
     /// - **Pure decode** (no prefillers): zero-overhead monolithic HIP graph path (`SoloPw2`/`BatchPiped`).
     /// - **Pure prefill** (no decoders): full `C = 2048` coalesced prefill sweep.
     pub fn step(&mut self) -> Result<bool> {
+        let continuing = self.defer_commands_for_l3_vision();
         let res = self.step_inner();
+        if continuing && let Some(resume) = self.l3_vision_resume.as_mut() {
+            resume.steps_left -= 1;
+        }
+        if !res.as_ref().is_ok_and(|did_work| *did_work) || !self.defer_commands_for_l3_vision() {
+            self.l3_vision_resume = None;
+        }
         if res.is_err() {
             // Any step error may leave slot state unverified: never re-admit a parked slot after it.
             self.hicache.clear_parked_slots();
@@ -1107,8 +1125,51 @@ impl<B: StageBackend> StageExecutor<B> {
         }
     }
 
+    fn l3_vision_resume_remaining(&self) -> Option<usize> {
+        let resume = self.l3_vision_resume.as_ref()?;
+        if resume.steps_left == 0 {
+            return None;
+        }
+        let seq = self.scheduler.active_sequences().iter().find(|seq| {
+            seq.seq_id == resume.seq_id && seq.phase == SequencePhase::Prefilling && !seq.is_cancelled()
+        })?;
+        let remaining = resume.end.saturating_sub(seq.prefill_cursor);
+        (remaining > 0).then_some(remaining)
+    }
+
+    pub(crate) fn defer_commands_for_l3_vision(&self) -> bool {
+        self.l3_vision_resume_remaining().is_some()
+    }
+
+    fn take_small_joined_resume(&mut self) -> bool {
+        if self.l3_vision_resume_remaining().is_none() {
+            return false;
+        }
+        let Some(resume) = self.l3_vision_resume.as_mut() else { return false };
+        if !std::mem::take(&mut resume.join_pending) {
+            return false;
+        }
+        let mut short_tokens = 0;
+        for seq in self.scheduler.active_sequences() {
+            if seq.seq_id == resume.seq_id {
+                continue;
+            }
+            if seq.phase != SequencePhase::Prefilling || seq.has_images
+                || seq.remaining_generation_budget() != 1 || seq.l3_activated_at.is_none()
+            {
+                return false;
+            }
+            short_tokens += seq.remaining_prefill_tokens();
+        }
+        (1..=64).contains(&short_tokens)
+    }
+
     fn run_standalone_prefill(&mut self, token_budget: usize) -> Result<bool> {
-        match self.plan_prefill(token_budget)? {
+        let token_budget = self.l3_vision_resume_remaining().map_or(token_budget, |remaining| token_budget.min(remaining));
+        let joined = self.take_small_joined_resume();
+        let alternate = joined.then(|| self.prefill.small_joined_resume());
+        let token_budget = if joined { token_budget.min(128) } else { token_budget };
+        match self.plan_prefill_with(token_budget, alternate.as_ref())? {
             PrefillPlanning::Planned(plan) => self.execute_prefill_plan(plan),
             PrefillPlanning::Nothing(did_work) => Ok(did_work),
         }
@@ -1117,10 +1178,14 @@ impl<B: StageBackend> StageExecutor<B> {
     /// Plan the next prefill batch within `token_budget`, resolving L1 OOM by reaping or zero-loss
     /// L2 preemption and failing only genuinely unschedulable prefillers.
     fn plan_prefill(&mut self, token_budget: usize) -> Result<PrefillPlanning> {
+        self.plan_prefill_with(token_budget, None)
+    }
+
+    fn plan_prefill_with(&mut self, token_budget: usize, alternate: Option<&CoalescedPrefillPlanner>) -> Result<PrefillPlanning> {
         // Attempt up to 2 tries when L1 OOM can be resolved cleanly via reap or zero-loss L2 preemption!
         let mut plan_opt: Option<PrefillBatchPlan> = None;
         for attempt in 0..2 {
-            match self.prefill.build_batch_with_budget(
+            match alternate.unwrap_or(&self.prefill).build_batch_with_budget(
                 self.backend.as_ref(),
                 &mut self.hicache,
                 self.scheduler.active_sequences_mut(),
@@ -1443,6 +1508,7 @@ impl<B: StageBackend> StageExecutor<B> {
         let cfg = &self.cfg.scheduler;
         let eligible = cfg.nemo_yield_prefill && cfg.short_prefill_first && cfg.srpf_prefill_enabled
             && !cfg.mixed_batch_enabled && self.backend.supports_nano_decode_policy()
+            && self.l3_vision_resume.is_none()
             && self.scheduler.active_len() == 1 && self.scheduler.free_slot_count() > 0
             && matches!(plan.slices.as_slice(), [s] if s.tokens.len() > 256 && s.image_spans.is_empty());
         let commands = eligible.then(|| self.commands.upgrade()).flatten();
@@ -1458,29 +1524,81 @@ impl<B: StageBackend> StageExecutor<B> {
             return self.backend.execute_prefill_batch(&plan.slices);
         }
         let slice = &plan.slices[0];
-        let l3_triggered = Cell::new(false);
-        let waiting = || {
-            // An image command can acquire its lease while this prefill is
-            // running. Let the existing vision/text overlap finish normally.
-            if !l3_hints.is_empty()
-                && self.image_work.load(std::sync::atomic::Ordering::Acquire) == 0
-                && l3_hints.iter().any(|(seq, signal)| {
-                    signal.is_ready() && !seq.is_cancelled()
-                })
-            {
-                l3_triggered.set(true);
-                return true;
+        // The extra mixed-load path is limited to already-submitted, one-token
+        // text results. No other waiting work can prolong the preserved chunk.
+        let vision_eligible = cfg.nemo_yield_l3_vision_mode > 0
+            && self.cfg.pipeline.nemo_parallel_vision
+            && l3_hints.len() == self.scheduler.waiting_len()
+            && l3_hints.iter().all(|(seq, _)| seq.remaining_generation_budget() == 1);
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ReadyYield { None, Text, ActiveVision, QueuedVision }
+        let l3_triggered = Cell::new(ReadyYield::None);
+        let waiting = |count| {
+            if l3_hints.iter().any(|(seq, signal)| signal.is_ready() && !seq.is_cancelled()) {
+                let images = self.image_work.load(std::sync::atomic::Ordering::Acquire);
+                let narrow = cfg.nemo_yield_l3_vision_mode == 5;
+                // Scope the opt-in to the measured one-token text workload. All
+                // six active-encoder restores must already be verified, with
+                // small suffixes and no more than four additional KV blocks each.
+                let small_ready_batch = narrow && images > 0 && vision_eligible
+                    && slice.start_pos == 0 && slice.tokens.len() == 2048
+                    && l3_hints.iter().all(|(seq, signal)| {
+                        signal.is_ready() && !seq.is_cancelled()
+                            && seq.l3_restore.is_some_and(|wait| {
+                                self.hicache.l3_short_ready_signal(wait.ticket, seq.prompt_len(), 8).is_some()
+                                    && self.hicache.l3_restore_gain(wait.ticket).is_some_and(|gain| gain <= 4 * TOKENS_PER_BLOCK as usize)
+                            })
+                    });
+                let active_allowed = vision_eligible && (!narrow || (small_ready_batch && l3_hints.len() == 6));
+                let queued_allowed = vision_eligible && (!narrow || (images == 1 && small_ready_batch && matches!(l3_hints.len(), 1 | 6)));
+                let kind = if images == 0 {
+                    ReadyYield::Text
+                } else if active_allowed && images == 1 && self.backend.nano_parallel_vision_active() {
+                    if cfg.nemo_yield_l3_vision_mode != 4
+                        || slice.checkpoint_lengths.contains(&(slice.start_pos + count))
+                    {
+                        ReadyYield::ActiveVision
+                    } else {
+                        ReadyYield::None
+                    }
+                } else if queued_allowed && cfg.nemo_yield_l3_vision_mode >= 2
+                    && commands.as_ref().is_some_and(|queue| queue.only_queued_image_work(images)) {
+                    ReadyYield::QueuedVision
+                } else {
+                    ReadyYield::None
+                };
+                if kind != ReadyYield::None {
+                    l3_triggered.set(kind);
+                    return true;
+                }
             }
             commands.as_ref().is_some_and(|queue| {
                 queue.short_waiting(cfg.nemo_yield_tokens, cfg.nemo_yield_cached.then_some(&self.hicache))
             })
         };
-        let (done, outputs) = self.backend.execute_prefill_until(slice, &waiting, labels)?;
+        let (done, outputs) = self.backend.execute_prefill_until_position(slice, &waiting, labels)?;
+        let mode = cfg.nemo_yield_l3_vision_mode;
+        let join_pending = mode == 3 || (matches!(mode, 4 | 5) && l3_triggered.get() == ReadyYield::ActiveVision);
         drop(l3_hints);
         if done != slice.tokens.len() {
+            let end = slice.start_pos + slice.tokens.len();
             self.shorten_prefill(plan, done)?;
-            if l3_triggered.get() {
+            if l3_triggered.get() != ReadyYield::None {
                 self.hicache.record_l3_ready_prefill_yield();
+            }
+            let kind = l3_triggered.get();
+            if kind == ReadyYield::QueuedVision || kind == ReadyYield::ActiveVision {
+                self.hicache.record_l3_ready_vision_yield(kind == ReadyYield::QueuedVision);
+            }
+            if kind == ReadyYield::QueuedVision || (kind == ReadyYield::ActiveVision && join_pending) {
+                self.l3_vision_resume = Some(L3VisionResume {
+                    seq_id: self.scheduler.active_sequences()[plan.seq_indices[0]].seq_id,
+                    end,
+                    // Short responses and one text continuation typically need
+                    // two steps. Bound recovery even under resource pressure.
+                    steps_left: 4,
+                    join_pending,
+                });
             }
         }
         Ok(outputs)
@@ -1986,9 +2104,19 @@ mod tests {
         assert_eq!(plan.slices[0].page_table.len(), 3 * 16);
         exec.execute_prefill_plan(plan).unwrap();
         assert_eq!(exec.scheduler.active_sequences()[0].prefill_cursor, 173);
+        let seq_id = exec.scheduler.active_sequences()[0].seq_id;
+        exec.l3_vision_resume = Some(L3VisionResume { seq_id, end: 320, steps_left: 4, join_pending: false });
+        assert!(exec.defer_commands_for_l3_vision());
+        assert!(exec.step().unwrap());
+        assert_eq!(exec.scheduler.active_sequences()[0].prefill_cursor, 320);
+        assert!(!exec.defer_commands_for_l3_vision());
+        assert!(exec.l3_vision_resume.is_none());
+        exec.l3_vision_resume = Some(L3VisionResume { seq_id, end: 481, steps_left: 0, join_pending: false });
+        assert!(!exec.defer_commands_for_l3_vision());
+        exec.l3_vision_resume = None;
         let PrefillPlanning::Planned(rest) = exec.plan_prefill(512).unwrap() else { panic!() };
-        assert_eq!(rest.slices[0].start_pos, 173);
-        assert_eq!(rest.total_tokens, 308);
+        assert_eq!(rest.slices[0].start_pos, 320);
+        assert_eq!(rest.total_tokens, 161);
         assert!(rest.slices[0].compute_final_logits);
         exec.execute_prefill_plan(rest).unwrap();
         assert_eq!(exec.scheduler.active_sequences()[0].prefill_cursor, 481);

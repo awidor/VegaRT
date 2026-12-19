@@ -42,6 +42,7 @@ struct Profile {
     yield_tokens: Option<usize>,
     yield_cached: Option<bool>,
     yield_l3_ready: Option<bool>,
+    yield_l3_vision_mode: Option<u8>,
     compact_labels: Option<bool>,
     short_us_per_mib: Option<u64>,
     async_l3_min_gain_tokens: Option<usize>,
@@ -117,6 +118,9 @@ impl Profile {
         }
         if let Some(on) = self.yield_l3_ready {
             cfg.scheduler.nemo_yield_l3_ready = on;
+        }
+        if let Some(mode) = self.yield_l3_vision_mode {
+            cfg.scheduler.nemo_yield_l3_vision_mode = mode;
         }
         if let Some(on) = self.compact_labels {
             cfg.scheduler.nemo_compact_labels = on;
@@ -397,6 +401,7 @@ mod tests {
             yield_tokens: None,
             yield_cached: None,
             yield_l3_ready: None,
+            yield_l3_vision_mode: None,
             compact_labels: None,
             short_us_per_mib: None,
             async_l3_min_gain_tokens: None,
@@ -469,11 +474,16 @@ mod tests {
         p.yield_tokens = Some(128);
         p.yield_cached = Some(true);
         p.yield_l3_ready = Some(true);
+        p.yield_l3_vision_mode = Some(6);
+        assert!(p.apply(&cfg).is_err());
+        p.yield_l3_vision_mode = Some(2);
         p.compact_labels = Some(true);
         let scheduler = p.apply(&cfg).unwrap().scheduler;
         assert_eq!(scheduler.nemo_yield_tokens, 128);
         assert!(scheduler.nemo_yield_cached && scheduler.nemo_compact_labels);
         assert!(scheduler.nemo_yield_l3_ready);
+        assert_eq!(scheduler.nemo_yield_l3_vision_mode, 2);
+        assert_eq!(cfg.scheduler.nemo_yield_l3_vision_mode, 0);
         assert_eq!(cfg.scheduler.nemo_yield_tokens, 64);
         assert!(!cfg.scheduler.nemo_yield_cached && !cfg.scheduler.nemo_compact_labels);
         assert!(!cfg.scheduler.nemo_yield_l3_ready);
