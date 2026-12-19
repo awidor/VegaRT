@@ -138,40 +138,161 @@ void rms_rounding() {
     x.pull();
     require(x.host == ref.host, "RMS scale changed before activation quantization");
 }
-// A ragged token tile exercises both the tail and the transition between
-// matvec, verify and prefill. The unembedding must not quantize activations.
+// Compare the register-folded reductions to the full-wave tree, including
+// the last partial tile and the transition between matvec and verification.
 void projection_tiles() {
-    constexpr int n = 17, rows = 32;
-    Array<uint8_t> weights(rows * H * 17 / 16);
-    Array<float> x(n * H), ref(n * rows), tiled(n * rows), temp(n * H);
-    for (int i = 0; i < rows * H; ++i)
-        weights.host[i] = uint8_t(i * 71 + i / 217);
-    for (int i = 0; i < rows * H / 32; ++i) {
-        uint16_t scale = 0x1600 + (i % 1024);
-        std::memcpy(weights.host.data() + rows * H + i * 2, &scale, sizeof(scale));
-    }
-    for (int i = 0; i < n * H; ++i)
-        x.host[i] = float((i * 43) % 521 - 260) / 179.f;
-    weights.push();
-    x.push();
-    Matrix w{weights.gpu, rows, H, Q8};
-    for (bool exact : {false, true}) {
-        auto run = [&](float *out, int start, int count) {
-            if (exact)
-                precise(nullptr, count, out + start * rows, w, x.gpu + start * H);
-            else
-                linear(nullptr, count, out + start * rows, w, x.gpu + start * H, temp.gpu);
-        };
-        for (int t = 0; t < n; ++t)
-            run(ref.gpu, t, 1);
-        ref.pull();
-        for (int chunk : {2, 3, 4, n}) {
-            for (int t = 0; t < n; t += chunk)
-                run(tiled.gpu, t, std::min(n - t, chunk));
-            tiled.pull();
-            require(tiled.host == ref.host, "ragged projection changed reduction order");
+    constexpr int n = 129, rows = 32;
+    for (int cols : {768, 1536, H, 4096, 6144, 12288}) {
+        Array<uint8_t> weights(rows * cols * 17 / 16);
+        Array<float> x(n * cols), ref(n * rows), tiled(n * rows), temp(n * cols);
+        for (int i = 0; i < rows * cols; ++i)
+            weights.host[i] = uint8_t(i * 71 + i / 217);
+        for (int i = 0; i < rows * cols / 32; ++i) {
+            uint16_t scale = 0x1600 + (i % 1024);
+            std::memcpy(weights.host.data() + rows * cols + i * 2, &scale, sizeof(scale));
+        }
+        for (int i = 0; i < n * cols; ++i)
+            x.host[i] = float((i * 43) % 521 - 260) / 179.f;
+        weights.push();
+        x.push();
+        Matrix w{weights.gpu, rows, cols, Q8};
+        for (bool exact : {false, true}) {
+            if (exact && cols != H)
+                continue;
+            auto run = [&](float *out, int start, int count) {
+                if (exact)
+                    precise(nullptr, count, out + start * rows, w, x.gpu + start * cols);
+                else
+                    linear(nullptr, count, out + start * rows, w, x.gpu + start * cols, temp.gpu);
+            };
+            for (int t = 0; t < n; ++t)
+                run(ref.gpu, t, 1);
+            ref.pull();
+            for (int chunk : {2, 3, 4, 7, 17, 48, 128}) {
+                check(hipMemset(tiled.gpu, 0xff, n * rows * sizeof(float)));
+                for (int t = 0; t < n; t += chunk)
+                    run(tiled.gpu, t, std::min(n - t, chunk));
+                tiled.pull();
+                require(!std::memcmp(tiled.host.data(), ref.host.data(), n * rows * sizeof(float)),
+                        "ragged projection changed reduction order");
+            }
         }
     }
+    for (int width : {24, 72, 512}) {
+        Array<uint16_t> weights(width * H);
+        Array<float> x(4 * H), ref(4 * width), result(4 * width);
+        for (int i = 0; i < width * H; ++i)
+            weights.host[i] = (i % 2 << 15) | (0x3800 + (i * 71 + i / 217) % 2048);
+        for (int i = 0; i < 4 * H; ++i)
+            x.host[i] = float((i * 11) % 309 - 154) / 131.f;
+        x.push();
+        weights.push();
+        Matrix w{reinterpret_cast<uint8_t *>(weights.gpu), width, H, Bf16};
+        precise(nullptr, 4, ref.gpu, w, x.gpu);
+        ref.pull();
+        for (int count : {1, 2, 3}) {
+            check(hipMemset(result.gpu, 0xff, count * width * sizeof(float)));
+            precise(nullptr, count, result.gpu, w, x.gpu);
+            result.pull();
+            require(!std::memcmp(result.host.data(), ref.host.data(), count * width * sizeof(float)),
+                    "short BF16 verification changed gate or router values");
+        }
+    }
+}
+// Cross both the sparse threshold and a sequence boundary inside the
+// eight-query tile. Disjoint page tables make stale key reuse observable.
+void sparse_subwaves() {
+    constexpr int n = 11, pitch = TOP + 64, stride = 4 * KV_BYTES + DRAFT_BYTES;
+    Array<Row> rows(n);
+    Array<unsigned> pages(2 * pitch / 4), ids(n * TOP);
+    Array<uint8_t> kv(2 * pitch * stride);
+    Array<float> q(n * 4096), weights(n * 4), index(n * pitch);
+    for (int t = 0; t < n; ++t) {
+        Row &r = rows.host[t];
+        r.first = t < 5 ? 0 : 5;
+        r.count = t < 5 ? 5 : n - 5;
+        r.pages = t < 5 ? 0 : pitch / 4;
+        r.pos = t < 5 ? TOP - 3 + t : TOP + 15 + t;
+        for (int i = 0; i < TOP; ++i)
+            ids.host[t * TOP + i] = unsigned(i * (r.pos + 1) / TOP);
+    }
+    std::iota(pages.host.rbegin(), pages.host.rend(), 0);
+    for (int i = 0; i < 2 * pitch; ++i) {
+        auto *ptr = kv.host.data() + i * stride;
+        for (int j = 0; j < stride; ++j)
+            ptr[j] = ((j * 17 + i * 31 + i / 17) % 113) | (((i + j) & 1) << 7);
+        for (int off : {512, 516, 520, 524, 656, stride - 4}) {
+            float scale = std::ldexp(1.f, (i + off) % 8 - 7);
+            std::memcpy(ptr + off, &scale, sizeof(scale));
+        }
+    }
+    for (int i = 0; i < n * 4096; ++i)
+        q.host[i] = float((i * 53) % 1709 - 854) / 277.f;
+    for (int i = 0; i < n * 4; ++i)
+        weights.host[i] = float(i % 11 - 5) / 7.f;
+    rows.push();
+    pages.push();
+    ids.push();
+    kv.push();
+    q.push();
+    weights.push();
+    Step p{};
+    p.meta = rows.gpu;
+    p.pages = pages.gpu;
+    p.kv = kv.gpu;
+    p.stride = stride;
+    p.max_end = pitch;
+    p.rows = n;
+    p.sequences = 2;
+    for (int layer : {0, 4}) {
+        auto run = [&]<int queries, int lanes>() {
+            check(hipMemset(index.gpu, 0xff, n * pitch * sizeof(float)));
+            dim3 grid(pitch / (128 / lanes), (n + queries - 1) / queries);
+            index_scores<queries, lanes><<<grid, 128>>>(p, layer, q.gpu, weights.gpu, 0, n, index.gpu, pitch);
+            index.pull();
+        };
+        run.template operator()<1, 64>();
+        auto ref = index.host;
+        for (int t = 0; t < n; ++t) {
+            int last = rows.host[t].pos, begin = layer == 4;
+            for (int pos = 0; pos < pitch; ++pos) {
+                bool live = last + 1 - begin > TOP && pos >= begin && pos <= last;
+                require(std::isfinite(ref[t * pitch + pos]) == live, "sparse causal range");
+            }
+        }
+        auto check_index = [&] {
+            require(!std::memcmp(index.host.data(), ref.data(), ref.size() * sizeof(float)),
+                    "sparse index crossed a causal or slot boundary");
+        };
+        run.template operator()<1, 32>();
+        check_index();
+        run.template operator()<4, 32>();
+        check_index();
+        run.template operator()<8, 16>();
+        check_index();
+    }
+    Array<float> scores(n * 16 * TOP), values(n * TOP * 256);
+    auto run = [&]<int heads, int lanes, int threads>() {
+        check(hipMemset(scores.gpu, 0xff, scores.host.size() * sizeof(float)));
+        check(hipMemset(values.gpu, 0xff, values.host.size() * sizeof(float)));
+        dim3 grid(TOP / (threads / lanes), 16 / heads, n);
+        attention_logits<false, heads, lanes, threads>
+            <<<grid, threads>>>(p, 0, ids.gpu, q.gpu, scores.gpu, values.gpu);
+        scores.pull();
+        values.pull();
+    };
+    run.template operator()<16, 64, 64>();
+    auto reference = scores.host, gathered = values.host;
+    auto compare = [&] {
+        require(!std::memcmp(reference.data(), scores.host.data(), reference.size() * sizeof(float)),
+                "FP8 attention logit bits");
+        require(!std::memcmp(gathered.data(), values.host.data(), gathered.size() * sizeof(float)),
+                "FP8 attention value gather");
+    };
+    run.template operator()<8, 32, 128>();
+    compare();
+    run.template operator()<16, 32, 128>();
+    compare();
 }
 template<bool up> void paired_experts() {
     constexpr int n = 17, count = n * 10, rows = 32, cols = up ? 768 : 4096;
@@ -315,9 +436,21 @@ void recurrence_and_rollback() {
     p.rows = 3;
     p.sequences = 1;
     prepare_recurrence<<<3, 64>>>(nullptr, 0, beta.gpu, decay.gpu, params.gpu, params.gpu);
-    recurrence<<<768, 64>>>(p, 0, out.gpu, q.gpu, k.gpu, v.gpu, beta.gpu, decay.gpu, gate.gpu);
+    recurrence<32><<<768, 64>>>(p, 0, out.gpu, q.gpu, k.gpu, v.gpu, beta.gpu, decay.gpu, gate.gpu);
     out.pull();
     state.pull();
+    auto expected = out.host;
+    auto banks = state.host;
+    std::fill(state.host.begin(), state.host.end(), 0.f);
+    state.push();
+    check(hipMemset(out.gpu, 0xff, out.host.size() * sizeof(float)));
+    recurrence<16><<<384, 64>>>(p, 0, out.gpu, q.gpu, k.gpu, v.gpu, beta.gpu, decay.gpu, gate.gpu);
+    out.pull();
+    state.pull();
+    require(!std::memcmp(expected.data(), out.host.data(), expected.size() * sizeof(float)),
+            "GDP output bits across lane counts");
+    require(!std::memcmp(banks.data(), state.host.data(), banks.size() * sizeof(float)),
+            "GDP live and rollback state bits across lane counts");
     double diff = 0, norm2 = 0;
     for (int j = 0; j < 1536; ++j) {
         double z[128] = {};
@@ -357,6 +490,7 @@ int main() {
     expert();
     rms_rounding();
     projection_tiles();
+    sparse_subwaves();
     paired_experts<true>();
     paired_experts<false>();
     nano_draws();

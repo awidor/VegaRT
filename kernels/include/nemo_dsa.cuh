@@ -52,17 +52,20 @@ __global__ void round_queries(float *q) {
     x[0] = decode8(encode8(a * inv)) * scale;
     x[64] = decode8(encode8(b * inv)) * scale;
 }
-// Two positions share a physical four-token page. Reuse their index keys
-// across adjacent queries, but never across sequences or a causal boundary.
-template <int queries>
+// A subwave owns one key. Reuse it for adjacent queries only within
+// the same sequence, and check causality before reading its page.
+template <int queries, int lanes = 32>
 __global__ void __launch_bounds__(128, 1)
-    index_scores(Step p, int layer, const float *q, const float *weights, int first, int count, float *scores,
-                 int pitch) {
-    int t = blockIdx.y * queries, lane = threadIdx.x & 63;
-    unsigned pos = blockIdx.x * 4 + (threadIdx.x / 64) * 2;
+    index_scores(Step p, int layer, const float *__restrict__ q, const float *__restrict__ weights,
+                 int first, int count, float *__restrict__ scores, int pitch) {
+    constexpr int parts = 64 / lanes;
+    int t = blockIdx.y * queries, lane = threadIdx.x % lanes;
+    unsigned pos = blockIdx.x * (128 / lanes) + threadIdx.x / lanes;
     unsigned begin = layer == 4;
-    float k[2][2] = {}, scale[2] = {};
-    unsigned owner = UINT32_MAX, last = 0;
+    if (pos < begin)
+        return;
+    float k[2 * parts] = {}, scale = 0;
+    unsigned owner = UINT32_MAX;
 #pragma unroll
     for (int i = 0; i < queries; ++i) {
         if (t + i >= count)
@@ -71,36 +74,26 @@ __global__ void __launch_bounds__(128, 1)
         Row r = p.meta[row];
         if (r.pos + 1 - begin <= TOP || pos > r.pos)
             continue;
-        if (owner != r.first || last < pos + 1) {
+        if (owner != r.first) {
             owner = r.first;
-            last = r.pos;
-            auto *base = cache_row(p, r, pos, layer) + (layer == 4 ? 1024 : 528);
+            auto *ptr = cache_row(p, r, pos, layer) + (layer == 4 ? 1024 : 528);
 #pragma unroll
-            for (int a = 0; a < 2; ++a) {
-                if (pos + a >= begin && pos + a <= r.pos) {
-                    const uint8_t *ptr = base + a * p.stride;
-                    k[a][0] = decode8(ptr[lane]);
-                    k[a][1] = decode8(ptr[lane + 64]);
-                    scale[a] = *reinterpret_cast<const float *>(ptr + 128);
-                }
-            }
+            for (int j = 0; j < 2 * parts; ++j)
+                k[j] = decode8(ptr[lane + j * lanes]);
+            scale = *reinterpret_cast<const float *>(ptr + 128);
         }
-        float value[2] = {};
+        float value = 0;
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             const float *x = q + (row * 4 + h) * 128 + lane;
+            float dot[parts];
 #pragma unroll
-            for (int a = 0; a < 2; ++a) {
-                float dot = wave64_sum(k[a][0] * x[0] + k[a][1] * x[64]);
-                value[a] += fmaxf(0.f, dot) * weights[row * 4 + h];
-            }
+            for (int j = 0; j < parts; ++j)
+                dot[j] = k[j] * x[j * lanes] + k[j + parts] * x[64 + j * lanes];
+            value += fmaxf(0.f, folded_sum<lanes>(dot)) * weights[row * 4 + h];
         }
-        if (!lane) {
-#pragma unroll
-            for (int a = 0; a < 2; ++a)
-                if (pos + a >= begin && pos + a <= r.pos)
-                    scores[(t + i) * pitch + pos + a] = value[a] * scale[a];
-        }
+        if (!lane)
+            scores[(t + i) * pitch + pos] = value * scale;
     }
 }
 __device__ inline int valid(Row r, int layer) { return min(TOP, int(r.pos) + 1 - int(layer == 4)); }
@@ -114,35 +107,36 @@ __device__ inline float kv(const uint8_t *ptr, int j, bool draft) {
         return bf16(reinterpret_cast<const uint16_t *>(ptr)[j]);
     return decode8(ptr[j]) * reinterpret_cast<const float *>(ptr + 512)[j / 128];
 }
-// A wave resolves a selected page once for multiple heads. Gather the values
-// at the same time: the subsequent serial FMA chain no longer chases pointers
-// or decodes FP8. This staging buffer is bounded independently of context.
-template <bool draft, int heads>
-__global__ void __launch_bounds__(64, 1)
+// Resolve a selected page once per group of heads. Gather each value
+// exactly once, keeping the serial attention FMA chain unchanged.
+template <bool draft, int heads, int lanes = 64, int threads = 64>
+__global__ void __launch_bounds__(threads, 1)
     attention_logits(Step p, int layer, const unsigned *ids, const float *__restrict__ q,
                      float *__restrict__ scores, float *__restrict__ values) {
-    int t = blockIdx.z, head = t * 16 + blockIdx.y * heads, i = blockIdx.x, l = threadIdx.x;
+    constexpr int parts = 64 / lanes;
+    int t = blockIdx.z, head = t * 16 + blockIdx.y * heads;
+    int i = blockIdx.x * (threads / lanes) + threadIdx.x / lanes, l = threadIdx.x % lanes;
     Row r = p.meta[t];
     if (i >= valid(r, layer))
         return;
     auto *src = selected(p, r, layer, t, i, ids);
-    float key[4];
+    float key[4 * parts];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        int b = l + 64 * j;
+    for (int j = 0; j < 4 * parts; ++j) {
+        int b = l + lanes * j;
         key[j] = kv(src, b, draft);
         if (!blockIdx.y)
             values[(t * TOP + i) * 256 + b] = kv(src, 256 + b, draft);
     }
 #pragma unroll
     for (int h = 0; h < heads; ++h) {
-        float dot = 0;
+        float dot[parts] = {};
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            dot = fmaf(q[(head + h) * 256 + l + 64 * j], key[j], dot);
-        dot = wave64_sum(dot);
+        for (int j = 0; j < 4 * parts; ++j)
+            dot[j % parts] = fmaf(q[(head + h) * 256 + l + lanes * j], key[j], dot[j % parts]);
+        float v = folded_sum<lanes>(dot);
         if (!l)
-            scores[(head + h) * TOP + i] = dot * (1.f / 16.f);
+            scores[(head + h) * TOP + i] = v * (1.f / 16.f);
     }
 }
 __global__ void __launch_bounds__(64, 1) softmax(Step p, int layer, float *scores) {
@@ -230,6 +224,9 @@ inline void dsa(Stream s, const Step &p, Scratch a, const Dsa &w, int layer, con
             int m = std::min(n - first, capacity);
             if (m == 1)
                 index_scores<1><<<pitch / 4, 128, 0, s>>>(p, layer, iq, iw, first, m, tile, pitch);
+            else if (m >= 8)
+                index_scores<8, 16>
+                    <<<dim3(pitch / 8, (m + 7) / 8), 128, 0, s>>>(p, layer, iq, iw, first, m, tile, pitch);
             else
                 index_scores<4>
                     <<<dim3(pitch / 4, (m + 3) / 4), 128, 0, s>>>(p, layer, iq, iw, first, m, tile, pitch);
@@ -242,17 +239,21 @@ inline void dsa(Stream s, const Step &p, Scratch a, const Dsa &w, int layer, con
         int m = std::min(n - first, per_tile);
         Step chunk = p;
         chunk.meta += first;
-        auto logits = [&]<bool draft, int heads>() {
-            dim3 grid(std::min(unsigned(TOP), p.max_end), 16 / heads, m);
-            attention_logits<draft, heads>
-                <<<grid, 64, 0, s>>>(chunk, layer, ids + first * TOP, q + first * 4096, scores, tile);
+        auto logits = [&]<bool draft, int heads, int lanes, int threads>() {
+            constexpr int per_cta = threads / lanes;
+            int keys = std::min(unsigned(TOP), p.max_end);
+            dim3 grid((keys + per_cta - 1) / per_cta, 16 / heads, m);
+            attention_logits<draft, heads, lanes, threads>
+                <<<grid, threads, 0, s>>>(chunk, layer, ids + first * TOP, q + first * 4096, scores, tile);
         };
         if (layer == 4)
-            logits.template operator()<true, 8>();
+            logits.template operator()<true, 8, 64, 64>();
+        else if (m == 1 && p.max_end <= 512)
+            logits.template operator()<false, 8, 64, 64>();
         else if (m <= 4)
-            logits.template operator()<false, 8>();
+            logits.template operator()<false, 8, 32, 128>();
         else
-            logits.template operator()<false, 16>();
+            logits.template operator()<false, 16, 32, 128>();
         softmax<<<m * 16, 64, 0, s>>>(chunk, layer, scores);
         float *dest = y + first * 4096;
         if (m <= 2)

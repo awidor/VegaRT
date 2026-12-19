@@ -162,59 +162,72 @@ __global__ void prepare_recurrence(float *qk, int heads, float *beta, float *dec
         decay[i] = expf(-expf(a_log[l]) * (fmaxf(d, 0.f) + log1pf(expf(-fabsf(d)))));
     }
 }
-// Two values per wave. Keep the two original lane products separate up to
-// the XOR-32 addition, which is now local, then reduce over the half-wave.
-__device__ __forceinline__ float state_dot(const float (&state)[4], const float (&key)[4]) {
-    float a = state[0] * key[0] + state[2] * key[2];
-    float b = state[1] * key[1] + state[3] * key[3];
-    return vegart::subwave32_sum(vegart::vega_fadd_rn(a, b));
+// Four values per wave on gfx906. Each lane keeps its original pair of
+// products. Fold XOR-32 and XOR-16 locally before the subwave reduction.
+template <int lanes>
+__device__ __forceinline__ float state_dot(const float (&state)[128 / lanes],
+                                           const float (&key)[128 / lanes]) {
+    static_assert(lanes == 16 || lanes == 32);
+    constexpr int stride = 32 / lanes;
+    float partial[stride];
+#pragma unroll
+    for (int i = 0; i < stride; ++i) {
+        float a = state[i] * key[i] + state[i + 2 * stride] * key[i + 2 * stride];
+        float b = state[i + stride] * key[i + stride] + state[i + 3 * stride] * key[i + 3 * stride];
+        partial[i] = vegart::vega_fadd_rn(a, b);
+    }
+    if constexpr (stride == 2)
+        partial[0] = vegart::vega_fadd_rn(partial[0], partial[1]);
+    return reduce<lanes>(partial[0]);
 }
+template <int lanes>
 __global__ void recurrence(Step p, int layer, float *out, const float *__restrict__ q,
                            const float *__restrict__ k, const float *__restrict__ v,
                            const float *__restrict__ beta, const float *__restrict__ decay,
                            const float *__restrict__ gate) {
     Row r = sequence(p);
-    int l = threadIdx.x & 31, j = blockIdx.x * 2 + threadIdx.x / 32, h = j / 64;
+    constexpr int parts = 128 / lanes;
+    int l = threadIdx.x % lanes, j = blockIdx.x * (64 / lanes) + threadIdx.x / lanes, h = j / 64;
     int stride = (p.stage ? 15 : 17) * GDP_STATE;
     float *state = p.state + r.slot * 4 * stride + layer * GDP_STATE + j * 128 + l;
-    float s[4];
+    float s[parts];
 #pragma unroll
-    for (int b = 0; b < 4; ++b)
-        s[b] = state[b * 32];
+    for (int b = 0; b < parts; ++b)
+        s[b] = state[b * lanes];
     for (unsigned i = r.first; i < r.first + r.count; ++i) {
         int head = i * 24 + h;
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < parts; ++b)
             s[b] *= decay[head];
 #pragma unroll
         for (int m = 0; m < 3; ++m) {
             int u = head * 3 + m;
-            float key[4];
+            float key[parts];
 #pragma unroll
-            for (int b = 0; b < 4; ++b)
-                key[b] = k[u * 128 + l + b * 32];
-            float delta = beta[u] * (v[u * 64 + (j & 63)] - state_dot(s, key));
+            for (int b = 0; b < parts; ++b)
+                key[b] = k[u * 128 + l + b * lanes];
+            float delta = beta[u] * (v[u * 64 + (j & 63)] - state_dot<lanes>(s, key));
 #pragma unroll
-            for (int b = 0; b < 4; ++b)
+            for (int b = 0; b < parts; ++b)
                 s[b] += delta * key[b];
         }
-        float query[4];
+        float query[parts];
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
-            query[b] = q[head * 128 + l + b * 32];
-        float y = state_dot(s, query);
+        for (int b = 0; b < parts; ++b)
+            query[b] = q[head * 128 + l + b * lanes];
+        float y = state_dot<lanes>(s, query);
         if (!l)
             out[i * 1536 + j] = y * 0.08838834764831845f * silu(gate[i * 1536 + j]);
         unsigned save = p.meta[i].save;
         if (save) {
 #pragma unroll
-            for (int b = 0; b < 4; ++b)
-                state[save * stride + b * 32] = s[b];
+            for (int b = 0; b < parts; ++b)
+                state[save * stride + b * lanes] = s[b];
         }
     }
 #pragma unroll
-    for (int b = 0; b < 4; ++b)
-        state[b * 32] = s[b];
+    for (int b = 0; b < parts; ++b)
+        state[b * lanes] = s[b];
 }
 __global__ void gate_norm(float *x, const float *w) {
     int i = blockIdx.x * 64 + threadIdx.x;
@@ -232,7 +245,7 @@ inline void gdp(Stream s, const Step &p, Scratch a, const Gdp &w, int layer, con
                                                                         w.kconv.f(), w.vconv.f());
     int heads = n * (24 + 72);
     prepare_recurrence<<<heads + n, 64, 0, s>>>(q, heads, beta, decay, w.a.f(), w.bias.f());
-    recurrence<<<dim3(768, p.sequences), 64, 0, s>>>(p, layer, y, q, k, v, beta, decay, gate);
+    recurrence<16><<<dim3(384, p.sequences), 64, 0, s>>>(p, layer, y, q, k, v, beta, decay, gate);
     gate_norm<<<n * 24, 64, 0, s>>>(y, w.gain.f());
     linear(s, n, out, w.o, y, temp);
 }

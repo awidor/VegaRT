@@ -49,6 +49,21 @@ template <int lanes> __device__ __forceinline__ float reduce(float x) {
     return x + vegart::vega_ds_swizzle_f32<0x041F>(x);
 }
 
+// Consecutive parts represent the lanes at offsets 0, lanes, 2 * lanes,
+// ... in the original wave. Finish its outer XOR steps before exchanging
+// values within a subwave. The adds must not fuse into the preceding FMA.
+template <int lanes, int parts>
+__device__ __forceinline__ float folded_sum(float (&x)[parts]) {
+    static_assert((parts & (parts - 1)) == 0 && lanes * parts <= 64);
+#pragma unroll
+    for (int step = parts / 2; step; step /= 2) {
+#pragma unroll
+        for (int i = 0; i < step; ++i)
+            x[i] = vegart::vega_fadd_rn(x[i], x[i + step]);
+    }
+    return reduce<lanes>(x[0]);
+}
+
 // A projection bundle shares one packed input. Each CTA uses only one of its
 // matrices; the original row-major weights and trailing scale planes stay put.
 struct Projection {
@@ -77,9 +92,12 @@ template <bool activate> __global__ void matvec(float *out, Matrix w, Act a) {
     if (!lane)
         out[row] = activate ? relu2(sum) : sum;
 }
-template <int tokens, int lanes, int N>
-__global__ void __launch_bounds__(256, 1) dense_tile(Bundle<N> bundle, Act a, int n, bool activate) {
-    constexpr int rows = tokens == 1 ? 1 : 2, groups = 256 / lanes;
+template <int tokens, int lanes, int cols = 0, int threads = 256, int rows = 2,
+          int unroll = 1, int N>
+__global__ void __launch_bounds__(threads, 1)
+    dense_tile(Bundle<N> bundle, Act a, int n, bool activate) {
+    constexpr int groups = threads / lanes;
+    constexpr int parts = (cols == 768 ? 32 : 64) / lanes;
     int row = blockIdx.x * (groups * rows) + threadIdx.x / lanes;
     int lane = threadIdx.x % lanes, first = blockIdx.y * tokens;
     Projection op = bundle.ops[0];
@@ -92,67 +110,105 @@ __global__ void __launch_bounds__(256, 1) dense_tile(Bundle<N> bundle, Act a, in
     }
     const auto *q = reinterpret_cast<const Group32 *>(op.w.data);
     const auto *d = reinterpret_cast<const __half *>(op.w.data + op.w.rows * op.w.cols);
-    int blocks = op.w.cols / 32;
-    float sum[rows][tokens] = {};
-    // The 768-column projection fits in one half-wave. Wider matrices
-    // always stride by 64 so a change of batch shape cannot reassociate K.
-#pragma unroll 1
-    for (int j = lane; j < blocks; j += 64) {
-        Group32 weights[rows];
-        float scales[rows];
+    int blocks = cols ? cols / 32 : op.w.cols / 32;
+    float sum[rows][tokens][parts] = {};
+    // Keep the 64-block stride even for narrow subwaves. Each original
+    // lane accumulates exactly the same sequence of scaled integer dots.
 #pragma unroll
-        for (int r = 0; r < rows; ++r) {
-            int k = (row + r * groups) * blocks + j;
-            weights[r] = q[k];
-            scales[r] = __half2float(d[k]);
-        }
+    for (int part = 0; part < parts; ++part) {
+#pragma unroll unroll
+        for (int j = lane + part * lanes; j < blocks; j += 64) {
+            Group32 weights[rows];
+            float scales[rows];
 #pragma unroll
-        for (int i = 0; i < tokens; ++i) {
-            int k = min(first + i, n - 1) * blocks + j;
-            Group32 x = a.q[k];
-            float scale = a.scale[k];
+            for (int r = 0; r < rows; ++r) {
+                int k = (row + r * groups) * blocks + j;
+                weights[r] = q[k];
+                scales[r] = __half2float(d[k]);
+            }
 #pragma unroll
-            for (int r = 0; r < rows; ++r)
-                sum[r][i] = fmaf(float(dot32(weights[r], x)), scales[r] * scale, sum[r][i]);
+            for (int i = 0; i < tokens; ++i) {
+                int k = min(first + i, n - 1) * blocks + j;
+                Group32 x = a.q[k];
+                float scale = a.scale[k];
+#pragma unroll
+                for (int r = 0; r < rows; ++r)
+                    sum[r][i][part] = fmaf(float(dot32(weights[r], x)), scales[r] * scale, sum[r][i][part]);
+            }
         }
     }
 #pragma unroll
     for (int r = 0; r < rows; ++r) {
 #pragma unroll
         for (int i = 0; i < tokens; ++i) {
-            float v = reduce<lanes>(sum[r][i]);
+            float v = folded_sum<lanes>(sum[r][i]);
             if (!lane && first + i < n)
                 op.out[(first + i) * op.w.rows + row + r * groups] = activate ? relu2(v) : v;
         }
     }
 }
-template <int N, int lanes = 64>
+// The bundled GDP and attention projections all take H inputs. Single
+// matrices select their input width in linear() below.
+template <int N, int cols = H>
 inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, bool activate = false) {
     int rows = 0;
     for (auto op : b.ops)
         rows += op.w.rows;
     Act a = pack(s, work, x, n * b.ops[0].w.cols, false);
-    auto launch = [&]<int tokens>() {
-        constexpr int per_cta = (256 / lanes) * (tokens == 1 ? 1 : 2);
+    auto launch = [&]<int tokens, int lanes, int threads = 256, int outputs = 2, int unroll = 1>() {
+        constexpr int per_cta = (threads / lanes) * outputs;
         dim3 grid(rows / per_cta, (n + tokens - 1) / tokens);
-        dense_tile<tokens, lanes><<<grid, 256, 0, s>>>(b, a, n, activate);
+        dense_tile<tokens, lanes, cols, threads, outputs, unroll>
+            <<<grid, threads, 0, s>>>(b, a, n, activate);
     };
     if (n == 1) {
-        if constexpr (N == 1 && lanes == 64) {
+        if constexpr (cols == 768) {
+            launch.template operator()<1, 16, 128, 1>();
+        } else if constexpr (N == 1) {
             auto op = b.ops[0];
             if (activate)
                 matvec<true><<<rows / 4, 256, 0, s>>>(op.out, op.w, a);
             else
                 matvec<false><<<rows / 4, 256, 0, s>>>(op.out, op.w, a);
         } else {
-            launch.template operator()<1>();
+            launch.template operator()<1, 32, 256, 1>();
         }
-    } else if (n == 2)
-        launch.template operator()<2>();
-    else if (n <= 4)
-        launch.template operator()<4>();
-    else
-        launch.template operator()<8>();
+        return;
+    }
+    // Specialize short verification tiles so a 3-token window never reads
+    // or multiplies a fourth activation. Long tiles reuse each weight for
+    // eight tokens and avoid unrolling the wide projections.
+    auto verify = [&]<int tokens>() {
+        if constexpr (cols == 4096)
+            launch.template operator()<tokens, 32, 128, 2, 4>();
+        else if constexpr (cols == 1536)
+            launch.template operator()<tokens, 16, 256, 2, 4>();
+        else if constexpr (cols == 768)
+            launch.template operator()<tokens, 16, 128, 1>();
+        else if constexpr (cols == H && (tokens == 2 || N == 3))
+            launch.template operator()<tokens, 32, 128, 1>();
+        else if constexpr (cols == H)
+            launch.template operator()<tokens, 32>();
+        else
+            launch.template operator()<tokens, 64>();
+    };
+    if (n == 2)
+        verify.template operator()<2>();
+    else if (n == 3)
+        verify.template operator()<3>();
+    else if (n == 4)
+        verify.template operator()<4>();
+    else if constexpr (cols == H)
+        launch.template operator()<8, 32, 128>();
+    else if constexpr (cols == 768)
+        launch.template operator()<8, 32>();
+    else if constexpr (cols == 4096 || cols == 12288) {
+        if (n >= 48)
+            launch.template operator()<12, 64>();
+        else
+            launch.template operator()<8, 64>();
+    } else
+        launch.template operator()<8, 64>();
 }
 
 // Routers, recurrent gates, index projections and the vocabulary head use
@@ -211,12 +267,21 @@ inline void precise(Stream s, int n, float *out, Matrix w, const float *x) {
     if (w.format == Bf16) {
         if (n == 1)
             project<true, 1, 1, 8, 1, 64><<<w.rows, 64, 0, s>>>(out, w, x, n);
-        else if (n <= 4)
+        else if (n == 2)
+            project<true, 2, 1, 4, 1, 64><<<w.rows, 64, 0, s>>>(out, w, x, n);
+        else if (n == 3)
+            project<true, 3, 1, 4, 1, 64><<<w.rows, 64, 0, s>>>(out, w, x, n);
+        else if (n == 4)
             project<true, 4, 1, 4, 1, 64><<<w.rows, 64, 0, s>>>(out, w, x, n);
         else
             project<true, 8, 1, 4, 2, 64><<<dim3(w.rows / 2, (n + 7) / 8), 64, 0, s>>>(out, w, x, n);
     } else if (n == 1) {
         project<false, 1, 4, 4, 1, 128><<<w.rows / 8, 128, 0, s>>>(out, w, x, n);
+    } else if (n == 2) {
+        // Short MTP verification windows need only the live vocabulary rows.
+        project<false, 2, 4, 2, 2, 128><<<w.rows / 16, 128, 0, s>>>(out, w, x, n);
+    } else if (n == 3) {
+        project<false, 3, 4, 2, 2, 128><<<w.rows / 16, 128, 0, s>>>(out, w, x, n);
     } else {
         project<false, 4, 4, 1, 2, 128><<<dim3(w.rows / 16, (n + 3) / 4), 128, 0, s>>>(out, w, x, n);
     }
@@ -225,10 +290,18 @@ inline void linear(Stream s, int n, float *out, Matrix w, const float *x, float 
                    bool activate = false) {
     if (w.format == Bf16 || w.rows == VOCAB)
         precise(s, n, out, w, x);
+    else if (w.cols == H)
+        dense<1, H>(s, n, x, temp, {{{out, w}}}, activate);
     else if (w.cols == 768)
-        dense<1, 32>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 768>(s, n, x, temp, {{{out, w}}}, activate);
+    else if (w.cols == 1536)
+        dense<1, 1536>(s, n, x, temp, {{{out, w}}}, activate);
+    else if (w.cols == 4096)
+        dense<1, 4096>(s, n, x, temp, {{{out, w}}}, activate);
+    else if (w.cols == 12288)
+        dense<1, 12288>(s, n, x, temp, {{{out, w}}}, activate);
     else
-        dense<1>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 0>(s, n, x, temp, {{{out, w}}}, activate);
 }
 
 // A draft needs a greedy proposal, never a host vocabulary row. Compare
@@ -334,12 +407,14 @@ __global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) 
 // W1 has 24 blocks: fold the otherwise idle lanes' XOR-16 and XOR-8
 // additions locally, without contracting either addition with a multiply.
 // W2 has 128 blocks and needs two successive FMAs per wave lane.
-template <bool up, bool paired, int threads, int width = 2>
+template <bool up, bool paired, int threads, int width = 2, int lanes = up ? 8 : 64,
+          int rows = up ? 2 : 1>
 __global__ void __launch_bounds__(threads, 1)
     expert_tile(float *__restrict__ out, Matrix w, Act a, const int *__restrict__ ids, const Pair *pairs,
                 const int *size, bool activate) {
-    constexpr int blocks = up ? 24 : 128, lanes = up ? 8 : 64, parts = blocks / lanes;
-    constexpr int tokens = paired ? width : 1, rows = up ? 2 : 1, groups = threads / lanes;
+    static_assert(up ? lanes == 8 : (lanes == 16 || lanes == 32 || lanes == 64));
+    constexpr int blocks = up ? 24 : 128, parts = up ? 3 : 64 / lanes;
+    constexpr int tokens = paired ? width : 1, groups = threads / lanes;
     int row = blockIdx.x * groups * rows + threadIdx.x / lanes, lane = threadIdx.x % lanes;
     int job = blockIdx.y;
     if (paired && job >= *size)
@@ -357,7 +432,7 @@ __global__ void __launch_bounds__(threads, 1)
     for (int r = 0; r < rows; ++r) {
         float sums[tokens][parts] = {};
 #pragma unroll
-        for (int j = 0; j < parts; ++j) {
+        for (int j = 0; j < blocks / lanes; ++j) {
             int b = j * lanes + lane, k = base + r * groups * blocks + b;
             Group32 weight = unpack(q[k]);
             unsigned e = exponents[k];
@@ -373,17 +448,20 @@ __global__ void __launch_bounds__(threads, 1)
                 if constexpr (up)
                     sums[i][j] = vegart::vega_fmul_rn(z, scale);
                 else
-                    sums[i][0] = fmaf(z, scale, sums[i][0]);
+                    sums[i][j % parts] = fmaf(z, scale, sums[i][j % parts]);
             }
         }
 #pragma unroll
         for (int i = 0; i < tokens; ++i) {
             if (pair.rank[i] < 0)
                 continue;
-            float v = sums[i][0];
-            if constexpr (up)
-                v = vegart::vega_fadd_rn(vegart::vega_fadd_rn(v, sums[i][2]), sums[i][1]);
-            v = reduce<lanes>(v);
+            float v;
+            if constexpr (up) {
+                float a = vegart::vega_fadd_rn(sums[i][0], sums[i][2]);
+                v = reduce<lanes>(vegart::vega_fadd_rn(a, sums[i][1]));
+            } else {
+                v = folded_sum<lanes>(sums[i]);
+            }
             if (!lane)
                 out[pair.rank[i] * w.rows + row + r * groups] = activate ? relu2(v) : v;
         }
@@ -401,24 +479,23 @@ inline void experts(Stream s, int count, float *out, Matrix w, const float *x, f
             expert_tile<true, true, 128, 4>
                 <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
         else
-            // Eight independent wave64 rows per block. Keep each row's two
-            // FMAs, wave reduction and rank destination unchanged.
-            expert_tile<false, true, 512, 4>
-                <<<dim3(w.rows / 8, jobs), 512, 0, s>>>(out, w, a, ids, pairs, size, activate);
+            // Four original lane accumulators per thread, still eight rows per CTA.
+            expert_tile<false, true, 128, 4, 16>
+                <<<dim3(w.rows / 8, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
     } else if (pairs) {
         int jobs = std::min(count, (count + 512) / 2);
         if (up)
             expert_tile<true, true, 128>
                 <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
         else
-            expert_tile<false, true, 256>
-                <<<dim3(w.rows / 4, jobs), 256, 0, s>>>(out, w, a, ids, pairs, size, activate);
+            expert_tile<false, true, 256, 2, 32>
+                <<<dim3(w.rows / 8, jobs), 256, 0, s>>>(out, w, a, ids, pairs, size, activate);
     } else if (up) {
-        expert_tile<true, false, 128>
-            <<<dim3(w.rows / 32, count), 128, 0, s>>>(out, w, a, ids, nullptr, nullptr, activate);
+        expert_tile<true, false, 128, 2, 8, 1>
+            <<<dim3(w.rows / 16, count), 128, 0, s>>>(out, w, a, ids, nullptr, nullptr, activate);
     } else {
-        expert_tile<false, false, 64>
-            <<<dim3(w.rows, count), 64, 0, s>>>(out, w, a, ids, nullptr, nullptr, activate);
+        expert_tile<false, false, 128>
+            <<<dim3(w.rows / 2, count), 128, 0, s>>>(out, w, a, ids, nullptr, nullptr, activate);
     }
 }
 } // namespace nemo
