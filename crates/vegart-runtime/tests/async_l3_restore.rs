@@ -318,3 +318,39 @@ fn corrupt_l3_entry_falls_back_to_cold_with_exact_parity() {
     assert!(st.l3_nvme.unwrap().corrupt_quarantined >= 1);
     assert_eq!(exec.free_slot_count(), 4);
 }
+
+#[test]
+fn short_prefix_second_use_survives_restart_with_exact_logprobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = runtime_cfg(Some(dir.path()));
+    cfg.cache.l3_shadow_budgets = true;
+    cfg.cache.l3_short_min_us_per_mib = u64::MAX;
+    let prompt: Vec<_> = (0..160).map(|i| TokenId::new(i % 110 + 1)).collect();
+    let cold = run_alone(runtime_cfg(None), &prompt, &[]);
+    {
+        let backend = Arc::new(MockStageBackend::new(backend_cfg()).unwrap());
+        let mut exec = StageExecutor::new(cfg.clone(), backend).unwrap();
+        for (i, len) in [96, 160].into_iter().enumerate() {
+            let (req, mut rx, _) = request(i as u64 + 1, &prompt[..len], &[], sampling(12));
+            exec.submit(req).unwrap();
+            exec.run_until_idle(5000).unwrap();
+            exec.audit_invariants().unwrap();
+            let mut out = new_outcome();
+            drain(&mut rx, &mut out);
+            let st = exec.status().cache;
+            if i == 0 {
+                assert!(st.l3_short.deferred > 0);
+                assert_eq!(st.l3_nvme.unwrap().async_flushes_enqueued, 0);
+            } else {
+                assert_eq!(out.cached, 96);
+                assert_eq!(st.l3_short.promotion_enqueues, 1);
+                assert_eq!(st.l3_shadows.unwrap()[0].disk_hits, 0);
+                assert_parity(&out, &cold);
+            }
+        }
+    }
+    let warm = run_alone(cfg, &prompt, &[]);
+    assert_eq!(warm.tier, CacheTier::L3Nvme);
+    assert_eq!(warm.cached, 96);
+    assert_parity(&warm, &cold);
+}

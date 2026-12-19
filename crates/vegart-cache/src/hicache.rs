@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use vegart_core::ids::TOKENS_PER_BLOCK;
@@ -18,7 +19,7 @@ use crate::l3_nvme::{
 };
 use crate::paged_kv_pool::{CowForkOutcome, PagedKvPool, PoolStats};
 use crate::parked_slots::{ParkKind, ParkedSlotTable};
-use crate::radix_tree::{BlockLoc, GdnLoc, KvBlockRef, NodeCheckpoint, TapLoc, UnifiedRadixTree};
+use crate::radix_tree::{BlockLoc, GdnLoc, L3Admission, KvBlockRef, NodeCheckpoint, TapLoc, UnifiedRadixTree};
 
 /// Opaque handle identifying a suspended sequence's pinned L2-RAM preemption snapshot.
 ///
@@ -118,6 +119,8 @@ enum RestoreHold {
 
 #[derive(Debug)]
 struct PendingL3Restore {
+    gain: usize,
+    started: Instant,
     key: L3Key,
     target_len: usize,
     holds: HashMap<L3BlockHash, RestoreHold>,
@@ -215,9 +218,63 @@ pub struct RestoredPrefix {
     pub warm_taps_restored: bool,
 }
 
+/// Short-prefix admission and observed costs. Times are host microseconds.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ShortPrefixStats {
+    pub min_us_per_mib: u64,
+    pub sampled_prefill_tokens: u64,
+    pub sampled_prefill_us: u64,
+    pub evaluated: u64,
+    pub protected: u64,
+    pub deferred: u64,
+    pub deferred_state_bytes: u64,
+    pub second_uses: u64,
+    pub promotion_enqueues: u64,
+    pub promotion_errors: u64,
+    pub promotion_us: u64,
+    pub memory_restores: u64,
+    pub disk_restores: u64,
+    pub disk_restore_us: u64,
+    pub disk_gain_tokens: u64,
+}
+
+impl ShortPrefixStats {
+    fn defer(&mut self, kind: CheckpointKind, tokens: usize, state_bytes: usize) -> bool {
+        if tokens > 256 {
+            return false;
+        }
+        self.evaluated += 1;
+        if !matches!(kind, CheckpointKind::RequestEnd | CheckpointKind::PeriodicGrid) {
+            self.protected += 1;
+            return false;
+        }
+        // Gross prefill time vs the non-deduplicable GDN + tap footprint.
+        // Fail open until the first validated standalone prefill sample.
+        if self.min_us_per_mib == 0 || self.sampled_prefill_tokens == 0 || self.sampled_prefill_us == 0 {
+            return false;
+        }
+        let value = self.sampled_prefill_us as u128 * tokens as u128 * (1 << 20);
+        let cost = (self.min_us_per_mib as u128 * state_bytes as u128)
+            .saturating_mul(self.sampled_prefill_tokens as u128);
+        value < cost
+    }
+
+    fn disk_restore(&mut self, len: usize, gain: usize, elapsed: std::time::Duration) {
+        if len <= 256 {
+            self.disk_restores += 1;
+            self.disk_gain_tokens += gain as u64;
+            self.disk_restore_us += elapsed.as_micros() as u64;
+        }
+    }
+}
+
 /// Cumulative HiCache observability metrics exported on `/v1/status` and `/metrics`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HiCacheStats {
+    #[serde(default)]
+    pub l3_short: ShortPrefixStats,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l3_shadows: Option<Box<[crate::ShadowStats; 4]>>,
     pub l1_pool: PoolStats,
     pub l2_ram: L2RamStats,
     pub l3_nvme: Option<L3Stats>,
@@ -344,6 +401,23 @@ impl HiCache {
                 ..HiCacheStats::default()
             },
         })
+    }
+
+    /// Configure optional L3 analysis at engine startup, after recovering the live order.
+    pub fn configure_l3(&mut self, shadow_budgets: bool, short_min_us_per_mib: u64) {
+        if let Some(l3) = &mut self.l3 {
+            self.stats.l3_short.min_us_per_mib = short_min_us_per_mib;
+            if shadow_budgets {
+                l3.enable_shadows();
+            }
+        }
+    }
+
+    pub fn record_prefill(&mut self, tokens: usize, elapsed: std::time::Duration) {
+        if self.l3.is_some() && tokens > 0 {
+            self.stats.l3_short.sampled_prefill_tokens += tokens as u64;
+            self.stats.l3_short.sampled_prefill_us += elapsed.as_micros() as u64;
+        }
     }
 
     pub fn policy(&self) -> CheckpointPolicy {
@@ -494,7 +568,7 @@ impl HiCache {
         match (target, m.radix_node) {
             (Some((depth, GdnLoc::L2Ram(gdn_handle), taps)), Some(node_id)) => {
                 let restored =
-                    self.restore_l2_radix_node(backend, slot, node_id, depth, gdn_handle, taps, true)?;
+                    self.restore_l2_radix_node(backend, slot, node_id, depth, gdn_handle, taps, true, atoms)?;
                 if from_boundary && restored.tier == CacheTier::L1Parked {
                     self.stats.gdn_l1_parked_hits_message_boundary += 1;
                 }
@@ -634,7 +708,7 @@ impl HiCache {
         // Case 1: Try L3 NVMe candidates (longest-first); incompatible/corrupt entries fall back
         // to the next shorter L3 candidate or the in-memory radix node!
         for &(cand_len, l3_key) in &m.l3_candidates {
-            if let Some(res) = self.restore_from_l3(backend, slot, atoms, cand_len, l3_key)? {
+            if let Some(res) = self.restore_from_l3(backend, slot, atoms, cand_len, l3_key, m.radix_usable_len)? {
                 self.stats.l3_hits += 1;
                 self.stats.restored_tokens_total += res.restored_len as u64;
                 return Ok(res);
@@ -669,7 +743,7 @@ impl HiCache {
         };
 
         if let GdnLoc::L3Nvme(l3_key) = cp.gdn {
-            if let Some(res) = self.restore_from_l3(backend, slot, atoms, node_depth, l3_key)? {
+            if let Some(res) = self.restore_from_l3(backend, slot, atoms, node_depth, l3_key, 0)? {
                 self.stats.l3_hits += 1;
                 self.stats.restored_tokens_total += res.restored_len as u64;
                 return Ok(res);
@@ -687,7 +761,7 @@ impl HiCache {
         let GdnLoc::L2Ram(gdn_handle) = cp.gdn else {
             unreachable!("L3 handled above");
         };
-        self.restore_l2_radix_node(backend, slot, node_id, node_depth, gdn_handle, cp.taps, false)
+        self.restore_l2_radix_node(backend, slot, node_id, node_depth, gdn_handle, cp.taps, false, atoms)
     }
 
     /// Restore radix checkpoint `node_id` (GDN in L2 RAM) onto `slot`: retain its L1 KV blocks,
@@ -703,6 +777,7 @@ impl HiCache {
         gdn_handle: GdnHandle,
         taps: Option<TapLoc>,
         parked: bool,
+        atoms: &[PrefixAtom],
     ) -> Result<RestoredPrefix> {
         let cp = self
             .radix
@@ -830,6 +905,38 @@ impl HiCache {
             }
         }
 
+        // Even a restored-from-disk or RAM-only checkpoint can lack a stored L3 key.
+        // Match the exact restored prefix, never a speculative longer candidate.
+        if let Some(l3) = &mut self.l3 {
+            if node_depth <= 256 {
+                self.stats.l3_short.memory_restores += 1;
+            }
+            let key = cp.l3_key.or_else(|| {
+                if !l3.track_length(node_depth) {
+                    return None;
+                }
+                let prefix = atoms.get(..node_depth)?;
+                Some(L3Key::compute(&self.cfg.model_id, &self.cfg.layout_fingerprint, prefix))
+            });
+            if let Some(key) = key {
+                l3.memory_hit(&key);
+            }
+        }
+        if let Some(snapshot) = self.radix.get_mut(node_id).and_then(|n| n.checkpoint.as_mut()) {
+            snapshot.l3_admission = L3Admission::Reused;
+        }
+        if cp.l3_admission == L3Admission::Deferred {
+            self.stats.l3_short.second_uses += 1;
+            let start = Instant::now();
+            // The restore is committed. A failed optional write must not invalidate it.
+            match self.flush_node_to_l3_if_needed(backend, node_id) {
+                Ok(true) => self.stats.l3_short.promotion_enqueues += 1,
+                Ok(false) => {}
+                Err(_) => self.stats.l3_short.promotion_errors += 1,
+            }
+            self.stats.l3_short.promotion_us += start.elapsed().as_micros() as u64;
+        }
+
         let tier = if readmitted {
             self.stats.gdn_l1_parked_hits += 1;
             CacheTier::L1Parked
@@ -850,6 +957,34 @@ impl HiCache {
         })
     }
 
+    // Called only after shape validation, slot restore and all block transfers succeeded.
+    #[allow(clippy::too_many_arguments)]
+    fn accept_l3(
+        &mut self,
+        backend: &dyn StageBackend,
+        prefix: &[PrefixAtom],
+        blocks: &[BlockId],
+        partial: L3PartialEntryData,
+        key: L3Key,
+        gain: usize,
+        elapsed: std::time::Duration,
+    ) {
+        if let Some(l3) = &mut self.l3 {
+            l3.commit_restore(&key, partial.from_pending_ram, gain, elapsed);
+            if !partial.from_pending_ram {
+                self.stats.l3_short.disk_restore(prefix.len(), gain, elapsed);
+            }
+        }
+        // Best effort. Keep the known key to avoid hashing a long prompt on every sibling.
+        if let Ok(id) = self.insert_checkpoint(
+            backend, prefix, blocks, partial.gdn_state, partial.tap_state, false, false,
+        ) {
+            if let Some(cp) = self.radix.get_mut(id).and_then(|n| n.checkpoint.as_mut()) {
+                cp.l3_key = Some(key);
+            }
+        }
+    }
+
     fn restore_from_l3(
         &mut self,
         backend: &dyn StageBackend,
@@ -857,7 +992,9 @@ impl HiCache {
         atoms: &[PrefixAtom],
         expected_len: usize,
         key: L3Key,
+        resident_len: usize,
     ) -> Result<Option<RestoredPrefix>> {
+        let started = Instant::now();
         let Some(l3) = self.l3.as_mut() else {
             return Ok(None);
         };
@@ -870,7 +1007,7 @@ impl HiCache {
         };
         // Header shape is validated BEFORE allocating or decoding the full L3 body!
         let empty_skip = HashSet::new();
-        let Some(partial) = l3.get_checked_with_skip(&key, Some(expected_shape), &empty_skip)? else {
+        let Some(partial) = l3.read_for_restore(&key, Some(expected_shape), &empty_skip)? else {
             return Ok(None);
         };
 
@@ -896,7 +1033,6 @@ impl HiCache {
 
         if !shape_valid {
             tracing::warn!(
-                key = %key.to_hex(),
                 "L3 checkpoint shape incompatible with active backend; quarantining"
             );
             if let Some(l3) = self.l3.as_mut() {
@@ -944,16 +1080,8 @@ impl HiCache {
 
         let warm_taps_restored = !partial.tap_state.is_empty();
 
-        // Best-effort repopulation of in-memory radix tree (subsequent siblings get instant L1 hits!)
-        let _ = self.insert_checkpoint(
-            backend,
-            &atoms[..expected_len],
-            &seq_blocks,
-            partial.gdn_state,
-            partial.tap_state,
-            false,
-            false,
-        );
+        self.accept_l3(backend, &atoms[..expected_len], &seq_blocks, partial, key,
+                       expected_len.saturating_sub(resident_len), started.elapsed());
 
         Ok(Some(RestoredPrefix {
             restored_len: expected_len,
@@ -1168,7 +1296,12 @@ impl HiCache {
         // (`ExistingHash`), cutting multi-turn agentic KV D2H from ~400 MB down to only newly appended blocks!
         let mut l3_already_present_key: Option<L3Key> = None;
         let mut newly_hashed_full_blocks: Vec<(BlockId, L3BlockHash)> = Vec::new();
-        let write_through = persist_to_l3 && self.cfg.write_through_l3;
+        let state_bytes = gdn_state.len() + tap_state.len();
+        let defer_l3 = self.l3.as_ref().is_some_and(|l3| {
+            self.stats.l3_short.defer(priority, prefix_len, state_bytes)
+                && !l3.contains(&L3Key::compute(&self.cfg.model_id, &self.cfg.layout_fingerprint, prefix_atoms))
+        });
+        let write_through = persist_to_l3 && self.cfg.write_through_l3 && !defer_l3;
         let l3_payload = if let Some(l3) = self.l3.as_mut().filter(|l3| write_through && l3.accepting_writes()) {
             let key = L3Key::compute(
                 &self.cfg.model_id,
@@ -1317,6 +1450,7 @@ impl HiCache {
         self.next_checkpoint_id += 1;
         let cp = NodeCheckpoint {
             id: cp_id,
+            l3_admission: if defer_l3 { L3Admission::Deferred } else { L3Admission::Cold },
             gdn: GdnLoc::L2Ram(gdn_handle),
             taps: tap_loc,
             kv_blocks: kv_refs,
@@ -1344,6 +1478,10 @@ impl HiCache {
 
         self.radix_generation = self.radix_generation.wrapping_add(1);
         self.stats.checkpoints_inserted += 1;
+        if defer_l3 {
+            self.stats.l3_short.deferred += 1;
+            self.stats.l3_short.deferred_state_bytes += state_bytes as u64;
+        }
         if is_fork_point {
             self.stats.fork_points_captured += 1;
         }
@@ -1939,39 +2077,40 @@ impl HiCache {
         &mut self,
         backend: &dyn StageBackend,
         node_id: NodeId,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(l3_ref) = self.l3.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(node) = self.radix.get(node_id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(cp) = node.checkpoint.as_ref() else {
-            return Ok(());
+            return Ok(false);
         };
-        // Insertion counts as the first hit. Avoid flushing unused periodic
-        // checkpoints and resurrecting already evicted, never revisited L3 entries.
-        if node.hit_count <= 1 && !cp.is_fork_point
+        // Radix hit_count includes probes and failed restores. Neither qualifies
+        // a cold periodic checkpoint or a previously evicted key for write-back.
+        let cold = cp.l3_admission == L3Admission::Cold && !cp.is_fork_point
             && (cp.priority == CheckpointKind::PeriodicGrid
-                || cp.l3_key.is_some_and(|key| !l3_ref.contains(&key))) {
+                || cp.l3_key.is_some_and(|key| !l3_ref.contains(&key)));
+        if cp.l3_admission == L3Admission::Deferred || cold {
             self.stats.l3_cold_evictions_skipped += 1;
-            return Ok(());
+            return Ok(false);
         }
         // Re-check whether `l3_key` is actually still indexed on disk (L3 budget eviction could have dropped it!)
         if !l3_ref.accepting_writes() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(existing_key) = cp.l3_key {
             if l3_ref.contains(&existing_key) {
-                return Ok(());
+                return Ok(false);
             }
         }
         let GdnLoc::L2Ram(gdn_h) = cp.gdn else {
-            return Ok(());
+            return Ok(false);
         };
         // Zero-copy: the write-behind job shares the L2 bytes (no 113 MiB copy on this thread).
         let Some(gdn_state) = self.l2.peek_gdn_arc(gdn_h) else {
-            return Ok(());
+            return Ok(false);
         };
         let tap_state = match cp.taps {
             Some(TapLoc::L2Ram(th)) => self.l2.peek_tap_arc(th).unwrap_or_default(),
@@ -1988,7 +2127,7 @@ impl HiCache {
             let l3_mut = self.l3.as_mut().expect("checked is_some");
             l3_mut.poll_async_completions();
             if l3_mut.contains(&key) {
-                return Ok(());
+                return Ok(false);
             }
             for (i, kv_ref) in kv_refs.iter().enumerate() {
                 match kv_ref.loc {
@@ -2025,10 +2164,10 @@ impl HiCache {
                                     stage_bytes,
                                 });
                             }
-                            None => return Ok(()),
+                            None => return Ok(false),
                         }
                     }
-                    BlockLoc::L3Nvme { .. } => return Ok(()),
+                    BlockLoc::L3Nvme { .. } => return Ok(false),
                 }
             }
         }
@@ -2076,9 +2215,10 @@ impl HiCache {
                 for (blk, bhash) in new_full_hashes {
                     self.l1_l3_block_hashes.insert(blk, (full_toks, bhash));
                 }
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn release_checkpoint_resources(&mut self, cp: &NodeCheckpoint) -> Result<()> {
@@ -2125,6 +2265,7 @@ impl HiCache {
         s.l1_pool = self.l1.stats();
         s.l2_ram = self.l2.stats();
         s.l3_nvme = self.l3.as_ref().map(L3NvmeStore::stats);
+        s.l3_shadows = self.l3.as_ref().and_then(L3NvmeStore::shadow_stats);
         s.radix_nodes = self.radix.node_count();
         s.radix_checkpoints = self.radix.checkpoint_count();
         s.gdn_l1_parked_slots = self.parked.len();
@@ -2265,7 +2406,7 @@ impl HiCache {
             l3.poll_async_completions();
             return;
         }
-        for done in l3.poll_reads() {
+        for done in l3.poll_restore_reads() {
             if let Some(r) = self.l3_restores.get_mut(&done.ticket) {
                 r.result = Some(done.data);
             }
@@ -2325,6 +2466,7 @@ impl HiCache {
             }
         }
         let skip: HashSet<L3BlockHash> = holds.keys().copied().collect();
+        let started = Instant::now();
         let ticket = self
             .l3
             .as_mut()
@@ -2336,6 +2478,8 @@ impl HiCache {
         self.l3_restores.insert(
             ticket,
             PendingL3Restore {
+                gain: m.l3_gain(),
+                started,
                 key,
                 target_len,
                 holds,
@@ -2467,7 +2611,6 @@ impl HiCache {
                 let r = self.l3_restores.remove(&id).expect("checked above");
                 if quarantine {
                     tracing::warn!(
-                        key = %r.key.to_hex(),
                         "L3 checkpoint shape incompatible with active backend; quarantining"
                     );
                     if let Some(l3) = self.l3.as_mut() {
@@ -2552,16 +2695,8 @@ impl HiCache {
 
         let warm_taps_restored = !partial.tap_state.is_empty();
         let target_len = r.target_len;
-        // Best-effort repopulation of the in-memory radix tree (siblings get L1 hits).
-        let _ = self.insert_checkpoint(
-            backend,
-            &atoms[..target_len],
-            &seq_blocks,
-            partial.gdn_state,
-            partial.tap_state,
-            false,
-            false,
-        );
+        self.accept_l3(backend, &atoms[..target_len], &seq_blocks, partial, r.key,
+                       r.gain, r.started.elapsed());
         self.stats.l3_hits += 1;
         self.stats.async_l3_restores += 1;
         self.stats.restored_tokens_total += target_len as u64;
@@ -2578,6 +2713,9 @@ impl HiCache {
 fn r_target_len_exceeds(atoms: &[PrefixAtom], target_len: Option<usize>) -> bool {
     target_len.is_none_or(|t| t > atoms.len())
 }
+
+#[cfg(test)]
+mod l3_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3391,7 +3529,7 @@ mod tests {
         }
     }
 
-    fn prefill_on(
+    pub(super) fn prefill_on(
         backend: &MockStageBackend,
         slot: SlotId,
         tokens: &[TokenId],
@@ -3543,6 +3681,8 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(150));
         cache.poll_l3();
         assert_eq!(cache.l3().unwrap().reads_in_flight(), 0);
+        assert_eq!(cache.stats().l3_nvme.unwrap().hits, 0);
+        cache.configure_l3(true, 0);
         cache
             .l3()
             .unwrap()
@@ -3595,6 +3735,8 @@ mod tests {
         cache.audit_invariants(&[]).unwrap();
         let st = cache.stats();
         assert_eq!(st.async_l3_restores, 2);
+        assert_eq!(st.l3_nvme.unwrap().hits, 2);
+        assert_eq!(st.l3_shadows.unwrap()[0].prefill_tokens_vs_radix, 256);
         assert_eq!(st.async_l3_restores_inflight, 0);
         assert_eq!(st.l3_nvme.unwrap().corrupt_quarantined, 0);
     }

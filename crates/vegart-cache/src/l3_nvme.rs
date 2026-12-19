@@ -1,3 +1,8 @@
+mod recency;
+mod shadow;
+pub use shadow::ShadowStats;
+pub use recency::RecencyStats;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -114,7 +119,7 @@ impl L3Key {
 
 impl std::fmt::Debug for L3Key {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "L3Key({})", &self.to_hex()[..16])
+        f.write_str("L3Key(redacted)")
     }
 }
 
@@ -296,13 +301,16 @@ struct L3IndexMeta {
     path: PathBuf,
     manifest_bytes: u64,
     prefix_len: usize,
-    block_hashes: Vec<L3BlockHash>,
+    block_hashes: Arc<[L3BlockHash]>,
     last_access: u64,
+    modified: u64,
 }
 
 /// Summary telemetry for block-deduplicated `VGR3` L3 NVMe persistence.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct L3Stats {
+    #[serde(default)]
+    pub recency: RecencyStats,
     pub entries: usize,
     pub unique_blocks: usize,
     pub bytes_used: u64,
@@ -310,6 +318,8 @@ pub struct L3Stats {
     pub hits: u64,
     pub misses: u64,
     pub writes: u64,
+    #[serde(default)]
+    pub published_bytes: u64,
     pub dedup_block_hits: u64,
     pub async_flushes_enqueued: u64,
     pub async_flushes_dropped: u64,
@@ -347,6 +357,7 @@ pub struct L3Stats {
 }
 
 enum AsyncWriteJob {
+    Order(Vec<u8>),
     Put { key: L3Key, entry: Arc<L3WriteEntry> },
     /// Remove files (budget eviction, block GC) on the writer thread, FIFO after earlier writes.
     Unlink { paths: Vec<PathBuf> },
@@ -356,14 +367,12 @@ enum AsyncWriteJob {
 }
 
 enum AsyncWriteOutcome {
+    Order(std::io::Result<u64>),
     Put {
         key: L3Key,
         result: Result<WrittenManifestMeta>,
     },
-    UnlinkFailed {
-        path: PathBuf,
-        error: String,
-    },
+    UnlinkFailed,
 }
 
 enum ReadSource {
@@ -420,11 +429,13 @@ enum DiskReadResult {
 }
 
 struct WrittenManifestMeta {
+    modified: u64,
     path: PathBuf,
     manifest_bytes: u64,
     prefix_len: usize,
     blocks: Vec<(L3BlockHash, u64)>,
     dedup_hits: u64,
+    new_block_bytes: u64,
 }
 
 /// Block-deduplicated (`VGR3`) content-addressed (`blake3`) crash-safe L3 NVMe persistence store
@@ -445,6 +456,8 @@ pub struct L3NvmeStore {
     prefix_len_counts: HashMap<usize, usize>,
     known_prefix_lengths: BTreeSet<usize>,
     stats: L3Stats,
+    recency: recency::Recency,
+    shadows: Option<[shadow::Shadow; 4]>,
     /// `block_refcounts` entries with a non-zero manifest refcount (kept for `O(1)` stats).
     live_blocks: usize,
     /// `(last_access, key)` for every indexed manifest: `O(log n)` LRU budget eviction.
@@ -534,6 +547,9 @@ impl L3NvmeStore {
             .spawn(move || {
                 while let Ok(job) = job_rx.recv() {
                     match job {
+                        AsyncWriteJob::Order(bytes) => {
+                            let _ = res_tx.send(AsyncWriteOutcome::Order(recency::save(&worker_root, bytes)));
+                        }
                         AsyncWriteJob::Put { key, entry } => {
                             let delay = writer_delay.load(Ordering::Relaxed);
                             if delay > 0 {
@@ -547,11 +563,8 @@ impl L3NvmeStore {
                                 match fs::remove_file(&path) {
                                     Ok(()) => {}
                                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                    Err(e) => {
-                                        let _ = res_tx.send(AsyncWriteOutcome::UnlinkFailed {
-                                            path,
-                                            error: e.to_string(),
-                                        });
+                                    Err(_) => {
+                                        let _ = res_tx.send(AsyncWriteOutcome::UnlinkFailed);
                                     }
                                 }
                             }
@@ -612,6 +625,8 @@ impl L3NvmeStore {
             block_refcounts: HashMap::new(),
             prefix_len_counts: HashMap::new(),
             known_prefix_lengths: BTreeSet::new(),
+            recency: recency::Recency::default(),
+            shadows: None,
             stats: L3Stats {
                 budget_bytes,
                 ..L3Stats::default()
@@ -640,6 +655,7 @@ impl L3NvmeStore {
         };
 
         store.scan_startup_index()?;
+        store.recover_order();
         store.enforce_budget()?;
         Ok(store)
     }
@@ -722,15 +738,14 @@ impl L3NvmeStore {
         }
         let mut refs: HashMap<L3BlockHash, usize> = HashMap::new();
         for m in self.index.values() {
-            for h in &m.block_hashes {
+            for h in m.block_hashes.iter() {
                 *refs.entry(*h).or_insert(0) += 1;
             }
         }
         for (h, &(rc, _)) in &self.block_refcounts {
             if refs.get(h).copied().unwrap_or(0) != rc {
                 return Err(VegaError::Cache(format!(
-                    "L3 block {} refcount {rc} does not match its manifests",
-                    bytes_to_hex(h)
+                    "L3 block refcount {rc} does not match its manifests"
                 )));
             }
         }
@@ -743,12 +758,21 @@ impl L3NvmeStore {
             self.apply_async_outcome(outcome);
         }
         self.maybe_drain_deferred_gc();
+        self.checkpoint_order(false);
     }
 
     /// Block until all queued async write-behind jobs (and queued unlinks) are durable on disk
     /// and indexed. Only for shutdown, the synchronous `put_dedup` and tests: the engine never
     /// calls it on the request path.
     pub fn flush_pending(&mut self) {
+        self.drain_writes();
+        if self.recency.dirty {
+            self.checkpoint_order(true);
+            self.wait_writer_idle();
+        }
+    }
+
+    fn drain_writes(&mut self) {
         self.poll_async_completions();
         while !self.pending_async.is_empty() {
             match self.async_rx.recv() {
@@ -794,12 +818,11 @@ impl L3NvmeStore {
 
     fn apply_async_outcome(&mut self, outcome: AsyncWriteOutcome) {
         match outcome {
+            AsyncWriteOutcome::Order(result) => self.saved_order(result),
             AsyncWriteOutcome::Put { key, result } => self.apply_put_outcome(key, result),
-            AsyncWriteOutcome::UnlinkFailed { path, error } => {
+            AsyncWriteOutcome::UnlinkFailed => {
                 self.stats.unlink_failures += 1;
                 tracing::warn!(
-                    path = %path.display(),
-                    error = %error,
                     "background L3 unlink failed; the file is collected at the next startup scan"
                 );
             }
@@ -822,7 +845,7 @@ impl L3NvmeStore {
                 if matches!(&e, VegaError::Io(_)) {
                     self.retry_after = Some(Instant::now() + SPACE_RECHECK);
                 }
-                tracing::warn!(key = %key.to_hex(), error = %e, "async L3 write failed");
+                tracing::warn!(error = %e, "async L3 write failed");
             }
         }
         for h in pinned_hashes {
@@ -1015,7 +1038,7 @@ impl L3NvmeStore {
 
     /// Synchronously & atomically persist an incremental `VGR3` checkpoint to L3 NVMe.
     pub fn put_dedup(&mut self, key: L3Key, entry: &L3WriteEntry) -> Result<()> {
-        self.flush_pending();
+        self.drain_writes();
 
         // Estimate incremental disk footprint against total budget before writing
         let est_manifest = (L3_FIXED_HEADER_BYTES
@@ -1090,10 +1113,16 @@ impl L3NvmeStore {
         self.insert_index(
             key,
             meta.path,
+            meta.modified,
             meta.manifest_bytes,
             meta.prefix_len,
             block_hashes,
         );
+        self.recency.dirty = true;
+        for model in self.shadows.iter_mut().flatten() {
+            model.publish(key, &self.index[&key], &self.block_refcounts, false);
+        }
+        self.stats.published_bytes += meta.manifest_bytes + meta.new_block_bytes;
         self.stats.writes += 1;
         self.stats.dedup_block_hits += meta.dedup_hits;
     }
@@ -1102,6 +1131,7 @@ impl L3NvmeStore {
         &mut self,
         key: L3Key,
         path: PathBuf,
+        modified: u64,
         manifest_bytes: u64,
         prefix_len: usize,
         block_hashes: Vec<L3BlockHash>,
@@ -1114,8 +1144,9 @@ impl L3NvmeStore {
                 path,
                 manifest_bytes,
                 prefix_len,
-                block_hashes,
+                block_hashes: block_hashes.into(),
                 last_access,
+                modified,
             },
         ) {
             self.lru.remove(&(prev.last_access, key));
@@ -1126,6 +1157,10 @@ impl L3NvmeStore {
     /// Mark `key` as most recently used.
     fn touch(&mut self, key: &L3Key) {
         if let Some(meta) = self.index.get_mut(key) {
+            if meta.last_access == self.tick {
+                return;
+            }
+            self.recency.dirty = true;
             self.lru.remove(&(meta.last_access, *key));
             self.tick += 1;
             meta.last_access = self.tick;
@@ -1156,6 +1191,19 @@ impl L3NvmeStore {
         expected: Option<L3ExpectedShape>,
         skip_blocks: &HashSet<L3BlockHash>,
     ) -> Result<Option<L3PartialEntryData>> {
+        let data = self.read_for_restore(key, expected, skip_blocks)?;
+        if let Some(partial) = &data {
+            self.commit_read(key, partial.from_pending_ram);
+        }
+        Ok(data)
+    }
+
+    pub(crate) fn read_for_restore(
+        &mut self,
+        key: &L3Key,
+        expected: Option<L3ExpectedShape>,
+        skip_blocks: &HashSet<L3BlockHash>,
+    ) -> Result<Option<L3PartialEntryData>> {
         self.poll_async_completions();
         if let Some(entry) = self.pending_async.get(key).cloned() {
             if !pending_shape_matches(&entry, expected) {
@@ -1177,7 +1225,36 @@ impl L3NvmeStore {
         Ok(self.finish_read(key, result, false))
     }
 
-    /// Apply the store-side effects of one finished read (LRU touch, quarantine, stats).
+    fn commit_read(&mut self, key: &L3Key, pending: bool) {
+        self.touch(key);
+        self.stats.hits += 1;
+        self.stats.pending_ram_hits += u64::from(pending);
+    }
+
+    pub(crate) fn commit_restore(&mut self, key: &L3Key, pending: bool, gain: usize, elapsed: Duration) {
+        self.commit_read(key, pending);
+        if !pending {
+            for model in self.shadows.iter_mut().flatten() {
+                model.reuse(key, Some((gain, elapsed)));
+            }
+        }
+    }
+
+    pub(crate) fn track_length(&self, len: usize) -> bool {
+        self.shadows.is_some() || self.known_prefix_lengths.contains(&len)
+    }
+
+    pub(crate) fn memory_hit(&mut self, key: &L3Key) {
+        if self.index.contains_key(key) {
+            self.touch(key);
+            self.stats.recency.memory_touches += 1;
+        }
+        for model in self.shadows.iter_mut().flatten() {
+            model.reuse(key, None);
+        }
+    }
+
+    /// Verified reads are only credited once the caller accepts the result.
     fn finish_read(
         &mut self,
         key: &L3Key,
@@ -1191,11 +1268,6 @@ impl L3NvmeStore {
                 tap_state,
                 kv_blocks,
             } => {
-                self.touch(key);
-                self.stats.hits += 1;
-                if from_pending {
-                    self.stats.pending_ram_hits += 1;
-                }
                 Some(L3PartialEntryData {
                     prefix_len,
                     gdn_state,
@@ -1206,6 +1278,9 @@ impl L3NvmeStore {
             }
             DiskReadResult::Missing => {
                 if !from_pending {
+                    for model in self.shadows.iter_mut().flatten() {
+                        model.remove(key);
+                    }
                     if let Some(old) = self.remove_entry_from_index(key) {
                         self.release_block_refs(&old.block_hashes);
                     }
@@ -1215,7 +1290,6 @@ impl L3NvmeStore {
             }
             DiskReadResult::Corrupt(err) => {
                 tracing::warn!(
-                    key = %key.to_hex(),
                     error = %err,
                     "corrupt or mismatched VGR3 L3 manifest detected; quarantining"
                 );
@@ -1227,8 +1301,6 @@ impl L3NvmeStore {
             }
             DiskReadResult::CorruptBlock { hash, error } => {
                 tracing::warn!(
-                    key = %key.to_hex(),
-                    block = %bytes_to_hex(&hash),
                     error = %error,
                     "missing or corrupt VGR3 L3 block detected; quarantining manifest"
                 );
@@ -1347,6 +1419,16 @@ impl L3NvmeStore {
 
     /// Non-blocking: collect finished background reads (verified data, or `None` on a miss).
     pub fn poll_reads(&mut self) -> Vec<L3ReadCompletion> {
+        let out = self.poll_restore_reads();
+        for r in &out {
+            if let Some(data) = &r.data {
+                self.commit_read(&r.key, data.from_pending_ram);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn poll_restore_reads(&mut self) -> Vec<L3ReadCompletion> {
         self.poll_async_completions();
         self.dispatch_waiting_reads();
         let mut out = std::mem::take(&mut self.finished_reads);
@@ -1413,6 +1495,9 @@ impl L3NvmeStore {
 
     /// Remove a specific manifest entry (unlinking unreferenced `.blk` blobs once refcount hits 0).
     pub fn quarantine(&mut self, key: &L3Key) {
+        for model in self.shadows.iter_mut().flatten() {
+            model.remove(key);
+        }
         let Some(path) = self.index.get(key).map(|m| m.path.clone()) else {
             return;
         };
@@ -1431,7 +1516,6 @@ impl L3NvmeStore {
             }
             Err(e) => {
                 tracing::warn!(
-                    path = %path.display(),
                     error = %e,
                     "failed to unlink corrupt L3 manifest during quarantine; preserving disk accounting"
                 );
@@ -1568,7 +1652,7 @@ impl L3NvmeStore {
                     continue;
                 };
                 match read_manifest_startup_meta(&path, &key) {
-                    Ok((prefix_len, manifest_bytes, block_hashes))
+                    Ok((prefix_len, manifest_bytes, modified, block_hashes))
                         if block_hashes.iter().all(|bh| disk_blocks.contains_key(bh)) =>
                     {
                         for &bh in &block_hashes {
@@ -1584,7 +1668,7 @@ impl L3NvmeStore {
                         }
                         self.bytes_used += manifest_bytes;
                         self.inc_prefix_len(prefix_len);
-                        self.insert_index(key, path, manifest_bytes, prefix_len, block_hashes);
+                        self.insert_index(key, path, modified, manifest_bytes, prefix_len, block_hashes);
                     }
                     _ => {
                         let _ = fs::remove_file(&path);
@@ -1630,6 +1714,7 @@ impl L3NvmeStore {
 
     fn remove_entry_from_index(&mut self, key: &L3Key) -> Option<L3IndexMeta> {
         let meta = self.index.remove(key)?;
+        self.recency.dirty = true;
         self.lru.remove(&(meta.last_access, *key));
         self.bytes_used = self.bytes_used.saturating_sub(meta.manifest_bytes);
         self.dec_prefix_len(meta.prefix_len);
@@ -1747,6 +1832,7 @@ fn publish_entry(
     manifest_body.extend_from_slice(&entry.tap_state);
 
     let mut dedup_hits = 0u64;
+    let mut new_block_bytes = 0u64;
     for blk_in in &entry.kv_blocks {
         match blk_in {
             L3KvBlockInput::ExistingHash {
@@ -1757,8 +1843,7 @@ fn publish_entry(
                 let blk_total_bytes = fs::metadata(&bpath)
                     .map_err(|e| {
                         VegaError::Cache(format!(
-                            "L3 ExistingHash block {} missing on disk before manifest publish: {e}",
-                            bytes_to_hex(bhash)
+                            "L3 ExistingHash block missing on disk before manifest publish: {e}"
                         ))
                     })?
                     .len();
@@ -1774,6 +1859,7 @@ fn publish_entry(
                 let (blk_total_bytes, dedup) =
                     write_block_dedup(root_dir, bhash, blk.valid_tokens, &blk.stage_bytes, created)?;
                 dedup_hits += u64::from(dedup);
+                if !dedup { new_block_bytes += blk_total_bytes; }
                 manifest_body.push(blk.valid_tokens);
                 manifest_body.extend_from_slice(bhash);
                 block_entries.push((*bhash, blk_total_bytes));
@@ -1787,6 +1873,7 @@ fn publish_entry(
                 let (blk_total_bytes, dedup) =
                     write_block_dedup(root_dir, &bhash, *valid_tokens, stage_bytes, created)?;
                 dedup_hits += u64::from(dedup);
+                if !dedup { new_block_bytes += blk_total_bytes; }
                 manifest_body.push(*valid_tokens);
                 manifest_body.extend_from_slice(&bhash);
                 block_entries.push((bhash, blk_total_bytes));
@@ -1814,11 +1901,13 @@ fn publish_entry(
 
     let manifest_bytes = (L3_FIXED_HEADER_BYTES + manifest_body.len()) as u64;
     Ok(WrittenManifestMeta {
+        modified: recency::stamp(fs::metadata(&mpath)),
         path: mpath,
         manifest_bytes,
         prefix_len: entry.prefix_len,
         blocks: block_entries,
         dedup_hits,
+        new_block_bytes,
     })
 }
 
@@ -2058,10 +2147,11 @@ fn read_manifest_header_shape(path: &Path, expected_key: &L3Key) -> Result<L3Exp
 fn read_manifest_startup_meta(
     path: &Path,
     expected_key: &L3Key,
-) -> Result<(usize, u64, Vec<L3BlockHash>)> {
+) -> Result<(usize, u64, u64, Vec<L3BlockHash>)> {
     use std::io::{Seek, SeekFrom};
     let mut f = File::open(path)?;
-    let file_bytes = f.metadata()?.len();
+    let metadata = f.metadata()?;
+    let file_bytes = metadata.len();
     let shape = read_manifest_header_shape(path, expected_key)?;
     let expected_body = shape
         .gdn_len
@@ -2080,7 +2170,7 @@ fn read_manifest_startup_meta(
         let bh: L3BlockHash = chunk[1..33].try_into().unwrap();
         hashes.push(bh);
     }
-    Ok((shape.prefix_len, file_bytes, hashes))
+    Ok((shape.prefix_len, file_bytes, recency::stamp(Ok(metadata)), hashes))
 }
 
 struct DecodedManifest {

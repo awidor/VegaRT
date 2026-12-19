@@ -118,6 +118,10 @@ pub struct CacheConfig {
     pub l3_nvme_dir: Option<PathBuf>,
     /// L3 NVMe disk budget in bytes (`200..=500 GiB` in production).
     pub l3_nvme_budget_bytes: u64,
+    /// Compare fixed L3 budgets using bounded metadata only.
+    pub l3_shadow_budgets: bool,
+    /// Defer low-value short checkpoints until reuse. Zero preserves eager persistence.
+    pub l3_short_min_us_per_mib: u64,
     /// Periodic dense GDN checkpoint grid interval in tokens (`1024` or `2048`).
     pub periodic_checkpoint_interval: usize,
     /// Minimum spacing in tokens between non-fork checkpoints to avoid redundant captures.
@@ -452,6 +456,8 @@ impl Default for CacheConfig {
             l2_kv_blocks_override: None,
             l3_nvme_dir: None,
             l3_nvme_budget_bytes: 300 * GIB,
+            l3_shadow_budgets: false,
+            l3_short_min_us_per_mib: 0,
             periodic_checkpoint_interval: 2048,
             min_checkpoint_spacing: 64,
             min_message_boundary_tokens: 24,

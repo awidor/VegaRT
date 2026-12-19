@@ -1073,8 +1073,8 @@ def run_agentic_workload_gate(
     prefix: str = "agentic",
 ) -> dict[str, float]:
     kind = "small tool outputs" if small_tools else "large tool outputs"
-    print(f"\n=== Path (f): multi-turn agentic workload (T=1.0, top_p=0.95, top_k=20, thinking + tools, {kind}"
-          f"{', tag ' + system_tag if system_tag else ''}) ===", flush=True)
+    print(f"\n=== Path (f): multi-turn agentic workload (T=1.0, top_p=0.95, top_k=20, "
+          f"thinking + tools, {kind}) ===", flush=True)
     before = status_counters(base_url)
     turns = run_agentic_session(
         base_url, model_id, min_turns, max_turns, target_prompt_tokens, max_tokens,

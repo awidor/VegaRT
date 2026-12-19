@@ -174,6 +174,118 @@ in 134 ms. An 80 MiB budget evicted two entries and recomputing the oldest
 took 897 ms. Text, finish reason and top-five logprobs matched. Size the
 cache from observed reuse and evictions.
 
+### L3 recency and admission
+
+The `b7ecec2` baseline assigned LRU positions in directory enumeration order
+and credited reads before the backend accepted them. The candidate restores
+the saved order and counts actual reuse across tiers by default. Keep the
+[short-prefix threshold and budget replay](ARCHITECTURE.md#l3-recovery-and-measurement)
+disabled unless evaluating them. The VGR3 layout is unchanged.
+
+**CPU checks.** Linux x86-64, Xeon E5-1650 v4, Rust 1.100, test profile,
+temporary synthetic stores on tmpfs, no GPU or power setting involved.
+One workspace run per revision, baseline first. The candidate also passed
+the in-process mock parity gate with zero maximum logprob difference on
+all five paths, including fork recovery, constrained output and eight
+concurrent slots. One mock HTTP restart after SIGTERM recovered both records.
+All four replay budgets credited the same 160 additional tokens on a suffix
+edit. The [recovery tests](crates/vegart-cache/src/l3_nvme/recency.rs)
+exercise abrupt process exit, a torn temporary file, missing or stale
+records, corruption, write failure and restart under budget pressure.
+1,000 touches of a single key among three entries and two explicit drains
+produced one 160-byte order file. A crash recovered the last flushed order
+plus the later manifest. Unflushed touches were lost as expected.
+
+**Short prefixes.** One paired [mock trial](crates/vegart-cache/src/hicache/l3_tests.rs)
+used fresh stores in order, first threshold zero, then a forcing threshold
+(`u64::MAX` in the test). Four 64-token checkpoints included one fork, one
+message boundary and two ordinary ends. One ordinary end was reused.
+Writes fell from 4 to 3 and published bytes from 63,544 to 47,658. The
+restored state matched exactly. A separate [greedy runtime test](crates/vegart-runtime/tests/async_l3_restore.rs)
+reused 96 tokens in a 160-token input and after restart, with bitwise
+identical output tokens and top-three logprobs against cold execution.
+Deferral can increase transfer work on the second use and lose cold entries
+at restart. The forcing threshold tests behavior only. Choose a threshold
+from measured prefill cost, promotion latency and reuse on the target backend.
+
+**Budget arithmetic.** One [deterministic metadata replay](crates/vegart-cache/src/l3_nvme/shadow.rs)
+started empty and inserted 2,304 entries in order. Each had 24 MiB of
+state, 4 MiB of unique blocks and 4 MiB shared by all entries. Then every
+128th entry, starting at the oldest, was requested once. Each retained
+entry counted 768 tokens beyond RAM and a synthetic 10 ms restore.
+No sampling or payload I/O was involved.
+
+| GiB | Entries | Evictions | Retained / 18 | Tokens beyond RAM | Shared MiB saved |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 24 | 877 | 1,427 | 6 | 4,608 | 3,504 |
+| 32 | 1,170 | 1,134 | 9 | 6,912 | 4,676 |
+| 48 | 1,755 | 549 | 13 | 9,984 | 7,016 |
+| 64 | 2,304 | 0 | 18 | 13,824 | 9,212 |
+
+Modeled writes were 64,516 MiB at every budget. The four models together
+estimated about 5.1 MiB of container storage, excluding shared block lists
+and allocator costs.
+
+For a separate process measurement, build with
+`cargo test --locked --config profile.test.package.vegart-cache.opt-level=3 -p vegart-cache --no-run`.
+Run the emitted test executable once to warm up, then alternate
+`--exact no_tests` (A) and `--exact l3_nvme::shadow::tests::bounded_replay`
+(B) in ABBA ABBA order. Median wall time from process creation to exit
+was 1.41 / 47.61 ms. Median Linux peak RSS from `wait4` was 3.39 / 13.02 MiB.
+The difference includes the synthetic source index, hashing, test harness
+and all four models. It is not the memory or latency cost of a single hit.
+The access pattern deliberately favors larger stores. This test cannot
+establish a capacity benefit or a latency change on a live model.
+
+**Nano hardware check.** One reference run at `e13e801` without drafting,
+then the cache candidate based on `b7ecec2` with adaptive MTP, replay on
+and the short threshold at zero. Two MI50s at 180 W each, eight slots,
+64 GiB per isolated scratch store, 1,024-token grid, separate prefill and
+decode sweeps (2,048 idle, 128/2 mixed), graphs off. Both binaries used
+the same kernels. The audit found zero scratch spill in all 868 kernels.
+Use the [trial server](crates/vegart-cli/examples/prefill_trials.rs) with
+[profiles](scripts/compare_prefill.py), `vegart parity --record-baseline`
+and `--baseline-file` with fresh stores. All five paths matched with zero
+maximum logprob difference. An eight-way mixed sampling group also matched.
+Both decision APIs, strict schema output, the positive-temperature probe
+and elastic vision passed.
+
+For the cache check use `complete` from the profile helper on the same
+2,140-token chat prompt with eight greedy output tokens and top-five
+logprobs. Disable parking, run cold, reopen the previous store in a
+fresh engine, repeat, spill L1 and repeat. Finally start a fresh profile
+with parking enabled and run the prompt twice. Each warm path restored
+2,136 tokens. Text, finish reason and top-five logprobs matched throughout.
+
+| Path | Local HTTP wall time (ms) |
+| --- | ---: |
+| Cold | 3,005.2 |
+| L3 after reopening | 205.6 |
+| Radix | 152.5 |
+| L2 after spilling | 154.9 |
+| Parked slot | 155.7 |
+
+The first three warm reads credited one disk hit and two memory touches.
+The parked hit in the separate profile refreshed the matching entry
+without a disk hit. All four models counted the same 2,136 extra tokens.
+The [two-turn tool gate](scripts/verify_and_bench.py) used temperature 1,
+top-p 0.95 and top-k 20 with thinking and tools. It reached 19,018 prompt
+tokens with over 16k cached, 706 new prefill tokens/s, 89.4 decode tokens/s,
+11.2 ms per token and 68.9% draft acceptance in the timed turns. KV and
+state transfers to host were 117 and 604 MiB. Both L3 writes completed
+without corruption. These single observations validate the paths. They
+do not isolate replay overhead or show a benefit from a particular budget.
+Keep admission changes opt-in until repeated trials quantify misses after
+eviction and the cost of promoting short prefixes.
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p vegart-cache -- --nocapture
+cargo test -p vegart-runtime --test async_l3_restore
+cargo run -p vegart-cli -- parity
+```
+
 ## Isolating the Nano changes
 
 Seven comparisons separate weight upload from six groups of inference

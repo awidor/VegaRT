@@ -109,6 +109,77 @@ The server compiles the template once. Each tokenizer factory keeps up to eight 
 - **L2 Host RAM (`l2_ram.rs`):** Budget-derived pinned pools for GDN snapshots, DFlash2 tap rings, spilled KV blocks, and preempted sequences, with tiered LRU eviction (`PeriodicGrid < MessageBoundary = RequestEnd < ForkPoint < Preempted`) that preserves slot-parked checkpoints.
 - **L3 NVMe (`l3_nvme.rs`):** Content-addressed (`blake3`) `VGR3` manifests referencing immutable deduplicated KV blocks with pinned async write-behind flushing and clean shutdown drain. The async queue accounts for pending bytes, checks unprivileged filesystem space on Unix and pauses writes for 30 seconds after low space or I/O errors. Failed writes discard temporary files and newly created blocks. Unused periodic checkpoints can expire in RAM. The monitor, status and metrics expose write pressure and failures. Restores run asynchronously on a background reader thread (`cache.async_l3_restore = true`) while decoders keep stepping, skipping blocks already in L1/L2.
 
+#### L3 recovery and measurement
+
+An accepted L1, parked-slot or L2 restore refreshes the matching L3 entry.
+The hit stays in its original tier. Disk reads earn credit only after
+successful restore. A completed background read may still be cancelled.
+The counter `cache.l3_nvme.recency.memory_touches` counts exact indexed
+memory matches. Pending RAM restores have their own subset counter
+`pending_ram_hits` within L3 hits.
+
+The [order snapshot](crates/vegart-cache/src/l3_nvme/recency.rs) is private
+cache metadata. After changes, the flusher writes at most once per minute
+during normal polling, with one job outstanding, plus a final flush on
+shutdown. It syncs `recency.pending`, renames it to `recency.v1` and syncs
+the directory on Unix. The versioned file holds a BLAKE3 checksum and the
+most recent 65,536 keys with manifest modification times. Size is 40 bytes
+plus 40 bytes per record, outside the payload budget. Allow space for both
+files. Avoid sharing the directory between processes.
+
+On startup the VGR3 scan determines which entries exist. Matching records
+recover their relative order before budget eviction. Other entries use
+modification time with a deterministic key tie-breaker. Older unknown files
+go first, files as new as the latest recorded write go last. Timestamps
+approximate publication order and can be coarse or affected by clock changes.
+A crash can lose touches since the last durable snapshot, including queue
+delay. Invalid or absent metadata never invalidates VGR3 data. Watch
+`recovered`, `fallback`, `invalid_snapshots`, `failures` and `bytes_written`
+under `cache.l3_nvme.recency`. Older readers ignore the sidecar.
+
+**Short checkpoints.** The default `cache.l3_short_min_us_per_mib = 0`
+keeps the normal write policy. A positive threshold applies to new request
+ends and periodic points of at most 256 tokens. Fork points and message
+boundaries keep their existing priority. Estimate gross prefill microseconds
+from prefix length times cumulative validated standalone batch time per
+token, divided by GDN and tap MiB. Before any timing sample, keep normal
+admission. Below threshold the checkpoint remains in RAM until a successful
+restore triggers a best-effort write. An eviction before reuse loses that
+opportunity. No existing entry is purged. Sampling excludes mixed and
+interleaved lanes. Short prompts may have different throughput and KV
+deduplication varies. Check `cache.l3_short` for deferred state bytes,
+second uses, promotion enqueues, errors and host time. Deferred bytes can
+include checkpoints normally written only at eviction. Compare actual
+`cache.l3_nvme.published_bytes` (manifest plus new block bytes) separately.
+
+**Budget comparison.** Set `cache.l3_shadow_budgets = true` to enable
+[metadata replay](crates/vegart-cache/src/l3_nvme/shadow.rs). Defaults to
+false. Read `cache.l3_shadows` under `/v1/status`. Each simulated LRU
+starts from the recovered live inventory and processes successful publishes,
+exact memory reuse and accepted disk restores. No payloads are copied.
+Each model holds at most 4,096 entries and 65,536 block references.
+Discard a comparison if any model reports `truncated`. The last 4,096
+evictions per model identify reuse and rewrites. Older history can expire
+(`ghost_drops`). Only aggregates leave the cache. Restart resets counters.
+
+- Compare `initial_evictions` separately from subsequent `evictions`.
+  Distinguish `disk_reuse_after_eviction` from `memory_reuse_after_eviction`
+  and `rewrites_after_eviction`. Only actual successful disk restores enter
+  the simulated disk hit/miss counts.
+- `prefill_tokens_vs_radix` sums each retained disk hit's extra tokens over
+  the in-memory match. Multiply by `sampled_prefill_us / sampled_prefill_tokens`
+  from `cache.l3_short` when samples exist. Subtract `observed_restore_us`
+  to estimate net time. The latter includes scheduling and transfer from
+  submission through restore. Overlap, shorter disk alternatives and changed
+  future admissions limit interpretation. This does not predict client latency.
+- `write_bytes` models new manifests and newly referenced blocks after seeding.
+  `deduplicated_bytes` is current sharing. `metadata_bytes_estimate` includes
+  container capacities and tree pairs, excluding shared block lists and
+  allocator overhead. Compare with measured process memory. Replay omits
+  live read pins, pending jobs, physical write amplification and unobserved
+  demand for entries already absent from the source cache. Use a source at
+  least as large as the largest budget being evaluated.
+
 ### Runtime, Scheduling & Speculative Decoding (`crates/vegart-runtime`, `crates/vegart-hip`)
 
 - **Split HIP graphs & `StageLink`:** Captures each stage's full decode pass as a 32-node head graph plus tail graph launched back-to-back on the same stream, with a sticky device error mailbox. Stage 0↔1 transfers use a 4-slot pinned bounce ring overlapped with compute.

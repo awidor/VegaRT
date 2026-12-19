@@ -240,7 +240,7 @@ impl<B: StageBackend> StageExecutor<B> {
         let artifact_fp = cfg.artifact_fingerprint();
         let layout_fingerprint = backend_layout_fingerprint(backend.as_ref(), &artifact_fp);
 
-        let hicache = HiCache::new(HiCacheConfig {
+        let mut hicache = HiCache::new(HiCacheConfig {
             model_id: cfg.model.model_id.clone(),
             layout_fingerprint,
             l1_block_capacity: l1_blocks,
@@ -262,6 +262,7 @@ impl<B: StageBackend> StageExecutor<B> {
             l1_free_reserve_blocks: cfg.cache.l1_free_reserve_blocks.min(l1_blocks / 16),
         })?;
 
+        hicache.configure_l3(cfg.cache.l3_shadow_budgets, cfg.cache.l3_short_min_us_per_mib);
         let max_slots = cfg.pipeline.max_active_slots.min(backend.max_slots());
         let scheduler = LpmScheduler::new(cfg.scheduler.clone(), max_slots)
             .with_slot_parking(cfg.cache.park_idle_slots)
@@ -1375,6 +1376,7 @@ impl<B: StageBackend> StageExecutor<B> {
 
     fn execute_prefill_plan(&mut self, plan: PrefillBatchPlan) -> Result<bool> {
         self.publish_status_snapshot();
+        let started = Instant::now();
         let outputs = match self.backend.execute_prefill_batch(&plan.slices) {
             Ok(out) => out,
             Err(e) => {
@@ -1389,6 +1391,7 @@ impl<B: StageBackend> StageExecutor<B> {
             }
         };
 
+        let elapsed = started.elapsed();
         if let Err(e) = validate_prefill_outputs(&plan.slices, &outputs, self.backend.as_ref()) {
             let _ = self.backend.quiesce();
             for &seq_idx in &plan.seq_indices {
@@ -1399,6 +1402,7 @@ impl<B: StageBackend> StageExecutor<B> {
             return Err(e);
         }
 
+        self.hicache.record_prefill(plan.slices.iter().map(|s| s.tokens.len()).sum(), elapsed);
         self.commit_prefill_outputs(&plan, outputs);
         Ok(true)
     }

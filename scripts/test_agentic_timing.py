@@ -1,7 +1,12 @@
 """Regression checks for complete tool calls delivered as a pair of SSE events."""
 
+import io
 import unittest
 from collections import defaultdict
+from contextlib import redirect_stdout
+from unittest.mock import patch
+
+import verify_and_bench as bench
 
 from verify_and_bench import has_decode_timing, summarize_agentic_turns
 
@@ -14,6 +19,18 @@ def turn(kinds, tokens, ms, calls=1):
 
 
 class AgenticTiming(unittest.TestCase):
+    def test_workload_does_not_log_system_prefix(self):
+        output = io.StringIO()
+        tag = "private-fixture-marker"
+        with (redirect_stdout(output),
+              patch.object(bench, "status_counters", return_value={}),
+              patch.object(bench, "counter_delta", return_value=defaultdict(float)),
+              patch.object(bench, "run_agentic_session", return_value=[turn("cc", 3, 5)]) as run):
+            bench.run_agentic_workload_gate("unused", "mock", system_tag=tag)
+        self.assertEqual(run.call_args.kwargs["system_tag"], tag)
+        self.assertNotIn(tag, output.getvalue())
+        self.assertIn("[PASS]", output.getvalue())
+
     def test_only_separable_decode_time_contributes_to_rates(self):
         turns = [turn("tt", 161, .1), turn("rtt", 11, 200)]
         stats = summarize_agentic_turns(turns, defaultdict(float), "a")

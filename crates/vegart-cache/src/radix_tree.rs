@@ -38,6 +38,15 @@ pub enum TapLoc {
     L3Nvme(L3Key),
 }
 
+/// Only a committed restore can make a checkpoint hot for L3 write-back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum L3Admission {
+    #[default]
+    Cold,
+    Deferred,
+    Reused,
+}
+
 /// Hybrid cache payload attached to a `RadixNode` representing an exact restorable checkpoint.
 #[derive(Clone, Debug)]
 pub struct NodeCheckpoint {
@@ -54,6 +63,7 @@ pub struct NodeCheckpoint {
     pub priority: CheckpointKind,
     /// Optional content-addressed L3 key once persisted to NVMe.
     pub l3_key: Option<L3Key>,
+    pub l3_admission: L3Admission,
 }
 
 impl NodeCheckpoint {
@@ -634,6 +644,7 @@ mod tests {
                 CheckpointKind::RequestEnd
             },
             l3_key: None,
+            l3_admission: L3Admission::Cold,
         }
     }
 
