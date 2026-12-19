@@ -10,7 +10,8 @@ AMD Instinct MI50s. Start with the workload closest to yours. See the
 | Keep text responsive during image encoding | The first of three short questions waited 142 instead of 1,700 ms. | [Parallel vision without a CU mask](#vision-and-text-concurrency) |
 | Reduce decode transfers | The 72-token sampling trial transferred 1 MiB of dense logits instead of 140 MiB. | [GPU sampling and adaptive drafts](#sampling-and-draft-depth) |
 | Balance throughput and energy | Automatic verification reduced total time by 1.8% and estimated board energy per token by 6.4% across five cases. | [Batch mode 3](#verification-across-two-stages) |
-| Speed up long prompts | Faster expert kernels gave much smaller end-to-end gains. | [MXFP4 groups of four](#projection-and-attention-kernels) |
+| Speed up long prompts | The revised kernels reduced time for a 2,341-token input and 72-token output by 16.4%. Q8 contributed the largest saving. | [Individual contributions](#one-change-at-a-time-in-the-full-model) |
+| Reduce model startup time | Overlapping weight uploads saved 0.74 s per warm start at higher board energy. | [Weight upload](#weight-upload) |
 | Reduce launch and copy overhead | Graph replay, extra copy streams and cooperative launches had no consistent end-to-end advantage. | [Direct launches](#hip-graphs) and the [standard stage link](#stage-transfers-and-launches) |
 
 These are separate experiments. Their gains cannot be added. The
@@ -173,6 +174,227 @@ in 134 ms. An 80 MiB budget evicted two entries and recomputing the oldest
 took 897 ms. Text, finish reason and top-five logprobs matched. Size the
 cache from observed reuse and evictions.
 
+## Isolating the Nano changes
+
+Seven comparisons separate weight upload from six groups of inference
+changes. Paired kernel times list earlier code first and revised code
+second. Negative time deltas mean faster execution.
+
+The test used a temporary build of `e13e801`. It included both versions
+of the affected routines under distinct names and selected one per trial.
+The independent control used unmodified sources. The trial switches
+are confined to the temporary build.
+
+### Weight upload
+
+The [upload path](crates/vegart-hip/src/nemo/device.rs) changed between
+`d0040b9` and `df23fe9`. The control reused one 64 MiB pinned host buffer
+per stage and waited for each transfer. The revision alternated two
+1 MiB buffers with completion fences. Both used the same resident pack,
+tokenizer, kernels and configuration. Four process starts ran in revised,
+control, control, revised order. Both stages loaded concurrently.
+
+| Elapsed time or energy | Serial, two runs | Overlapped, two runs | Change in mean |
+| --- | ---: | ---: | ---: |
+| Stage 0 upload (s) | 6.177 / 5.990 | 5.878 / 5.166 | −9.2% |
+| Stage 1 upload (s) | 6.081 / 5.917 | 5.002 / 4.612 | −19.9% |
+| Backend initialization (s) | 6.812 / 6.609 | 6.260 / 5.777 | −10.3% |
+| Process start through readiness checks (s) | 11.807 / 11.750 | 11.253 / 10.832 | −6.3% |
+| Estimated board energy to readiness (J) | 623 / 616 | 810 / 761 | +26.8% |
+
+Each stage timer includes allocating and filling the staging buffers,
+the embedding and trunk upload, and the final wait. The two timers
+overlap. The readiness check includes starting the trial process, loading
+the tokenizer, initializing the engine and reading status and health.
+All four starts matched the reference reply and top-five logprobs. The
+new path used 2 instead of 64 MiB of pinned staging per stage. It saved
+about 0.74 s to readiness while consuming more estimated GPU energy.
+Only two starts per path were measured. CPU energy and cold storage reads
+are outside this comparison.
+
+### Individual kernels
+
+The kernel comparison uses the dispatch rules of `df23fe9` and `e13e801`.
+Each of 67 shapes ran independently on each GPU. Before timing, the
+benchmark compared finite outputs bit for bit, including recurrent state
+and rollback snapshots where applicable. All matched. Six paired rounds
+per GPU alternated order. A warmup preceded each timed group of 6–80
+repetitions. HIP events exclude input construction, allocation and
+validation. Q8 and expert timings include activation packing. Expert
+routing was fixed before timing. These are synthetic inputs.
+
+The tables report mean **µs per operation** across the two cards.
+Columns give the number of input rows. A dash means the shape was omitted.
+Q8 and BF16 use 3,072 input columns. MXFP4 uses ten assignments per token
+over a pool of 512 experts. The vocabulary projection has 262,144 outputs.
+
+| Operation | 1 | 2 | 3 | 4 | 32 | 64 | 128 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Q8 9,216 × 3,072 | 40.73 / 40.45 | 66.58 / 57.35 | 75.74 / 48.05 | 80.69 / 52.17 | 383.8 / 291.8 | – | 1428.2 / 1150.2 |
+| BF16 decay, 24 outputs | 3.71 / 3.72 | 10.94 / 6.01 | 11.79 / 11.51 | 12.81 / 12.81 | 18.83 / 18.83 | – | 38.47 / 38.46 |
+| BF16 beta, 72 outputs | 4.08 / 4.08 | 11.48 / 6.66 | 12.63 / 12.36 | 14.10 / 14.11 | 26.67 / 26.75 | – | 72.48 / 72.49 |
+| BF16 router, 512 outputs | 6.44 / 6.43 | 16.33 / 9.59 | 17.04 / 16.51 | 18.16 / 18.15 | 73.52 / 73.41 | – | 271.8 / 272.3 |
+| MXFP4 up | 35.77 / 30.41 | 62.21 / 55.41 | 87.95 / 80.36 | 113.6 / 105.6 | 636.0 / 636.5 | 975.6 / 972.9 | 1766.5 / 1774.0 |
+| MXFP4 down | 38.81 / 29.85 | 61.28 / 53.56 | 86.76 / 79.30 | 113.7 / 105.7 | 612.3 / 583.5 | 1106.2 / 994.8 | 1993.3 / 1844.0 |
+| GDP recurrence | 6.72 / 5.97 | 9.72 / 8.22 | 12.50 / 10.51 | 15.58 / 13.49 | 89.23 / 68.46 | 182.7 / 142.4 | 365.9 / 280.6 |
+| Vocabulary head | 1514.5 / 1519.4 | 2576.0 / 2000.6 | 2625.0 / 2112.1 | 2692.4 / 2695.7 | – | – | – |
+
+- **Q8.** The specialized tiles saved 36.6% for three rows and 19.5%
+  for a 128-row prefill. The one-row matrix-vector path was unchanged.
+- **BF16.** Avoiding a four-row tile saved 41–45% at two rows and
+  2–3% at three. The other widths used the same implementations.
+- **MXFP4.** For the down projection, the single-row dispatch saved
+  23.1%. Pairs at 32 rows saved 4.7%. Four-way groups at 128 rows
+  saved 7.5% with 16 lanes per output row instead of 64. The up
+  projection at 128 rows was effectively flat.
+- **GDP.** The recurrent update uses 16 instead of 32 lanes per state
+  vector. Time fell 11.1% at one row and 23.3% at 128 rows.
+- **MTP verification.** The vocabulary head saved 22.3% at two rows
+  and 19.5% at three. One and four rows are unchanged controls.
+  This measures the projection only. The full verification window
+  also runs other kernels and may reject draft tokens.
+
+The [attention kernels](kernels/include/nemo_dsa.cuh) were timed separately.
+Index scoring excludes key selection. Logits include gathering values,
+with synthetic page tables and fixed causal selections. Softmax and the
+final value reduction are outside these intervals. Times are in µs.
+
+| Operation | Context end | 1 query | 4 queries | 32 queries |
+| --- | ---: | ---: | ---: | ---: |
+| Index | 8192 | 14.65 / 12.14 | 38.51 / 23.67 | 269.8 / 132.6 |
+| Index | 32768 | 45.98 / 38.63 | 148.7 / 82.21 | 1200.7 / 552.9 |
+| Logits | 128 | 9.69 / 9.72 | 12.69 / 13.33 | 61.67 / 49.27 |
+| Logits | 2048 | 25.25 / 21.41 | 79.24 / 63.56 | 589.1 / 426.4 |
+| Logits | 8192 | 25.61 / 21.81 | 83.41 / 68.63 | 603.5 / 456.9 |
+| Logits | 32768 | 24.88 / 21.61 | 87.54 / 72.63 | 620.7 / 473.8 |
+
+At 32 queries over 32,768 positions the new index scorer saved 53.9%.
+At 32 queries over 8,192 positions logits saved 24.3%. For four queries
+at 128 positions the new logits kernel was slower in all 12 paired
+observations, by 5.1% on average. Retest short contexts before changing dispatch.
+
+### One change at a time in the full model
+
+The isolated server ran the same 2,341-token cold prompt and 72-token
+greedy continuation at a fixed two-draft depth. This gives three rows
+per full verification window. Use the integer-sequence fixture in
+[graph_trial](scripts/compare_nano_inference.py) with 2,304 filler words,
+graphs disabled, timings on, quad prefill enabled, the 2,048/128/2
+scheduler and a 1,024-token checkpoint interval. Each run started with
+empty prefix caches. Both stages kept the same weights throughout.
+
+Each row below measures two comparisons. **Add** starts with all earlier
+kernels and enables just that group. **Remove** starts with all revised
+kernels and reverts just that group. The last column gives the change
+when going from that reverted version back to the full revision. All
+times include prefill, decode and local HTTP. The index and logits rows
+split the attention change. Do not sum these effects.
+
+| Group | Only this group revised (ms) | Change from all earlier | Only this group reverted (ms) | Change on restoring group |
+| --- | ---: | ---: | ---: | ---: |
+| Q8 | 3943.9 | −12.8% | 4358.3 | −13.2% |
+| BF16 | 4514.2 | −0.2% | 3808.9 | −0.7% |
+| MXFP4 | 4458.2 | −1.5% | 3864.2 | −2.1% |
+| GDP | 4494.0 | −0.7% | 3818.1 | −0.9% |
+| Index | 4523.6 | −0.03% | 3798.6 | −0.4% |
+| Logits | 4500.8 | −0.5% | 3826.4 | −1.1% |
+| Index + logits | 4491.9 | −0.7% | 3832.2 | −1.3% |
+| Vocabulary | 4526.5 | +0.03% | 3807.1 | −0.6% |
+
+The all-earlier control averaged **4,525.0 ms** and the all-revised
+control **3,784.0 ms** (−16.4%). Wait for first content fell from
+3,841 to 3,218 ms. Decode fell from 684 to 566 ms. All 36 long trials
+matched the reference and accepted all 47 proposals. The two endpoint
+profiles used an estimated 1,330 and 1,149 J per request (−13.6%),
+including the final cache check. These are averages of two runs.
+
+Q8 saved 581 ms with the other kernels held at the earlier revision
+and 574 ms with them held at the later revision. MXFP4 saved 67–80 ms, GDP 31–34 ms and the two attention
+changes together 33–48 ms. The smaller results depend on the surrounding
+kernels. For example, the index-only result changed sign between rounds.
+Only a small part of this prompt uses sparse indexing. A 54% component
+gain at 32k cannot be applied to a 2,341-token request.
+
+For the vocabulary head alone, a separate 37-token prompt generated
+72 tokens at each fixed draft depth. Two runs per arm gave these mean
+decode times. The head changed for two and three rows only.
+
+| Drafts | Maximum rows | Earlier head (ms) | Revised head (ms) | Accepted / proposed per run |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 1 | 871.6 | 867.6 | 0 / 0 |
+| 1 | 2 | 653.4 | 634.8 | 35 / 36 |
+| 2 | 3 | 561.1 | 548.9 | 46 / 48 |
+| 3 | 4 | 508.6 | 508.1 | 52 / 55 |
+
+All 16 short outputs matched. The 22.3% and 19.5% component reductions
+translated to 2.8% and 2.2% less decode time at depths one and two.
+The small differences at depths zero and three provide a check on timing variability.
+
+### Independent workload and parity checks
+
+The same [two-turn tool workload](#two-turn-tool-workload) used adaptive
+MTP. The unmodified `e13e801` control ran first. The trial build with all
+earlier compute paths ran last. Each ran once. With the earlier version listed first,
+first-turn input rate was 594 / 716 tokens/s, decode was
+76.7 / 88.4 tokens/s, and the mean token interval was 13.0 / 11.3 ms.
+Acceptance was 122/177 and 160/236 in the measured intervals. Both runs
+copied 117 MiB KV and 604 MiB recurrent state to the host and recorded two
+L3 writes with zero corrupt entries. Estimated board energy for the two
+turns was 11.30 / 9.46 kJ. Identical replies included tool calls and
+arguments. Treat this as a check of the combined result. The paired
+single-change comparisons above provide the attribution.
+
+The five live parity checks reported zero maximum logprob difference.
+Eight concurrent responses matched. Radix, RAM and NVMe restores reused
+588 of 590 tokens with matching answers and top-five logprobs. Both GPUs
+passed the Nano parity executable. The combined test library (899 kernels)
+and two test objects (259 kernels) passed the zero-spill audit.
+
+**Decision.** Retain the revised paths. The strongest full-model evidence
+is for dense Q8. Recheck the small-context logits regression and repeat
+small differences on diverse prompts before introducing further switches.
+The comparison did not change any serving defaults.
+
+### How to repeat the isolation
+
+Use separate source trees and the [trial server](crates/vegart-cli/examples/prefill_trials.rs).
+The individual switches below existed only in the measurement build.
+The stock prefill microbenchmark covers earlier tile choices. Repeating
+these comparisons requires a test build with both dispatch paths.
+
+1. For the loader, compare the pinned copy loop from `d0040b9` with
+   `df23fe9` in [device.rs](crates/vegart-hip/src/nemo/device.rs) and
+   [mem.rs](crates/vegart-hip/src/mem.rs). Keep the newer kernels in both.
+   Start the stage timer after stream creation and stop after the final
+   weight transfer has completed.
+2. For compute, use `git diff df23fe9 e13e801 -- kernels/include`.
+   Keep the same packing, weights and metadata. Bring both versions
+   of the affected implementations into a temporary benchmark, renaming
+   the earlier functions. Set the dispatch once per trial before
+   submitting any work. The baseline uses the older implementation for
+   each set bit in the table below.
+3. Use a set bit for the earlier path. Run masks
+   `0,126,2,123,8,111,64,95,80,127,1,125,4,119,16,63,32,47`, then reverse
+   the order. The joint attention mask is 80. The control endpoints are
+   127 and 0. Keep adaptive backoff and grammar jumps disabled with
+   the trial server's fixed `mtp` parameter for these numeric comparisons.
+   Repeat the head comparison with masks 0, 32, 32, 0 at each fixed
+   depth 0–3, zero filler words and 72 output tokens.
+4. Verify the [quality gates](AGENTS.md#output-quality--parity-gate).
+   Compare ordered response digests and proposal counts, then examine
+   stage intervals, wall time and energy. Keep synthetic kernel timings
+   separate from timings for complete requests.
+
+| Bit value | Dispatch to vary |
+| ---: | --- |
+| 1 | Dense Q8 tiles and matrix shape selection |
+| 2 | BF16 branch of `precise` |
+| 4 | Expert tiles and grouping-specific launches |
+| 8 | GDP state update and its dot product |
+| 16 | Sparse index scoring |
+| 32 | Vocabulary branch of `precise` |
+| 64 | Attention logits and value gathering |
+
 ## Projection and attention kernels
 
 Grouping up to four assignments per expert at 64 or more rows reduced
@@ -211,8 +433,8 @@ on-chip memory shared by threads in a workgroup.
   kernels together. Its [quad down projection](kernels/include/nemo_projection.cuh)
   uses **128 threads, 16 lanes per row** for eight rows per block. The
   128-thread timing above used 64 lanes per row. The original matrix
-  and attention results apply to the earlier kernels. No isolated speedup
-  is available here for each part of the later revision.
+  and attention results apply to the earlier kernels. See the
+  [isolated comparisons](#individual-kernels) for the later revision.
 
 ## Stage transfers and launches
 
@@ -239,7 +461,7 @@ check pending and skipped events and avoid adding overlapping intervals.
 pinned staging of read-only weights. `df23fe9` overlapped the next host
 copy with the current upload using two 1 MiB buffers per stage and a
 completion fence. See the [buffer lifetime](ARCHITECTURE.md#native-nano-backend).
-There is no isolated load-time comparison here for that change.
+The [paired upload trial](#weight-upload) measures warm starts and board energy.
 
 **Cooperative launch.** The [proposal reduction test](kernels/tests/bench_nemo_cooperative.cu)
 compared two ordinary launches with one grid-synchronized kernel for
