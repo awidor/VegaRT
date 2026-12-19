@@ -4,7 +4,9 @@
 //! unified `SpecController` (`SoloPw2` <-> `BatchPiped`), elastic vision & DPM lifecycle,
 //! and async `VegaEngine` driver.
 
+mod board_energy;
 pub mod client_stats;
+mod nano_mtp;
 pub mod dpm;
 pub mod engine;
 pub mod executor;
@@ -24,5 +26,6 @@ pub use scheduler::LpmScheduler;
 pub use sequence::{
     FinishReason, GeneratedTokenEvent, InferenceRequest, Sequence, SequenceEvent, SequencePhase,
 };
+pub use nano_mtp::{NanoMtpCostStats, NanoMtpDepthCosts, NanoMtpWidthCosts};
 pub use spec::{ExecMode, SpecController, SpecStats};
 pub use vision_ctrl::ElasticVisionController;

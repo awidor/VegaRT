@@ -1,5 +1,8 @@
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use crate::board_energy::BoardEnergyMeter;
+use crate::nano_mtp::{CostWindow, NanoCostPolicy, NanoMtpCostStats, Observation};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -373,6 +376,8 @@ pub struct SpecStats {
     pub rollbacks: u64,
     pub grammar_ff_tokens_accepted: u64,
     pub backoff_skips: u64,
+    #[serde(default)]
+    pub nano_mtp_costs: NanoMtpCostStats,
     pub token1_after_restore_drafted: u64,
     pub token1_after_restore_accepted: u64,
     pub acceptance_rate_ema: f64,
@@ -397,6 +402,7 @@ impl Default for SpecStats {
             rollbacks: 0,
             grammar_ff_tokens_accepted: 0,
             backoff_skips: 0,
+            nano_mtp_costs: NanoMtpCostStats::default(),
             token1_after_restore_drafted: 0,
             token1_after_restore_accepted: 0,
             acceptance_rate_ema: 0.75,
@@ -437,6 +443,7 @@ pub(crate) struct PreparedDecodeBatch {
     pub had_terminal_events: bool,
     pub deferred_due_to_oom: bool,
     pub deferred_indices: Vec<usize>,
+    cost_window: Option<CostWindow>,
 }
 
 impl PreparedDecodeBatch {
@@ -453,6 +460,7 @@ impl PreparedDecodeBatch {
             had_terminal_events: false,
             deferred_due_to_oom: false,
             deferred_indices: Vec::new(),
+            cost_window: None,
         }
     }
 
@@ -487,6 +495,10 @@ pub struct SpecController {
     stats: SpecStats,
     /// Kind and host start time of the last decode step (step period telemetry).
     last_step_start: Option<(StepPeriodKind, Instant)>,
+    nano_cost_metrics: bool,
+    nano_cost_policy: NanoCostPolicy,
+    nano_energy: Option<BoardEnergyMeter>,
+    image_work: Option<Arc<AtomicUsize>>,
 }
 
 impl SpecController {
@@ -500,6 +512,10 @@ impl SpecController {
             in_flight_decode: None,
             stats: SpecStats::default(),
             last_step_start: None,
+            nano_cost_metrics: false,
+            nano_cost_policy: NanoCostPolicy::default(),
+            nano_energy: None,
+            image_work: None,
         }
     }
 
@@ -523,6 +539,34 @@ impl SpecController {
     pub fn with_grammar_jump_forward(mut self, enabled: bool) -> Self {
         self.enable_grammar_jump_forward = enabled;
         self
+    }
+
+    pub(crate) fn with_nano_mtp_costs(mut self, enabled: bool, image_work: Arc<AtomicUsize>) -> Self {
+        self.nano_cost_metrics = enabled;
+        self.image_work = Some(image_work);
+        if enabled && self.cfg.nemo_mtp_energy_feedback {
+            self.nano_energy = BoardEnergyMeter::discover();
+            self.stats.nano_mtp_costs.energy_meter_available = self.nano_energy.is_some();
+        }
+        self
+    }
+
+    fn no_image_work(&self) -> bool {
+        self.image_work.as_ref().is_none_or(|work| work.load(Ordering::Acquire) == 0)
+    }
+
+    pub(crate) fn pause_nano_cost_energy(&mut self) {
+        if let Some(meter) = &self.nano_energy {
+            meter.set_active(false);
+            self.nano_cost_policy.reset_energy();
+        }
+    }
+
+    fn reset_nano_cost(&mut self) {
+        if self.cfg.nemo_mtp_cost_feedback {
+            self.nano_cost_policy.reset();
+            self.pause_nano_cost_energy();
+        }
     }
 
     pub fn mode(&self) -> ExecMode {
@@ -880,6 +924,7 @@ impl SpecController {
         }
 
         if decoding_indices.is_empty() {
+            self.reset_nano_cost();
             return Ok(StepDecodeOutcome::default());
         }
 
@@ -891,6 +936,7 @@ impl SpecController {
             self.stats.batch_steps += 1;
         }
         if !self.cfg.enabled || target_batch {
+            self.reset_nano_cost();
             // Even when speculative DFlash2 is off, verified `llguidance` jump-forward still runs
             // through `prepare_spec_group(..., max_draft_per_slot = 0)` if a greedy grammar sequence
             // is present; otherwise run standard autoregressive!
@@ -2082,6 +2128,11 @@ impl SpecController {
             }
         }
 
+        let cost_window = (self.nano_cost_metrics && backend.supports_nano_decode_policy()
+            && !runnable_indices.is_empty()).then(|| CostWindow {
+                started: Instant::now(), width: runnable_indices.len(), choice: None,
+                energy_start: None, vision_epoch: None,
+            });
         Ok(PreparedDecodeBatch {
             runnable_indices,
             inputs,
@@ -2094,6 +2145,7 @@ impl SpecController {
             had_terminal_events,
             deferred_due_to_oom,
             deferred_indices,
+            cost_window,
         })
     }
 
@@ -2103,6 +2155,9 @@ impl SpecController {
         prepared: PreparedDecodeBatch,
         outputs: &[DecodeSeqOutput],
     ) -> Result<StepDecodeOutcome> {
+        let cost_window = prepared.cost_window;
+        let mut commit_us = 0;
+        let mut cost_ok = true;
         let mut outcome = StepDecodeOutcome {
             committed_tokens: 0,
             had_terminal_events: prepared.had_terminal_events,
@@ -2138,6 +2193,7 @@ impl SpecController {
                         mask.as_ref(),
                     )?
                 };
+                let finalize_start = cost_window.as_ref().map(|_| Instant::now());
                 let (ev, finish_reason) = stage_one_token(seq, sampled, false)?;
                 let lat = emit_staged_token(seq, ev);
                 let stopped = if let Some(fr) = finish_reason {
@@ -2147,6 +2203,9 @@ impl SpecController {
                     false
                 };
                 seq.is_first_decode_step = false;
+                if let Some(started) = finalize_start {
+                    commit_us += started.elapsed().as_micros() as u64;
+                }
                 Ok((lat.0, lat.1, stopped))
             })();
             match res {
@@ -2156,10 +2215,18 @@ impl SpecController {
                     outcome.latency_samples.push((ttft, itl));
                 }
                 Err(e) => {
+                    cost_ok = false;
                     seq.emit_error(e.to_string());
                     outcome.had_terminal_events = true;
                 }
             }
+        }
+        if let Some(window) = cost_window && cost_ok && outcome.committed_tokens > 0 {
+            self.stats.nano_mtp_costs.record(Observation {
+                width: window.width, depth: Some(0), committed: outcome.committed_tokens,
+                drafted: 0, accepted: 0, wall_us: window.started.elapsed().as_micros() as u64,
+                commit_us, rollback_us: 0,
+            }, None, None);
         }
         Ok(outcome)
     }
@@ -2242,6 +2309,7 @@ impl SpecController {
         }
 
         if runnable_indices.is_empty() {
+            self.reset_nano_cost();
             return Ok(PreparedDecodeBatch {
                 runnable_indices,
                 inputs: Vec::new(),
@@ -2254,8 +2322,47 @@ impl SpecController {
                 had_terminal_events,
                 deferred_due_to_oom,
                 deferred_indices,
+                cost_window: None,
             });
         }
+
+        // Group cost can only be attributed to one uniform depth on native,
+        // synchronous decode. Grammar and allocator limits keep their previous policy.
+        let width = runnable_indices.len();
+        let cap = max_draft_per_slot.min(3);
+        let measure_cost = self.nano_cost_metrics && backend.supports_nano_decode_policy()
+            && !backend.supports_pipelined_decode() && !matches!(self.mode, ExecMode::MixedBatch { .. });
+        let eligible = self.cfg.nemo_mtp_cost_feedback && measure_cost && cap > 0
+            && width == group.len() && max_total_tokens >= width * (cap + 1)
+            && runnable_indices.iter().all(|&i| {
+                let seq = &active[i];
+                seq.grammar.is_none() && seq.remaining_generation_budget() > cap
+                    && !(self.cfg.adaptive_spec_backoff && seq.spec_backed_off)
+            });
+        let other_work = !self.no_image_work() || active.iter().any(|seq| seq.phase == SequencePhase::Prefilling);
+        let vision_epoch = if eligible && self.nano_energy.is_some() { backend.nano_vision_epoch() } else { None };
+        let energy_possible = eligible && self.nano_energy.is_some() && vision_epoch.is_some() && !other_work;
+        if let Some(meter) = &self.nano_energy {
+            meter.set_active(energy_possible);
+        }
+        let energy_start = if energy_possible { self.nano_energy.as_ref().and_then(BoardEnergyMeter::point) } else { None };
+        if energy_start.is_none() {
+            self.nano_cost_policy.reset_energy();
+        }
+        let choice = if eligible {
+            let group_ids: Vec<_> = runnable_indices.iter().map(|&i| active[i].seq_id).collect();
+            let high_acceptance = runnable_indices.iter().all(|&i| active[i].spec_acceptance_ema >= 0.85);
+            let remaining = runnable_indices.iter().map(|&i| active[i].remaining_generation_budget()).min().unwrap_or(0);
+            Some(self.nano_cost_policy.choose(&group_ids, cap, high_acceptance, other_work, energy_start.is_some(), remaining))
+        } else {
+            self.reset_nano_cost();
+            None
+        };
+        let cost_window = measure_cost.then(|| CostWindow {
+            started: Instant::now(), width, choice,
+            energy_start,
+            vision_epoch,
+        });
 
         // === PASS 2: Compute verified `llguidance` jump-forward proposals OR per-slot DFlash2 widths,
         //             applying adaptive speculative backoff AND hard `max_total_tokens` trimming! ===
@@ -2311,7 +2418,9 @@ impl SpecController {
             }
 
             let cap = max_draft_per_slot.min(rem_extra);
-            desired_k[g_i] = if self.cfg.nemo_adaptive_mtp && backend.supports_nano_decode_policy() {
+            desired_k[g_i] = if let Some(choice) = choice {
+                choice.depth
+            } else if self.cfg.nemo_adaptive_mtp && backend.supports_nano_decode_policy() {
                 seq.nano_feedback.begin(group.len(), seq.spec_acceptance_ema, cap)
             } else {
                 cap
@@ -2553,6 +2662,7 @@ impl SpecController {
             had_terminal_events,
             deferred_due_to_oom,
             deferred_indices,
+            cost_window,
         })
     }
 
@@ -2579,6 +2689,11 @@ impl SpecController {
         let vocab_size = backend.vocab_size();
         let host_snaps = backend.uses_host_rollback_snapshots();
         let batch_device_finalize = !host_snaps && piped_bank_defer.is_some();
+        let cost_window = prepared.cost_window.take();
+        let mut commit_us = 0;
+        let mut rollback_us = 0;
+        let mut confirmed_drafts = 0;
+        let mut cost_ok = true;
 
         let mut outcome = StepDecodeOutcome {
             committed_tokens: 0,
@@ -2658,6 +2773,7 @@ impl SpecController {
                 self.record_spec_telemetry(seq, accepted, k, used_ff, prepared.is_solo_spec);
 
                 // Stage token mutations FIRST (WITHOUT publishing SSE `Token`/`Finished` yet!)
+                let finalize_start = cost_window.as_ref().map(|_| Instant::now());
                 let mut staged_events = Vec::with_capacity(n_committed);
                 let mut terminal_finish: Option<FinishReason> = None;
                 for (c_i, tok_sample) in committed_tokens.into_iter().enumerate() {
@@ -2763,6 +2879,11 @@ impl SpecController {
                     false
                 };
 
+                if let Some(started) = finalize_start {
+                    let elapsed = started.elapsed().as_micros() as u64;
+                    if needs_rollback { rollback_us += elapsed; } else { commit_us += elapsed; }
+                    confirmed_drafts += accepted.min(actually_committed);
+                }
                 Ok((actually_committed, had_finish, latencies))
             })();
 
@@ -2773,6 +2894,7 @@ impl SpecController {
                     outcome.latency_samples.extend(lats);
                 }
                 Err(e) => {
+                    cost_ok = false;
                     seq.emit_error(e.to_string());
                     outcome.had_terminal_events = true;
                 }
@@ -2822,6 +2944,41 @@ impl SpecController {
             }
         }
 
+        if let Some(window) = cost_window {
+            // Do not attribute work from failed or incomplete verification to
+            // a successful depth. Grammar jumps and mixed depths are reported separately.
+            if cost_ok && outcome.committed_tokens > 0 && !batch_device_finalize {
+                let depth = prepared.drafted_per_seq.first().map(Vec::len).filter(|&depth| {
+                    prepared.drafted_per_seq.iter().all(|d| d.len() == depth)
+                        && !prepared.is_grammar_ff.iter().any(|&ff| ff)
+                });
+                let wall_us = window.started.elapsed().as_micros() as u64;
+                let observation = Observation {
+                    width: window.width, depth, committed: outcome.committed_tokens,
+                    drafted: prepared.drafted_per_seq.iter().map(Vec::len).sum(), accepted: confirmed_drafts,
+                    wall_us, commit_us, rollback_us,
+                };
+                let energy = if self.no_image_work() && backend.nano_vision_epoch() == window.vision_epoch {
+                    window.energy_start.and_then(|start| {
+                        self.nano_energy.as_ref().and_then(BoardEnergyMeter::point).and_then(|end| start.delta(end))
+                    })
+                } else { None };
+                let block = window.choice.and_then(|choice| {
+                    if depth == Some(choice.depth) && !outcome.deferred_due_to_oom {
+                        self.nano_cost_policy.observe(choice, observation.committed, wall_us, energy)
+                    } else {
+                        self.nano_cost_policy.reject();
+                        None
+                    }
+                });
+                self.stats.nano_mtp_costs.record(observation, window.choice, block);
+            } else {
+                self.nano_cost_policy.reject();
+            }
+            if !active.iter().any(|seq| seq.phase == SequencePhase::Decoding) {
+                self.reset_nano_cost();
+            }
+        }
         Ok(outcome)
     }
 

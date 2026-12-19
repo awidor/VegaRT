@@ -96,6 +96,24 @@ group B. Group A's sampling and host transfers finish before the shared
 stage 1 metadata and logits are reused. The executor validates the entire
 result set before committing either group.
 
+The optional Nano MTP cost controller learns uniform draft depths for a stable
+decode group. Each observation spans proposal preparation, target verification,
+state commit or rollback, and publication of the actual committed tokens.
+Separate estimates for the four depths use elapsed time divided by the
+number of committed outputs. Changes to group membership or competing work
+start a new comparison. Grammar jumps, capacity limits and the configured
+decoder-count pause retain their existing handling. Short probes keep the
+cost model responsive to changes in acceptance.
+
+Optional energy feedback uses a background board-power sampler on hosts
+with exactly two compatible MI50 sensors. It runs only in eligible decode
+work. At least three samples and 100 ms of matching-depth work are pooled
+before an energy estimate is used. A vision encoding epoch and queued image
+work exclude overlapping encoder power. Prefill overlap, stale measurements
+and heterogeneous windows also exclude energy feedback. A lower-energy depth
+can win when its time cost is within 5% of the fastest observed depth. The
+runtime does not assign shared board energy to individual slots.
+
 Nano target graphs use fixed device pointers. The cache key records the
 stage, verification width (1–4 rows) and one of 13 context buckets from
 256 through 1,048,576 positions, doubling each time. That bounds the cache

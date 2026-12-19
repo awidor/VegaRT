@@ -10,6 +10,7 @@ use crate::backend::*;
 use crate::{PinnedBuf, ffi};
 use device::{Stage, Tower, Transfer};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use vegart_core::sampling::guard_no_nan_inf;
 use vegart_core::{
@@ -377,6 +378,7 @@ impl VisionLane {
 #[derive(Debug)]
 pub struct NemoBackend {
     vision: Mutex<VisionLane>,
+    vision_epoch: AtomicU64,
     slots: u16,
     blocks: u32,
     inner: Mutex<Inner>,
@@ -389,6 +391,7 @@ impl NemoBackend {
         Ok(Self {
             slots: cfg.pipeline.max_active_slots,
             blocks,
+            vision_epoch: AtomicU64::default(),
             vision: Mutex::new(VisionLane {
                 tower, stream: VisionLane::stream(cfg)?,
                 timer: Timer::new(cfg.pipeline.nemo_timings),
@@ -606,6 +609,9 @@ impl NemoBackend {
 impl StageBackend for NemoBackend {
     fn supports_nano_decode_policy(&self) -> bool {
         true
+    }
+    fn nano_vision_epoch(&self) -> Option<u64> {
+        Some(self.vision_epoch.load(Ordering::Acquire))
     }
     fn supports_unmasked_gpu_greedy(&self) -> bool {
         true
@@ -978,6 +984,7 @@ impl StageBackend for NemoBackend {
         let text = self.lock();
         let mut lane = self.vision.lock().expect("vision lock");
         let VisionLane { tower, stream, timer } = &mut *lane;
+        self.vision_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(stream) = stream {
             drop(text);
             timer.measure(stream, Kind::Vision, 0, || {

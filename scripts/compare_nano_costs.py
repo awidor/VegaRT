@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
+import re
 from pathlib import Path
 import threading
 import time
@@ -13,12 +14,12 @@ from unittest.mock import patch
 import verify_and_bench as verify
 
 from compare_nano_defaults import check_server, counters, signature, summarize
-from compare_nano_hardware import concurrent_image
+from compare_nano_hardware import concurrent_image, jpeg
 from compare_nano_inference import graph_trial
 from compare_nano_load import digest, overlap_trial, stream_group, workloads
 from compare_nano_q8 import tools
 from compare_nano_resources import process_usage
-from compare_prefill import body, check_cache, complete, profiles
+from compare_prefill import body, check_cache, complete, profiles, status
 from nano_hardware import probe
 from verify_and_bench import http_json, http_stream_chat
 
@@ -60,7 +61,7 @@ def integral(times, values, start, end):
 
 
 @contextmanager
-def sample(cards):
+def sample(cards, capture_clocks=False):
     files = paths(cards)
     pid, = Path("/proc/thread-self/children").read_text().split()
     proc = Path("/proc") / pid
@@ -73,11 +74,20 @@ def sample(cards):
     stop, ready = threading.Event(), threading.Event()
     result = {}
 
+    def active_clock(path):
+        try:
+            match = re.search(r'(\d+)\s*mhz[^\n]*\*', path.read_text(), re.IGNORECASE)
+            return int(match.group(1)) if match else None
+        except OSError:
+            return None
+
     def loop():
         while True:
             vals = [[int(f.read_text()) if f.exists() else None for f in card] for card in files]
             rss = int((proc / "statm").read_text().split()[1]) * page
-            samples.append((time.monotonic(), vals, rss))
+            clocks = [[active_clock(card[1].parent / name) for name in ('pp_dpm_sclk', 'pp_dpm_mclk')]
+                      for card in files] if capture_clocks else None
+            samples.append((time.monotonic(), vals, rss, clocks))
             ready.set()
             if stop.is_set():
                 return
@@ -98,33 +108,61 @@ def sample(cards):
         finally:
             stop.set()
             future.result()
-        times = [t for t, _, _ in samples]
+        times = [t for t, _, _, _ in samples]
         result.update(
             wall_ms=(end - start) * 1000, cpu_ms=cpu_end - cpu,
             rss_start=rss, rss_end=rss_end,
-            rss_peak_bytes=max(rss, rss_end, *(value for _, _, value in samples)),
+            rss_peak_bytes=max(rss, rss_end, *(value for _, _, value, _ in samples)),
             samples=len(times), read_bytes=io_end['read_bytes'] - io_start['read_bytes'],
             write_bytes=io_end['write_bytes'] - io_start['write_bytes'],
         )
         for i in range(len(files)):
-            powers = [values[i][0] / 1e6 for _, values, _ in samples]
-            busy = [values[i][1] for _, values, _ in samples]
-            vram = [values[i][2] for _, values, _ in samples]
+            powers = [values[i][0] / 1e6 for _, values, _, _ in samples]
+            busy = [values[i][1] for _, values, _, _ in samples]
+            vram = [values[i][2] for _, values, _, _ in samples]
             result[f'card{i}_joules'] = integral(times, powers, start, end)
             busy_area = integral(times, busy, start, end) if all(v is not None for v in busy) else None
             result[f'card{i}_busy_ms'] = busy_area * 10 if busy_area is not None else None
             result[f'card{i}_peak_vram_bytes'] = max(vram) if all(v is not None for v in vram) else None
+        if capture_clocks:
+            turns = []
+            for begin, first, end_turn in result.pop('turn_intervals', []):
+                phases = {}
+                for name, lo, hi in (('prefill', begin, first), ('decode', first, end_turn)):
+                    phase = {}
+                    for i in range(len(files)):
+                        powers = [values[i][0] / 1e6 for _, values, _, _ in samples]
+                        phase[f'card{i}_joules'] = integral(times, powers, lo, hi)
+                        for j, clock in enumerate(('sclk', 'mclk')):
+                            values = [clocks[i][j] for t, _, _, clocks in samples if lo <= t <= hi and clocks[i][j] is not None]
+                            phase[f'card{i}_{clock}_mhz'] = [min(values), sum(values)/len(values), max(values)] if values else None
+                    phases[name] = phase
+                turns.append(phases)
+            result['turn_board_energy_and_clocks'] = turns
     paths(cards)
+
+
+def wait_for_load(url, before, active, generated, pending):
+    deadline = time.monotonic() + 8
+    while True:
+        now = status(url)
+        if (now['active_sequences'] >= active
+                and now['total_tokens_generated'] >= before['total_tokens_generated'] + generated):
+            return
+        if time.monotonic() >= deadline or any(f.done() for f in pending):
+            raise AssertionError(f'could not observe {active} active slots')
+        time.sleep(.005)
 
 
 def workload(url, before, case):
     if case.startswith(('blend-', 'dense-', 'count-')):
-        kind, n = case.split('-')
-        n = int(n)
+        parts = case.split('-')
+        kind, n = parts[0], int(parts[-1])
+        tokens = 384 if len(parts) == 3 and parts[1] == 'long' else 96
         if not 1 <= n <= 8:
             raise ValueError('need one to eight streams')
         sampling = {'blend': 'blend', 'dense': 'greedy', 'count': 'count_seeded'}[kind]
-        reqs = workloads(before['model_id'], n, sampling, 96, 851)
+        reqs = workloads(before['model_id'], n, sampling, tokens, 851)
         if kind == 'dense':
             gate = threading.Barrier(n)
             def submit(i):
@@ -153,7 +191,56 @@ def workload(url, before, case):
         check_cache(url, before, n)
         if any(s['usage']['completion_tokens'] <= 0 for s in replies):
             raise AssertionError('empty completion')
-        return [signature(s) for s in replies], summarize(replies)
+        timing = summarize(replies)
+        longest = []
+        for stream in replies:
+            gaps = stream['chunk_gaps_ms']
+            if gaps:
+                i = max(range(len(gaps)), key=gaps.__getitem__)
+                longest.append(dict(gap_ms=gaps[i], chunk=i+1,
+                                    offset_ms=(stream['chunk_times'][i+1] - stream['t_first'])*1000))
+        timing['longest_stream_gaps'] = longest
+        return [signature(s) for s in replies], timing
+    if case == 'transition':
+        requests = workloads(before['model_id'], 6, 'blend', 256, 861)
+        with ThreadPoolExecutor(6) as pool:
+            first = pool.submit(http_stream_chat, url, requests[0], 60)
+            wait_for_load(url, before, 1, 8, [first])
+            middle = stream_group(pool, url, requests[1:4])
+            wait_for_load(url, before, 4, 12, [first, *middle])
+            last = stream_group(pool, url, requests[4:])
+            wait_for_load(url, before, 6, 12, [first, *middle, *last])
+            replies = [f.result() for f in [first, *middle, *last]]
+        return [signature(r) for r in replies], summarize(replies)
+    if case == 'vision-decode':
+        requests = workloads(before['model_id'], 2, 'blend', 384, 871)
+        with ThreadPoolExecutor(4) as pool:
+            decoding = stream_group(pool, url, requests)
+            wait_for_load(url, before, 2, 16, decoding)
+            image = pool.submit(complete, url, jpeg(before['model_id'], 640, 92))
+            deadline = time.monotonic() + 10
+            while not status(url)['vision']['encoding']:
+                if image.done() or time.monotonic() >= deadline:
+                    raise AssertionError('missing concurrent image encoding')
+                time.sleep(.005)
+            short = http_stream_chat(url, body(before['model_id'], 'What is 4 plus 5? Answer with the number alone.', 6), 30)
+            image_answer, image_usage = image.result()
+            replies = [f.result() for f in decoding]
+        if image_answer[0].strip().lower().rstrip('.') != 'red' or short['content'].strip() != '9':
+            raise AssertionError('incorrect concurrent image or text result')
+        details = summarize(replies)
+        details.update(image_ms=image_usage['ms'], short_ms=short['ttft_ms'])
+        return [signature(r) for r in replies] + [image_answer, signature(short)], details
+    if case == 'warm-decode':
+        req = body(before['model_id'], 'Reference:' + ' green' * 2304 + '\nWrite a detailed fictional expedition report of at least 1000 words.', 384)
+        req.update(temperature=1, top_p=.95, top_k=20, min_p=.005, seed=881)
+        cold = http_stream_chat(url, req, 180)
+        check_cache(url, before, 1)
+        warm = http_stream_chat(url, req, 120)
+        cached = warm['usage']['prompt_tokens_details']['cached_tokens']
+        if signature(cold) != signature(warm) or cached < 2048:
+            raise AssertionError('incorrect warm prefix reuse')
+        return signature(cold), dict(cold=summarize([cold]), warm=summarize([warm]), cached=cached)
     if case.startswith(('prose-', 'code-')):
         kind, words = case.split('-')
         task = ('Write a detailed fictional expedition log of at least 1000 words.' if kind == 'prose'
@@ -172,7 +259,7 @@ def workload(url, before, case):
         return concurrent_image(url, before['model_id'], 640, 1.12)[:2]
     if case == 'tools':
         with patch.dict(verify.AGENT_SAMPLING, {'reasoning_effort':'high'}):
-            return tools(url, before)
+            return tools(url, before, detailed=True)
     if case in ('schema','schema-dense'):
         fields = {k: {'type':'string', 'enum':['red','green','blue','yellow']} for k in 'abcdefgh'}
         req = body(before['model_id'], 'Assign colors a through h in JSON; repeat red, blue, green, yellow twice.', 120)
@@ -216,13 +303,28 @@ def workload(url, before, case):
 def trial(start, advance, cards, profile, case):
     url = start(profile)
     before = check_server(url)
-    with sample(cards) as costs:
+    with sample(cards, capture_clocks=case == 'tools') as costs:
         answer, details = workload(url, before, case)
-        after = check_cache(url, before, after_count(case))
+        if case == 'tools':
+            costs['turn_intervals'] = [turn.pop('interval') for turn in details['turns']]
+            # The output counters have settled at each turn boundary. Do not
+            # charge unrelated asynchronous private-L3 persistence to decode.
+            after = status(url)
+            if after['total_requests_submitted'] - before['total_requests_submitted'] != 2:
+                raise AssertionError('unexpected tool request count')
+            l3 = after['cache']['l3_nvme']
+            if any(l3.get(k) for k in ('async_write_failures', 'async_read_failures', 'corrupt_quarantined', 'write_backoff')):
+                raise AssertionError('private L3 error')
+            details['l3_pending_at_response'] = {k:l3.get(k, 0) for k in ('async_reads_inflight', 'async_writes_pending', 'reserved_write_bytes')}
+        else:
+            after = check_cache(url, before, after_count(case))
     counts = counters(before, after)
     for i, stage in enumerate(after['backend']['nemo_timings']):
         if stage['pending'] or stage['skipped']:
-            raise AssertionError('incomplete GPU timing')
+            if case != 'tools':
+                raise AssertionError('incomplete GPU timing')
+            counts[f's{i}_timing_pending'] = stage['pending']
+            counts[f's{i}_timing_skipped'] = stage['skipped']
         for k in ('host_wait_us', 'link_bytes'):
             counts[f's{i}_{k}'] = stage[k] - before['backend']['nemo_timings'][i][k]
     for k in ('nemo_greedy_rows', 'nemo_greedy_batches', 'nemo_grammar_h2d_bytes',
@@ -238,14 +340,22 @@ def trial(start, advance, cards, profile, case):
         counts[k] = after['spec'][k] - before['spec'][k]
     counts['generated'] = after['total_tokens_generated'] - before['total_tokens_generated']
     counts['published_bytes'] = after['cache']['l3_nvme']['published_bytes']
+    if case == 'transition' and profile['target_only_at'] == 4 and not counts['nano_target_only_steps']:
+        raise AssertionError('missing target-only pause during load transition')
+    if costs['card0_joules'] is not None and costs['card1_joules'] is not None and counts['generated']:
+        counts['board_joules_per_generated_token'] = (costs['card0_joules'] + costs['card1_joules']) / counts['generated']
+    if 'nano_mtp_costs' in after['spec']:
+        counts['mtp_costs'] = after['spec']['nano_mtp_costs']
+        if profile.get('energy_mtp') and not counts['mtp_costs']['energy_meter_available']:
+            raise AssertionError('dual-MI50 energy meter unavailable on this trial host')
     advance()
     return digest(answer), dict(details=details, **counts, **costs)
 
 
 def after_count(case):
     if case.startswith(('blend-','dense-','count-')):
-        return int(case.split('-')[1])
-    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2}.get(case, 1)
+        return int(case.split('-')[-1])
+    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2}.get(case, 1)
 
 
 def arms(suite):
@@ -253,6 +363,16 @@ def arms(suite):
         return [('baseline', {})]
     if suite == 'mtp':
         return [('adaptive', {}), ('cap1', {'cap':1}), ('cap2', {'cap':2}), ('target', {'mtp':0})]
+    if suite == 'cost_mtp':
+        return [('legacy', {'cost_mtp':False, 'energy_mtp':False}),
+                ('time', {'cost_mtp':True, 'energy_mtp':False}),
+                ('energy', {'cost_mtp':True, 'energy_mtp':True})]
+    if suite == 'cost_tools':
+        return arms('cost_mtp') + [('target', {'mtp':0})]
+    if suite == 'cost_load':
+        return [('pause4', {'cost_mtp':False, 'energy_mtp':False}),
+                ('time_no_pause', {'cost_mtp':True, 'energy_mtp':False, 'target_only_at':0}),
+                ('energy_no_pause', {'cost_mtp':True, 'energy_mtp':True, 'target_only_at':0})]
     if suite == 'load_mtp':
         return [('pause4',{}), ('pause3',{'target_only_at':3}), ('pause5',{'target_only_at':5}), ('never',{'target_only_at':0})]
     if suite == 'sampling':
@@ -271,11 +391,14 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp'),required=True)
+    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')
     cli.add_argument('--reverse', action='store_true')
+    cli.add_argument('--only-arm', nargs='+', help='restrict a suite to named arms')
+    cli.add_argument('--tool-control', action='append', nargs=3, metavar=('LABEL','BINARY','CONFIG'),
+                     help='additional prior build and profile in a single tool comparison')
     cli.add_argument('--reference', type=Path, help='JSONL from a known-good engine run')
     args = cli.parse_args()
     if args.rounds < 1:
@@ -287,12 +410,27 @@ def main():
             row = json.loads(line)
             if not row['parity'] or expected.setdefault(row['case'], row['digest']) != row['digest']:
                 raise AssertionError('inconsistent reference digests')
+    if args.tool_control:
+        if args.suite != 'cost_tools' or args.cases != ['tools'] or args.rounds != 1:
+            cli.error('tool controls require one cost_tools comparison')
+        for name, binary, config in args.tool_control:
+            with profiles(Path(binary), Path(config)) as (start, _, advance):
+                output, data = trial(start, advance, cards, PROFILE, 'tools')
+                parity = expected.setdefault('tools', output) == output
+                print(json.dumps(dict(case='tools', arm=name, label=args.label, iteration=0,
+                                      parity=parity, digest=output, **data)), flush=True)
+                if not parity:
+                    raise AssertionError('tool control changed output')
     with profiles(args.binary,args.config) as (start,_,advance):
         for case in args.cases:
             if args.reference and case not in expected:
                 raise AssertionError(f'missing reference case {case}')
             for iteration in range(args.rounds):
                 options = arms(args.suite)
+                if args.only_arm:
+                    options = [arm for arm in options if arm[0] in args.only_arm]
+                    if len(options) != len(set(args.only_arm)):
+                        cli.error('unknown suite arm')
                 if bool(iteration % 2) != args.reverse:
                     options.reverse()
                 for name, flags in options:

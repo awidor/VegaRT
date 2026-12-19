@@ -252,6 +252,305 @@ power is sampled about every 50 ms, too coarse to assign reliably to an
 individual decode window. Use paired workload energy to select thresholds
 and to quantify exploration overhead before considering a new policy.
 
+### Commit-inclusive MTP depth and board-energy feedback
+
+Reference `91bfc3b`, native Nano with eight slots, 1,048,576 positions,
+64 GiB private L3, active cache restore recheck, mode 3 verification,
+64-row buffered handoff and a pause at four decoders. No kernel changes.
+The candidate contains the previous policy, a group cost policy and an
+optional energy-aware policy. All use the same binary and timing counters.
+Both MI50 boards were limited to 180 W with fixed high DPM during the
+paired tests. Each profile began with cold prefix caches. The order was
+legacy, time, energy, then reversed. The external meter sampled board
+power about every 50 ms, including prefill and the local HTTP round trip.
+It excludes the host's energy. Short and long cases generate up to 96
+and 384 tokens per stream. Output digests, including token counts, are
+compared at the same seeds and sampling settings.
+
+The legacy feedback ends before state rollback. The candidate measures
+from proposal preparation through successful commit or rollback and event
+publication, using actual confirmed tokens as the denominator. The
+observed decode group holds a uniform requested depth; a changed group,
+capacity constraint, grammar or competing workload restarts or bypasses
+the cost comparison. This allows group energy to be measured without
+assigning shared board power to individual requests. Time estimates use
+separate exponentially weighted elapsed time and committed counts for
+legal depths. The energy variant reads the two board sensors in a
+background worker, pooled only over matching depth windows with at least
+three new samples and 100 ms of measured decode work. Encoder overlap,
+queued image work, prefill and stale samples discard the energy block.
+For depths within 5% of the fastest observed cost, an estimated 5% energy
+saving can select the alternative. Extended energy probes are limited to
+these close time comparisons and at most one attempt per depth and group.
+
+| Workload | Legacy ms / J | Time ms / J | Energy ms / J |
+| --- | ---: | ---: | ---: |
+| Blend 1, 96 | 1,285 / 266 | 1,305 / 277 | 1,270 / 272 |
+| Blend 2, 96 each | 1,831 / 401 | 1,765 / 384 | 1,836 / 391 |
+| Blend 3, 96 each | 2,553 / 576 | 2,275 / 504 | 2,292 / 505 |
+| Count 1, 96 | 792 / 179 | 793 / 184 | 800 / 188 |
+| Count 2, 96 each | 1,218 / 270 | 1,246 / 278 | 1,267 / 281 |
+| Count 3, 96 each | 1,586 / 392 | 1,634 / 398 | 1,683 / 406 |
+| Blend 1, 384 | 4,858 / 1,015 | 4,771 / 1,026 | 4,862 / 1,054 |
+| Blend 2, 384 each | 7,434 / 1,674 | 6,262 / 1,399 | 6,323 / 1,422 |
+| Blend 3, 384 each | 9,693 / 2,221 | 7,931 / 1,757 | 7,927 / 1,774 |
+| Count 1, 384 | 2,784 / 628 | 2,834 / 653 | 2,837 / 643 |
+| Count 2, 384 each | 4,278 / 999 | 4,354 / 1,012 | 4,413 / 1,014 |
+| Count 3, 384 each | 5,569 / 1,427 | 5,600 / 1,463 | 5,695 / 1,443 |
+
+Means of two trials per arm. All 72 output digests matched. For three long
+blended streams the time policy saved 18.2% wall time, 11.3% process CPU
+and 20.9% board energy. The individual elapsed times were 9,624/9,762 ms
+against 7,946/7,916 ms and board energy 2,205/2,236 J against 1,754/1,760 J.
+For two long blended streams the savings were 15.8%, 14.2% and 16.4%.
+For one long stream the time policy modestly reduced wall and CPU time
+but did not reduce board energy. The high-acceptance count workloads
+still favoured the legacy mode, with time-policy duration around 0–3%
+higher at the tested sizes. Its probes spend additional target-only or
+narrow windows before returning to depth three.
+
+For three long blended streams, the group wall cost was 8,181 / 6,621
+microseconds per confirmed output (legacy / time). Actual successful
+finalization cost was 4.3 / 6.6 microseconds for commit and 44.7 / 16.1
+microseconds for rollback. Across two runs accepted proposals fell from
+827/1,566 to 294/558, with 403 / 158 rollbacks. The saving comes mainly
+from reduced draft and verification work, not from making a rollback
+itself faster. For three long predictable streams the corresponding
+wall cost was 4,527 / 4,573 microseconds, commit 2.0 / 2.2 and rollback
+3.3 / 2.7. Depth three retained most confirmed tokens.
+
+The energy arm actually selected a slower, lower estimated energy depth
+for 12, 40 and 76 group windows in the long blended cases at widths one,
+two and three. It used 72, 24 and 24 extended energy-probe windows and
+measured respectively 486, 1,058 and 1,518 confirmed tokens in stable
+energy blocks. The corresponding internal energy estimates were 2,627,
+1,728 and 1,446 J per 1,000 confirmed decode tokens. Whole-workload energy
+was 2,744, 1,852 and 1,540 J per 1,000 generated tokens, including prefill.
+The estimates have different denominators. Compared with time-only,
+energy feedback used 2.7%, 1.7% and 1.0% more mean board energy in these
+three cases. There is no reproducible additional board-energy saving
+from the extra online meter and probes in these trials.
+
+The fixed-depth-reference suite from the same binary repeated prior
+results. Two runs per arm for 96 tokens per stream, all 32 digests matched.
+Cells give wall ms / board J. `Cap` limits the legacy adaptive window.
+
+| Workload | Legacy | Cap 1 | Cap 2 | Target |
+| --- | ---: | ---: | ---: | ---: |
+| Blend 1 | 1,268 / 266 | 1,152 / 242 | 1,247 / 264 | 1,271 / 265 |
+| Blend 3 | 2,548 / 577 | 2,221 / 483 | 2,376 / 538 | 1,996 / 425 |
+| Count 1 | 777 / 181 | 948 / 214 | 821 / 189 | 1,282 / 278 |
+| Count 3 | 1,595 / 403 | 1,818 / 453 | 1,762 / 436 | 2,054 / 440 |
+
+The high-load experiment removed the decoder-count pause only for the two
+new policies. It starts with a shallow probe at widths of at least four.
+At 96 output tokens per stream, all 24 paired tests matched.
+
+| Workload | Active pause at 4 ms / J | Time without pause ms / J | Energy without pause ms / J |
+| --- | ---: | ---: | ---: |
+| Blend 4 | 2,388 / 522 | 2,577 / 602 | 2,570 / 602 |
+| Blend 8 | 3,954 / 916 | 4,220 / 982 | 4,193 / 1,001 |
+| Count 4 | 2,472 / 550 | 2,026 / 521 | 2,044 / 491 |
+| Count 8 | 4,147 / 957 | 3,500 / 841 | 3,564 / 869 |
+
+The no-pause cost policy limits the regression on mixed text compared with
+unrestricted legacy drafting, but still raises response time and board
+energy. Four and eight predictable streams can benefit from wider drafts.
+The general pause at four is retained. The energy feedback remains
+optional and both new controls default to off.
+
+#### Load transitions, prefill, vision and long responses
+
+The complete load and transition suites retain the same synthetic work in
+all arms. Means of two trials per arm, total ms / board J. The separate
+long-load comparison uses the same legacy pause-four baseline as the
+short-load comparison.
+
+| Workload | Active pause at 4 | Time without pause | Energy without pause |
+| --- | ---: | ---: | ---: |
+| Blend 4, long | 9,251 / 2,105 | 8,725 / 2,008 | 8,793 / 2,027 |
+| Blend 8, long | 12,849 / 3,004 | 13,475 / 3,242 | 13,406 / 3,215 |
+| Count 4, long | 8,749 / 1,953 | 6,795 / 1,789 | 6,814 / 1,788 |
+| Count 8, long | 14,228 / 3,373 | 11,476 / 2,893 | 11,472 / 2,948 |
+
+All 24 digests matched. For the long blended group of four, the phase
+with at least four actual decoders took 5,429 versus 5,704/5,666 us
+per committed token. Its improved total duration comes from the time
+policy below four as requests finish. It does not justify removing the
+pause for general loads. For eight long counting streams the actual
+high-load cost fell from 4,343 to 3,437/3,443 us per confirmed token.
+The predictable group benefits from allowing proposals. General blended
+streams incur extra time and energy.
+
+| Workload | Legacy ms / J | Time ms / J | Energy ms / J |
+| --- | ---: | ---: | ---: |
+| Three decoders with long prefill, short arrival and warm replay | 6,996 / 1,785 | 6,704 / 1,668 | 6,693 / 1,667 |
+| Staggered six-stream transition, pause at four | 8,329 / 1,928 | 8,287 / 1,911 | 8,328 / 1,900 |
+| Two long decoders, image encoding and short question | 8,462 / 1,938 | 7,529 / 1,744 | 7,840 / 1,783 |
+| Long cold and warm decode | 13,570 / 3,160 | 13,386 / 3,124 | 13,504 / 3,160 |
+| Four-stream greedy/top-five control at the pause | 3,232 / 554 | 3,392 / 558 | 3,425 / 572 |
+| Schema and top-five neighbour | 1,487 / 255 | 1,532 / 228 | 1,542 / 246 |
+
+All 36 outputs matched. The first mixed case reduced short-question TTFT
+from 359/364 to 307/301 ms with time feedback. Its KV/GDN/L3 volumes were
+14.93/241.50/75.33 MiB in every arm. Concurrent vision reduced total time
+11.0% and energy 10.0% in the time arm, with the same 2.36/211.31/32.56 MiB
+volumes and 32,003/30,797 MiB peak VRAM on the two devices. The energy
+meter excludes encoder overlap, although the external whole-workload
+energy includes it. The transition case confirmed the existing
+four-decoder pause. Transfers and reservations remain unchanged.
+
+For three long blended streams, aggregate output throughput improved from
+118.9 to 145.3 tokens/s. Sampled GPU busy time dropped from 4,398/5,035 to
+3,327/4,266 ms, and stage target/draft events from 3,618/5,498 to
+3,332/4,047 ms. Peak VRAM stayed near 30,595/30,797 MiB and GDN download
+181.12 MiB. The longest first-token wait of those streams was 206/207 ms
+against 240/249 ms with time feedback. The maximum inter-event gap was
+60/59 versus 125/127 ms. Throughput and energy improve, with a tail-latency
+trade-off. For two long blended streams the same time arm reduced worst
+TTFT and maximum gap to about 147 and 44 ms in both runs. The dense
+four-stream control had zero drafts and zero new policy windows. Its
+first-pair timing variations therefore cannot be attributed to choosing
+a different MTP depth.
+
+#### First-turn tool decode and workload-dependent timing
+
+A prior two-pair tool comparison of `8ecb4d0` and `91bfc3b` with DPM
+`auto` produced the same tool outputs but first-turn decode fell from
+77.98/72.78 to 67.28/67.82 tokens/s. The second turn was similar at
+83.46/85.57 versus 83.98/83.58. The first-turn prefill took about 23.7 s
+in all four runs. Total accepted/proposed counts for both turns were
+173/250 and 158/229 on the earlier build, 153/225 and 158/231 on the
+later build, with 200/215 and 220/215 decode sweeps. This indicates
+variation in verification work but the prior samples do not locate the
+individual depth decisions or the actual core clocks by turn.
+
+One controlled six-arm comparison used the same two synthetic turns,
+fixed high DPM with the 180 W cap per board, thinking high, temperature 1,
+top-p 0.95 and top-k 20. Both reference binaries use their respective
+serving profiles. The first turn has 17,657 input and 84 output tokens,
+the second 19,018 input and 290 output tokens, with 17,656 cached tokens.
+The shared-prefix hint has no role in this tool request. All six arms
+produced identical content, reasoning, tool names and arguments, finish
+reasons and token counts. The external meter integrates prefill and
+decode separately using the recorded stream timestamps. Each cell below
+is turn 1 / turn 2.
+
+| Arm | Decode tok/s | Accepted / drafted (turn 1, 2) | Decode sweeps | Decode board J |
+| --- | ---: | --- | ---: | ---: |
+| `8ecb4d0` | 90.63 / 88.84 | 40/61, 121/178 | 44 / 168 | 200.3 / 712.8 |
+| `91bfc3b` | 89.81 / 90.53 | 40/61, 126/180 | 44 / 163 | 192.7 / 711.5 |
+| Candidate, legacy policy | 87.86 / 90.52 | 36/56, 126/180 | 48 / 163 | 203.1 / 694.6 |
+| Candidate, time feedback | 84.40 / 90.04 | 34/61, 118/165 | 49 / 171 | 215.5 / 712.2 |
+| Candidate, energy feedback | 87.16 / 93.15 | 37/63, 128/170 | 46 / 161 | 211.2 / 681.2 |
+| Candidate, target only | 74.26 / 73.42 | 0/0, 0/0 | 83 / 289 | 231.0 / 808.6 |
+
+At fixed high DPM the reference first turns used the same 44 sweeps and
+114.2 ms of draft events. Stage 0/1 target event times were 368.1/412.9
+and 369.5/415.1 ms. The previous first-turn discrepancy did not recur.
+The sampled core-frequency means during first decode were 1,325/1,418
+MHz versus 1,236/1,405 MHz, within the observed 925–1,725 MHz range on
+both cards despite the identical forced-performance setting. Memory
+clock readings were 1,000 MHz. No clock limits were raised. These samples
+are not cycle counts. The prior DPM records lack comparable per-turn
+frequency samples, so they cannot establish a clock-only cause.
+
+The timing-instrumented legacy arm of the same source used four additional
+first-turn sweeps and four fewer accepted proposals. The time policy
+selected depth one for 62 of 83 confirmed decode tokens in the first
+turn, and depth three for ten. Its actual group wall, commit and rollback
+costs were 994, 0.56 and 4.30 ms compared with 956, 0.57 and 3.10 ms for
+legacy. In the second turn the time policy had 3,213, 2.27 and 9.77 ms,
+versus 3,196, 1.85 and 9.34 ms. The energy policy had 963/3,105 ms
+of group wall cost in the two turns. These end-to-end costs show that
+variation in proposals and target verification dominates the small
+absolute rollback-time difference on this fixture. Direct target-only
+decoding remains slower and uses more decode energy on both turns.
+
+The code changes between the two deployed revisions concern checkpoint
+selection and request metadata, with no change to the MTP controller or
+kernels. The fixed-clock comparison therefore supports timing and
+adaptive-depth sensitivity as a contributing mechanism. It does not
+establish a cause for each earlier `auto` run. The new feedback has no
+reproducible first-turn benefit in this single six-arm case. The
+first tool diagnostic attempts encountered wait-idle timeouts while
+private L3 writes remained pending. The completed comparison records
+turn counters after publication and ends the measured interval before
+later persistence. It uses the normal private-profile shutdown path.
+
+#### Long-context and measurement-overhead controls
+
+With 4,096 context words and 384 output tokens, two repeats per arm
+produced identical digests for both seeded prose and code. Means of two
+trials, wall ms / board J.
+
+| Workload | Legacy | Time | Energy |
+| --- | ---: | ---: | ---: |
+| Prose | 10,564 / 2,791 | 10,656 / 2,800 | 10,659 / 2,807 |
+| Code | 10,573 / 2,816 | 10,404 / 2,777 | 10,491 / 2,784 |
+
+The long-context prose fixture did not improve with either rule. Code
+showed a small time and energy reduction in both new arms.
+
+A separate original/instrumented/instrumented/original control on the
+same 384-token single-stream tasks kept the legacy policy in both arms.
+For blended prose the original wall times were 4,789/4,819 ms and the
+instrumented times 4,787/4,852 ms. CPU time averaged 5,145 / 5,185 ms
+and board energy 1,014 / 1,025 J. For the counting stream the wall times
+were 2,767/2,760 and 2,769/2,781 ms, CPU time 2,525 / 2,545 ms and board
+energy 627 / 629 J. All eight digests matched. The extra cost counters
+are close to neutral in these two cases. The energy policy's online
+meter and longer probes are included in its full-workload measurements.
+
+A final targeted repetition added two more trials per arm for the long
+three-stream blend and the dense and grammar controls. Means, wall
+ms / board J.
+
+| Workload | Legacy | Time | Energy |
+| --- | ---: | ---: | ---: |
+| Blend 3, 384 | 9,615 / 2,218 | 7,894 / 1,758 | 7,800 / 1,723 |
+| Dense 4, paused | 3,381 / 569 | 3,408 / 576 | 3,493 / 572 |
+| Schema and dense | 1,578 / 277 | 1,472 / 260 | 1,507 / 248 |
+
+All 18 additional digests matched. For three long blends the two new
+policies reproduced the throughput and energy gains. The longer
+stream gaps in both time runs and both energy runs appeared immediately
+after the first content event (approximately 124–132 ms). Steady
+streaming gaps were about 59–63 ms. One of the legacy repetitions also
+had a 187 ms first gap. The early-period variability and predictable
+stream probe costs remain candidates for improvement. At four dense
+streams all six repeated runs had zero drafts and zero policy windows.
+The smaller mixed-rule timing differences in those controls lie within
+substantial scheduling variation. Across all four long-blend triple
+trials energy feedback used about 0.5% less mean board energy than the
+time policy, with individual paired differences in opposite directions.
+No consistent additional energy advantage is established.
+
+Clippy with and without HIP, 266 Rust workspace/profile tests, 42 Python
+tests, all 13 GPU kernel tests and the zero-spill audit of 876 gfx906
+kernels passed. Both cost-policy variants passed the five live paths
+with zero long-cache logprob difference and both native decision APIs,
+including four-seed positive-temperature checks. The 22 native-default
+reference cases matched the 44 candidate cases by digest, covering
+radix, RAM, NVMe, forks, structured and batched output and images. All
+232 completed performance comparisons, including the final six-arm tool
+diagnostic and the targeted repeats, matched the reference output of
+their workload.
+
+Keep both new settings opt-in with the legacy policy as the default. The
+time policy is promising for sustained low-acceptance and mixed text,
+including concurrent vision. Global activation needs to account for the
+early output gap, small loss on some predictable requests and no first
+turn tool speedup. Energy feedback has demonstrated real pooled energy
+estimates and selected lower estimates on some windows, without a
+consistent additional whole-workload saving over the time-only rule.
+Keep the four-decoder pause. A next policy experiment should retain
+short direct and wide probes, reduce unnecessary periodic probes while
+high acceptance and the maximum-depth advantage persist, and avoid
+large changes in depth during the first output events. Validate this
+against the same predictable, mixed and two-turn tool cases before
+choosing a new default.
+
 ## Verification across two stages
 
 Mode 1 combines verification. Mode 2 overlaps two groups on separate

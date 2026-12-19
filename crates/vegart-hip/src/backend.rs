@@ -959,6 +959,12 @@ pub trait StageBackend: Send + Sync {
         false
     }
 
+    /// Changes at the start of each native vision encoding, so decode energy
+    /// measurements can discard overlapping encoder work.
+    fn nano_vision_epoch(&self) -> Option<u64> {
+        None
+    }
+
     /// Largest token total of a sweep holding more than one sequence for which every sequence
     /// still gets the logits it gets when executed alone. `None`: numerics never depend on sweep
     /// size. Backends whose kernels switch math paths by sweep size return the bound.

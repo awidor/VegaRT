@@ -288,8 +288,14 @@ impl<B: StageBackend> StageExecutor<B> {
             .filter(|l| l.max_member_tokens >= l.min_member_tokens && l.max_batch_tokens >= l.max_member_tokens);
         let prefill =
             CoalescedPrefillPlanner::with_dense(cfg.scheduler.clone(), shared_sweep_cap, dense);
+        let image_work = Arc::default();
         let spec = SpecController::new(cfg.speculative.clone())
-            .with_grammar_jump_forward(cfg.scheduler.enable_grammar_jump_forward);
+            .with_grammar_jump_forward(cfg.scheduler.enable_grammar_jump_forward)
+            .with_nano_mtp_costs(
+                backend.supports_nano_decode_policy()
+                    && (cfg.pipeline.nemo_timings || cfg.speculative.nemo_mtp_cost_feedback),
+                Arc::clone(&image_work),
+            );
         let vision = ElasticVisionController::new(
             cfg.pipeline.elastic_vision,
             cfg.pipeline.vision_idle_unload_secs,
@@ -315,7 +321,7 @@ impl<B: StageBackend> StageExecutor<B> {
             prefill,
             spec,
             vision,
-            image_work: Arc::default(),
+            image_work,
             dpm,
             effective_mixed_budget,
             ttft_histogram: LatencyHistogram::default(),
@@ -622,6 +628,9 @@ impl<B: StageBackend> StageExecutor<B> {
             .iter()
             .any(|s| s.phase == SequencePhase::Decoding && s.remaining_generation_budget() > 0);
         self.set_busy(has_decoding, has_prefilling);
+        if !has_decoding || has_prefilling || self.image_work.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            self.spec.pause_nano_cost_energy();
+        }
 
         let max_batch = self.cfg.scheduler.max_batch_tokens;
 

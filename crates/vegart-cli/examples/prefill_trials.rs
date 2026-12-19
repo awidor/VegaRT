@@ -68,6 +68,8 @@ struct Profile {
     gpu_grammar: Option<bool>,
     target_only_at: Option<usize>,
     adaptive_mtp: Option<bool>,
+    cost_mtp: Option<bool>,
+    energy_mtp: Option<bool>,
     batch_mode: Option<u8>,
     quads: Option<bool>,
     tiled_vision: Option<bool>,
@@ -210,6 +212,12 @@ impl Profile {
         if let Some(enabled) = self.adaptive_mtp {
             cfg.speculative.nemo_adaptive_mtp = enabled;
         }
+        if let Some(enabled) = self.cost_mtp {
+            cfg.speculative.nemo_mtp_cost_feedback = enabled;
+        }
+        if let Some(enabled) = self.energy_mtp {
+            cfg.speculative.nemo_mtp_energy_feedback = enabled;
+        }
         if let Some(enabled) = self.gpu_sampling {
             cfg.speculative.nemo_gpu_sampling = enabled;
         }
@@ -234,6 +242,8 @@ impl Profile {
             cfg.speculative.nemo_target_only_at = 0;
             cfg.speculative.adaptive_spec_backoff = false;
             cfg.speculative.nemo_adaptive_mtp = false;
+            cfg.speculative.nemo_mtp_cost_feedback = false;
+            cfg.speculative.nemo_mtp_energy_feedback = false;
             cfg.scheduler.enable_grammar_jump_forward = false;
             if k > 0 {
                 cfg.speculative.min_draft_tokens = k;
@@ -391,6 +401,8 @@ mod tests {
             gpu_grammar: None,
             target_only_at: None,
             adaptive_mtp: None,
+            cost_mtp: None,
+            energy_mtp: None,
             batch_mode: None,
             quads: None,
             tiled_vision: None,
@@ -402,6 +414,17 @@ mod tests {
             link_min_rows: None,
             gpu_sampling: None,
         }
+    }
+
+    #[test]
+    fn cost_feedback_profiles_keep_the_load_cutoff() {
+        let cfg = RuntimeConfig::from_toml_str("[model]\nnemo_path = 'nemo.pack'\n[speculative]\nnemo_adaptive_mtp = true\nnemo_target_only_at = 4\n").unwrap();
+        let profile = Profile { cost_mtp: Some(true), energy_mtp: Some(true), ..profile() };
+        let tuned = profile.apply(&cfg).unwrap();
+        assert!(tuned.speculative.nemo_mtp_cost_feedback && tuned.speculative.nemo_mtp_energy_feedback);
+        assert_eq!(tuned.speculative.nemo_target_only_at, 4);
+        let fixed = Profile { mtp: Some(0), ..profile }.apply(&cfg).unwrap();
+        assert!(!fixed.speculative.nemo_mtp_cost_feedback && !fixed.speculative.nemo_mtp_energy_feedback);
     }
 
     #[test]

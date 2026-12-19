@@ -333,14 +333,16 @@ using the trial binary described above.
 
 ### Optional native Nano optimizations
 
-All six controls below default to off (or zero). Enable them independently
+The controls below default to off (or zero). Enable the required controls
 in the corresponding TOML sections. The GPU path remains limited to native
 Nano. The model pack, context geometry and public sampling defaults are
 unchanged.
 
 | Section | Key | Effect |
 | --- | --- | --- |
-| `speculative` | `nemo_adaptive_mtp` | Measure direct and speculative wall time per committed token within each request and decode group size. Select zero to three drafts using these measurements and acceptance history. Periodically probe for recovery. |
+| `speculative` | `nemo_adaptive_mtp` | Legacy per-request verification-time and acceptance feedback by decode group size. Select zero to three drafts and periodically probe for recovery. |
+| `speculative` | `nemo_mtp_cost_feedback` | Experimental native adaptive MTP policy that measures complete group cost per actual committed token by draft depth, including rollback and publication. Requires `nemo_adaptive_mtp`. |
+| `speculative` | `nemo_mtp_energy_feedback` | Also use pooled, sampled dual-MI50 board energy to choose lower-energy depths within 5% of the fastest observed cost. Requires cost feedback. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
 | `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight rows per block with 16 lanes per row. Each result scatters to the original rank. |
@@ -704,6 +706,33 @@ python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
 
 Use `--reference` with the JSONL from a known-good build for exact output
 digest comparison and `--reverse` to reverse the first profile order.
+
+For adaptive MTP cost feedback, `--suite cost_mtp` compares legacy, time
+and energy policies with the same four-decoder pause. `--suite cost_load`
+compares the active pause against experimental no-pause cost feedback.
+Both policies use actual committed output tokens. The cost telemetry
+in `spec.nano_mtp_costs.by_width` records wall time, commit and rollback
+costs, actual draft depth and pooled energy samples. It is also available
+in the legacy path with Nano timings enabled. `--only-arm` selects
+individual alternatives.
+
+```bash
+python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --probe kernels/build/bench_nemo_hardware \
+  --suite cost_mtp --cases blend-long-1 blend-long-2 blend-long-3 count-long-3 mixed transition \
+  --rounds 2
+```
+
+The `cost_tools` suite is a single explicit thinking-high comparison of
+legacy, time, energy and target-only paths. `--tool-control LABEL BINARY CONFIG`
+adds an independent prior build and profile to that comparison. Per-turn
+decode, draft and finalization counters, board energy and GPU clock
+samples are recorded separately for prefill and decode. The board
+power meter integrates readings over approximately 50 ms intervals. It
+requires two compatible MI50 sensors and discards stale readings and
+encoder overlap. Time feedback continues if energy samples cannot be
+attributed to one stable decode group.
 
 Use `python3 scripts/verify_thinking_schema.py http://127.0.0.1:8080`
 to check strict schema output on a separate local test server.

@@ -44,13 +44,44 @@ def stream_stats(stream):
                 longest_chunk_gap_ms=max(stream["chunk_gaps_ms"], default=None) if timed else None)
 
 
-def tools(url, before):
+def tools(url, before, detailed=False):
     responses, turns = [], []
     original = verify.http_stream_chat
 
     def capture(*args, **kwargs):
+        initial = status(url) if detailed else None
         result = original(*args, **kwargs)
-        turns.append(stream_stats(result))
+        turn = stream_stats(result)
+        if detailed:
+            # Wait for the actor to publish the final decode counter. L3
+            # persistence may still be active and must not delay the next turn.
+            expected = initial['total_tokens_generated'] + turn['output']
+            deadline = time.monotonic() + 3
+            finished = status(url)
+            while finished['total_tokens_generated'] < expected and time.monotonic() < deadline:
+                time.sleep(.005)
+                finished = status(url)
+            if finished['total_tokens_generated'] != expected:
+                raise AssertionError('turn token counters did not settle')
+            turn['counters'] = counters(initial, finished)
+            for k in ('rollbacks', 'backoff_skips', 'mode_transitions'):
+                turn['counters'][k] = finished['spec'][k] - initial['spec'][k]
+            for k in ('draft_passes', 'cold_tap_drafts', 'warm_tap_drafts'):
+                turn['counters'][k] = finished['backend'][k] - initial['backend'][k]
+            def delta(after, before):
+                if isinstance(after, dict):
+                    return {k: delta(v, before.get(k, {} if isinstance(v, dict) else 0))
+                            for k, v in after.items()}
+                if isinstance(after, list):
+                    return [delta(v, before[i] if isinstance(before, list) and i < len(before) else {})
+                            for i, v in enumerate(after)]
+                if isinstance(after, bool):
+                    return after
+                return after - before if isinstance(after, (int, float)) else after
+            if 'nano_mtp_costs' in finished['spec']:
+                turn['mtp_costs'] = delta(finished['spec']['nano_mtp_costs'], initial['spec']['nano_mtp_costs'])
+            turn['interval'] = [result['t_start'], result['t_first'], result['t_start'] + result['total_ms']/1000]
+        turns.append(turn)
         responses.append((result["content"], result["reasoning"], result["finish_reason"],
                           [call["function"] for call in result["tool_calls"]],
                           turns[-1]["output"], turns[-1]["prompt"], turns[-1]["cached"]))

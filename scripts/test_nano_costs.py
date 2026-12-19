@@ -16,6 +16,10 @@ class NanoCostTrials(unittest.TestCase):
         self.assertEqual(after_count('schema-dense'), 2)
         self.assertEqual(after_count('dense-8'), 8)
         self.assertEqual(after_count('code-16384'), 1)
+        self.assertEqual(after_count('blend-long-3'), 3)
+        self.assertEqual(after_count('transition'), 6)
+        self.assertEqual(after_count('vision-decode'), 4)
+        self.assertEqual(after_count('warm-decode'), 2)
 
     def test_sampling_control_disables_grammar_with_greedy(self):
         active, dense = (dict(PROFILE, **flags) for _, flags in arms('sampling'))
@@ -25,7 +29,7 @@ class NanoCostTrials(unittest.TestCase):
         self.assertEqual(dense['link_min_rows'], active['link_min_rows'])
 
     def test_mtp_and_graph_arms_preserve_capacity_controls(self):
-        for suite in ('mtp', 'load_mtp', 'graphs', 'balance', 'link'):
+        for suite in ('mtp', 'load_mtp', 'graphs', 'balance', 'link', 'cost_mtp', 'cost_load'):
             for _, flags in arms(suite):
                 profile = dict(PROFILE, **flags)
                 self.assertEqual((profile['idle'], profile['decoding'], profile['steps']), (2048, 128, 2))

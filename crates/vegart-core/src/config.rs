@@ -252,6 +252,10 @@ pub struct SpeculativeConfig {
     pub nemo_target_only_at: usize,
     /// Per-request MTP cost and acceptance feedback on the native Nano path.
     pub nemo_adaptive_mtp: bool,
+    /// Learn the cost of each draft depth after actual group commit and rollback.
+    pub nemo_mtp_cost_feedback: bool,
+    /// Also compare pooled board-energy samples when the dual-MI50 meter is available.
+    pub nemo_mtp_energy_feedback: bool,
     /// Native Nano speculative groups: 0 serial, 1 combined, 2 PP overlap,
     /// 3 select combined or overlapping verification from width and acceptance.
     pub nemo_batch_mode: u8,
@@ -575,6 +579,8 @@ impl Default for SpeculativeConfig {
             nemo_gpu_grammar: false,
             nemo_target_only_at: 0,
             nemo_adaptive_mtp: false,
+            nemo_mtp_cost_feedback: false,
+            nemo_mtp_energy_feedback: false,
             nemo_batch_mode: 0,
             nemo_gpu_sampling: false,
             solo_pw2: false,
@@ -726,6 +732,14 @@ impl RuntimeConfig {
             return Err(VegaError::InvalidConfig(
                 "Nano parallel vision requires native elastic vision and a 0..=60 CU mask".into(),
             ));
+        }
+        if self.speculative.nemo_mtp_cost_feedback
+            && (self.model.nemo_path.is_none() || !self.speculative.enabled || !self.speculative.nemo_adaptive_mtp)
+        {
+            return Err(VegaError::InvalidConfig("MTP cost feedback requires native adaptive MTP".into()));
+        }
+        if self.speculative.nemo_mtp_energy_feedback && !self.speculative.nemo_mtp_cost_feedback {
+            return Err(VegaError::InvalidConfig("MTP energy feedback requires cost feedback".into()));
         }
         if self.speculative.nemo_batch_mode > 3 {
             return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1, 2 or 3".into()));
@@ -890,6 +904,21 @@ mod tests {
         assert!(cfg.validate().is_err());
         cfg.pipeline.nemo_vision_cus = 0;
         cfg.pipeline.elastic_vision = false;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn native_mtp_cost_and_energy_feedback_are_opt_in() {
+        let mut cfg = RuntimeConfig::default();
+        cfg.configure_nemo("nemo.pack".into());
+        assert!(!cfg.speculative.nemo_mtp_cost_feedback && !cfg.speculative.nemo_mtp_energy_feedback);
+        cfg.speculative.nemo_mtp_energy_feedback = true;
+        assert!(cfg.validate().is_err());
+        cfg.speculative.nemo_mtp_cost_feedback = true;
+        assert!(cfg.validate().is_err());
+        cfg.speculative.nemo_adaptive_mtp = true;
+        cfg.validate().unwrap();
+        cfg.speculative.enabled = false;
         assert!(cfg.validate().is_err());
     }
 
