@@ -1888,6 +1888,19 @@ The restricted mode passed workspace and HIP Clippy, workspace and
 trial-profile tests and 43 Python tests. No kernel changes were made;
 the unchanged 876 gfx906 kernels were audited at zero scratch spill.
 
+The combined acceptance on the restricted mode and immediate first decode
+passed all five live parity paths with zero logprob difference, eight
+concurrent seeded sampling responses, structured/native decisions, L1/L2/L3
+reopen, parking and vision. A paired synthetic two-turn tool dialog
+with thinking matched exactly (84/290 output tokens and 0/17,656 cached
+tokens). Two additional paired staggered three-stream and dense four-stream
+trials matched by digest. Mean first-request pause in the staggered
+case changed from 191.8 to 14.4 ms, later TTFT about 393/404 ms, wall
+2,849/2,812 ms and board energy 591/587 J. Dense four-stream trials
+retained zero drafted tokens. The final opt-in is the bounded mode 5;
+the default remains 0. Modes 1–4 retain the experimental comparison
+behavior described above.
+
 ### Matched inference and cache comparison
 
 [Paired replay](scripts/compare_nano_pair.py) of the combined changes.
