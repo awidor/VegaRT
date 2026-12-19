@@ -61,6 +61,19 @@ impl LpmScheduler {
         self
     }
 
+    // Use a request-local copy on both normal admission and asynchronous restore.
+    fn checkpoint_policy(&self, cache: &HiCache, seq: &Sequence) -> vegart_cache::CheckpointPolicy {
+        let mut policy = cache.policy();
+        if seq.sampling.shared_prefix_hint && policy.penultimate_min_new_tokens.is_none() {
+            policy.penultimate_min_new_tokens = self.cfg.hinted_boundary_min_tokens.filter(|&min| {
+                seq.message_boundaries.iter().rev().nth(1).is_some_and(|&boundary| {
+                    vegart_cache::checkpoint_policy::align_mid_prefill_to_page(boundary) >= min
+                })
+            });
+        }
+        policy
+    }
+
     /// Waiting sequences whose L3 restore is still in flight.
     pub fn restoring_len(&self) -> usize {
         self.waiting
@@ -463,7 +476,7 @@ impl LpmScheduler {
                             Ok(Some(restored)) => {
                                 restoring = restoring.saturating_sub(1);
                                 seq.l3_restore = None;
-                                let checkpoints = hicache.policy().plan_checkpoints_detailed(
+                                let checkpoints = self.checkpoint_policy(hicache, &seq).plan_checkpoints_detailed(
                                     seq.prompt_len(),
                                     restored.restored_len,
                                     &seq.message_boundaries,
@@ -617,7 +630,7 @@ impl LpmScheduler {
             };
             match restore_res {
                 Ok(restored) => {
-                    let checkpoints = hicache.policy().plan_checkpoints_detailed(
+                    let checkpoints = self.checkpoint_policy(hicache, &seq).plan_checkpoints_detailed(
                         seq.prompt_len(),
                         restored.restored_len,
                         &seq.message_boundaries,
@@ -707,6 +720,34 @@ mod tests {
         let seq = &scheduler.waiting[0];
         assert!(seq.engine_queue_us >= 2_000_000);
         assert!(seq.submitted_at >= queued_at);
+    }
+
+    #[test]
+    fn shared_prefix_requires_hint_long_boundary_and_long_new_suffix() {
+        let mut cfg = SchedulerConfig::default();
+        let mut cache_cfg = HiCacheConfig::default();
+        cache_cfg.policy.interior_message_boundaries = false;
+        cache_cfg.policy.min_message_boundary_delta = 24;
+        let cache = HiCache::new(cache_cfg).unwrap();
+        let mut seq = Sequence::from_request(SeqId(1), mk_req(1, vec![1; 2220]));
+        seq.message_boundaries = vec![39, 51, 2167, 2218];
+        seq.sampling.shared_prefix_hint = true;
+        let off = LpmScheduler::new(cfg.clone(), 8);
+        assert!(off.checkpoint_policy(&cache, &seq).penultimate_min_new_tokens.is_none());
+        cfg.hinted_boundary_min_tokens = Some(1024);
+        let scheduler = LpmScheduler::new(cfg, 8);
+        let captures = |s: &Sequence, restored| scheduler.checkpoint_policy(&cache, s)
+            .plan_checkpoints_detailed(s.prompt_len(), restored, &s.message_boundaries, None)
+            .iter().any(|p| p.prefix_len == 2164);
+        assert!(captures(&seq, 0));
+        assert!(captures(&seq, 1196));
+        assert!(!captures(&seq, 1197));
+        seq.sampling.shared_prefix_hint = false;
+        assert!(!captures(&seq, 0));
+        seq.sampling.shared_prefix_hint = true;
+        seq.message_boundaries[2] = 900;
+        assert!(scheduler.checkpoint_policy(&cache, &seq).penultimate_min_new_tokens.is_none());
+        assert!(cache.policy().penultimate_min_new_tokens.is_none());
     }
 
     #[test]

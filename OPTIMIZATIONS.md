@@ -1074,6 +1074,169 @@ prompts with small uncached suffixes and image-prefill interruption
 are outside this timing claim. A waiting text request must have at
 most 64 input tokens before cache lookup to trigger a yield.
 
+### Matched inference and cache comparison
+
+[Paired replay](scripts/compare_nano_pair.py) of the combined changes.
+A uses `f2fc742`, B uses `8ecb4d0` with
+`cache.async_l3_recheck_gain = true`. Both use the same Nano weights,
+eight slots, 80 GiB L2, 64 GiB L3, compact single-label-set reads,
+128-token cached yield, adaptive MTP, batch mode 3 and automatic
+clocks at 180 W per board. Neither uses request-scoped hints.
+Run A/B then B/A on exclusive devices. Each arm reloads weights
+and starts a fresh engine and private cache for every case.
+Temperature zero, no thinking. Short binary choice, 2,304 filler
+words before a longer writing task, distinct text streams with
+96-token caps, then the same streams with top-five logprobs on
+alternating requests starting with the first. Mixed at one slot
+is the dense-only control. For L3, prime one shared chat request
+with 448 filler words and reopen the store before simultaneous
+one-token replays. Exclude priming and model load from the metrics.
+
+Build the trial binary at both revisions. Use the same configuration
+except for the RAM recheck in B. Run on a private GPU host with a
+private NVMe temporary directory.
+
+```bash
+python3 scripts/compare_nano_pair.py --reference "$OLD_TRIAL" --candidate "$NEW_TRIAL" \
+  --old-config "$OLD_CONFIG" --config "$NEW_CONFIG" --probe "$HARDWARE_PROBE" --rounds 2
+```
+
+Means of two runs per arm, A / B. First output is the median across
+streams. Wall spans first submission to last response. ITL divides
+summed post-first durations by remaining tokens. Prefill counts
+uncached tokens per prefill busy second. Decode counts all tokens
+after each stream's first over the interval from first output to last
+response. Total counts all output tokens per wall second.
+
+| Task | First ms | Wall ms | ITL ms | Prefill tok/s | Decode tok/s | Total tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decision 1 | 215 / 218 | 215 / 218 | – / – | 467 / 464 | – / – | 4.64 / 4.58 |
+| Long 1 | 3057 / 3061 | 4497 / 4501 | 15.2 / 15.2 | 764 / 763 | 66.0 / 66.0 | 21.3 / 21.3 |
+| Text 1 | 83.0 / 83.0 | 1374 / 1371 | 13.6 / 13.6 | 321 / 320 | 73.6 / 73.8 | 69.9 / 70.0 |
+| Text 2 | 128 / 128 | 2022 / 2013 | 16.7 / 16.5 | 248 / 249 | 98.0 / 98.4 | 95.0 / 95.4 |
+| Text 4 | 290 / 287 | 2538 / 2521 | 24.2 / 24.0 | 330 / 332 | 155 / 156 | 151 / 152 |
+| Text 8 | 597 / 578 | 4110 / 4091 | 37.7 / 37.5 | 315 / 324 | 190 / 190 | 187 / 188 |
+| Mixed 1 | 85.1 / 85.9 | 1817 / 1827 | 18.2 / 18.3 | 324 / 316 | 54.9 / 54.6 | 52.8 / 52.5 |
+| Mixed 2 | 130 / 130 | 2696 / 2489 | 23.0 / 20.7 | 223 / 228 | 72.8 / 79.1 | 71.2 / 77.2 |
+| Mixed 4 | 290 / 262 | 3929 / 3651 | 38.8 / 35.9 | 299 / 296 | 98.8 / 108 | 97.7 / 105 |
+| Mixed 8 | 640 / 604 | 6809 / 5836 | 65.4 / 55.6 | 278 / 296 | 114 / 133 | 113 / 132 |
+| L3 1 | 54.7 / 56.5 | 54.8 / 56.6 | – / – | 120 / 122 | – / – | 18.2 / 17.7 |
+| L3 2 | 76.3 / 73.5 | 95.9 / 92.5 | – / – | 121 / 123 | – / – | 20.9 / 21.6 |
+| L3 4 | 116 / 116 | 165 / 164 | – / – | 121 / 121 | – / – | 24.3 / 24.4 |
+| L3 8 | 187 / 173 | 271 / 265 | – / – | 134 / 136 | – / – | 29.5 / 30.2 |
+
+| Task | CPU ms | Both J | J/output token | Busy s | RSS GiB | VRAM GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decision 1 | 220 / 225 | 60.9 / 59.4 | 60.9 / 59.4 | 0.26 / 0.25 | 52.2 / 52.2 | 30.1 / 30.1 |
+| Long 1 | 2675 / 2670 | 1166 / 1157 | 12.1 / 12.1 | 6.43 / 6.42 | 52.3 / 52.3 | 30.1 / 30.1 |
+| Text 1 | 1455 / 1460 | 235 / 220 | 2.45 / 2.30 | 1.34 / 1.31 | 52.3 / 52.3 | 30.1 / 30.1 |
+| Text 2 | 2025 / 2005 | 386 / 378 | 2.01 / 1.97 | 1.96 / 1.93 | 52.3 / 52.3 | 30.1 / 30.1 |
+| Text 4 | 2730 / 2700 | 465 / 473 | 1.21 / 1.23 | 2.42 / 2.44 | 52.3 / 52.4 | 30.1 / 30.1 |
+| Text 8 | 4310 / 4290 | 844 / 845 | 1.10 / 1.10 | 3.94 / 3.97 | 52.5 / 52.6 | 30.1 / 30.1 |
+| Mixed 1 | 1900 / 1915 | 248 / 247 | 2.58 / 2.58 | 1.33 / 1.34 | 52.4 / 52.5 | 30.1 / 30.1 |
+| Mixed 2 | 2670 / 2475 | 391 / 394 | 2.04 / 2.05 | 1.93 / 2.02 | 52.4 / 52.4 | 30.1 / 30.1 |
+| Mixed 4 | 4155 / 3875 | 518 / 526 | 1.35 / 1.37 | 2.58 / 2.52 | 52.4 / 52.5 | 30.1 / 30.1 |
+| Mixed 8 | 7080 / 6090 | 954 / 916 | 1.24 / 1.19 | 3.99 / 4.01 | 52.6 / 52.6 | 30.1 / 30.1 |
+| L3 1 | 90.0 / 100 | 17.4 / 14.7 | 17.4 / 14.7 | 0.02 / 0.02 | 52.4 / 52.4 | 30.1 / 30.1 |
+| L3 2 | 160 / 170 | 21.8 / 23.2 | 10.9 / 11.6 | 0.05 / 0.04 | 52.5 / 52.5 | 30.1 / 30.1 |
+| L3 4 | 290 / 285 | 18.6 / 19.1 | 4.65 / 4.78 | 0.09 / 0.08 | 52.5 / 52.4 | 30.1 / 30.1 |
+| L3 8 | 500 / 490 | 40.6 / 32.0 | 5.08 / 4.00 | 0.19 / 0.12 | 52.7 / 52.5 | 30.1 / 30.1 |
+
+| Task | Dense D2H | KV H2D | State H2D | KV + state D2H | L3 writes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decision 1 | 0.00 / 0.00 | 0.00 / 0.00 | 0.00 / 0.00 | 31.0 / 31.0 | 31.0 / 31.0 |
+| Long 1 | 1.00 / 1.00 | 0.00 / 0.00 | 0.00 / 0.00 | 105 / 105 | 44.7 / 44.7 |
+| Text 1 | 1.00 / 1.00 | 0.00 / 0.00 | 0.00 / 0.00 | 30.2 / 30.2 | 0.00 / 0.00 |
+| Text 2 | 2.00 / 2.00 | 0.00 / 0.00 | 0.00 / 0.00 | 60.4 / 60.4 | 0.00 / 0.00 |
+| Text 4 | 4.00 / 4.00 | 0.00 / 0.00 | 0.00 / 0.00 | 121 / 121 | 0.00 / 0.00 |
+| Text 8 | 8.00 / 8.00 | 0.00 / 0.00 | 0.00 / 0.00 | 242 / 242 | 0.00 / 0.00 |
+| Mixed 1 | 119 / 119 | 0.00 / 0.00 | 0.00 / 0.00 | 30.2 / 30.2 | 0.00 / 0.00 |
+| Mixed 2 | 247 / 135 | 0.00 / 0.00 | 0.00 / 0.00 | 60.4 / 60.4 | 0.00 / 0.00 |
+| Mixed 4 | 384 / 194 | 0.00 / 0.00 | 0.00 / 0.00 | 121 / 121 | 0.00 / 0.00 |
+| Mixed 8 | 767 / 389 | 0.00 / 0.00 | 0.00 / 0.00 | 242 / 242 | 0.00 / 0.00 |
+| L3 1 | 1.00 / 1.00 | 3.14 / 3.14 | 30.2 / 30.2 | 30.6 / 30.6 | 30.6 / 30.6 |
+| L3 2 | 2.00 / 2.00 | 6.29 / 3.14 | 60.4 / 60.4 | 30.6 / 30.6 | 30.6 / 30.6 |
+| L3 4 | 4.00 / 4.00 | 12.6 / 3.14 | 121 / 121 | 30.6 / 30.6 | 30.6 / 30.6 |
+| L3 8 | 8.00 / 8.00 | 25.1 / 3.14 | 242 / 242 | 30.6 / 30.6 | 30.6 / 30.6 |
+
+| Task | GPU 0 J | GPU 1 J | GPU 0 GiB | GPU 1 GiB | Chunk ms | All tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Decision 1 | 33.7 / 32.9 | 27.2 / 26.4 | 29.9 / 29.9 | 30.1 / 30.1 | – / – | 464 / 458 |
+| Long 1 | 582 / 582 | 584 / 575 | 29.9 / 29.9 | 30.1 / 30.1 | 15.2 / 15.2 | 539 / 539 |
+| Text 1 | 101 / 105 | 134 / 115 | 29.9 / 29.9 | 30.1 / 30.1 | 13.6 / 13.6 | 91.0 / 91.2 |
+| Text 2 | 153 / 152 | 233 / 226 | 29.9 / 29.9 | 30.1 / 30.1 | 16.7 / 16.5 | 125 / 125 |
+| Text 4 | 213 / 214 | 253 / 260 | 29.9 / 29.9 | 30.1 / 30.1 | 24.2 / 24.0 | 198 / 199 |
+| Text 8 | 381 / 395 | 463 / 450 | 29.9 / 29.9 | 30.1 / 30.1 | 37.7 / 37.5 | 244 / 245 |
+| Mixed 1 | 108 / 111 | 140 / 136 | 29.9 / 29.9 | 30.1 / 30.1 | 18.2 / 18.3 | 68.8 / 68.4 |
+| Mixed 2 | 167 / 160 | 225 / 233 | 29.9 / 29.9 | 30.1 / 30.1 | 23.0 / 20.7 | 93.5 / 101 |
+| Mixed 4 | 236 / 238 | 283 / 289 | 29.9 / 29.9 | 30.1 / 30.1 | 38.8 / 35.9 | 128 / 138 |
+| Mixed 8 | 438 / 416 | 516 / 500 | 29.9 / 29.9 | 30.1 / 30.1 | 65.4 / 55.6 | 147 / 172 |
+| L3 1 | 5.90 / 5.98 | 11.5 / 8.70 | 29.9 / 29.9 | 30.1 / 30.1 | – / – | 91.2 / 88.7 |
+| L3 2 | 10.2 / 10.8 | 11.7 / 12.4 | 29.9 / 29.9 | 30.1 / 30.1 | – / – | 104 / 108 |
+| L3 4 | 5.78 / 6.37 | 12.8 / 12.7 | 29.9 / 29.9 | 30.1 / 30.1 | – / – | 121 / 122 |
+| L3 8 | 17.2 / 16.2 | 23.4 / 15.8 | 29.9 / 29.9 | 30.1 / 30.1 | – / – | 147 / 151 |
+
+CPU is server process time. Board energy and summed busy seconds
+are integrated at about 25 ms through the idle check. Short one-token
+runs have very few samples. RSS includes mapped weights at the end,
+VRAM is the larger sampled peak. Transfers and published L3 volume
+are MiB, state refers to GDN. Chunk intervals count content-bearing
+events and can span multiple tokens. All tok/s combines uncached
+prefill and output. Physical SSD writes, transient host memory peaks
+and whole-system power were not measured.
+
+All 56 groups matched on text, completion lengths, termination and
+requested logprobs. Eight mixed streams improved wall time by 14.3%
+(6,784–6,834 to 5,789–5,882 ms), CPU by 14.0% and energy by 4.0%
+(951–957 to 908–924 J). Four mixed streams varied from 3,459 to
+3,842 ms on B. At two and four mixed streams mean energy rose
+slightly. Plain text and the long prompt changed little. Each L3
+stream hit 468 tokens. At eight slots KV uploads fell by seven eighths
+with unchanged GDN uploads. Keep the combined policy for this workload
+mix. These are direct comparisons, with no additive savings assumption.
+
+### Request-scoped prefix reuse
+
+Reference `8ecb4d0` versus the same settings plus
+`scheduler.hinted_boundary_min_tokens = 1024` and
+`cache.penultimate_boundary_persist_on_reuse = true`. Leave the
+global penultimate threshold unset. Hardware and automatic clocks as
+in the paired comparison above. Two pairs in opposite order, fresh
+isolated caches per case except for explicit reopen. Use the
+[shared-state inputs](../scripts/compare_nano_cache_costs.py) as a
+portable equivalent. Submit serial Chat Completions with a system
+message, a user message with 2,112 repeated words and a final user
+question. Enable logprobs with one greedy output token, no thinking
+and an allowlist of single-token labels. Set
+`chat_template_kwargs.shared_prefix` to true only for related,
+distinct reads. Repeat with the first two options reversed, a binary
+predicate and a three-level scale. Compare response and logprob
+digests. For reopen, use the same private L3 and the first and third
+questions. The exact client template affects token counts.
+
+Mean serial group times include client work. CPU is server time.
+Board joules include both devices through the idle check.
+
+| Case | Wall ms old / new | CPU ms | Board J | New prefill tokens |
+| --- | ---: | ---: | ---: | ---: |
+| Single | 2,950 / 2,948 | 1,160 / 1,140 | 926 / 917 | 2,220 / 2,220 |
+| Identical read reused by caller | 2,941 / 2,944 | 1,155 / 1,155 | 909 / 914 | 2,220 / 2,220 |
+| Four short | 769 / 779 | 775 / 800 | 173 / 162 | 298 / 298 |
+| Two long | 4,544 / 3,147 | 1,665 / 1,465 | 1,414 / 959 | 3,416 / 2,276 |
+| Four long | 6,246 / 3,397 | 2,420 / 1,705 | 1,952 / 1,029 | 4,642 / 2,366 |
+| Two after reopen | 203 / 213 | 300 / 260 | 42 / 40 | 33 / 37 |
+| Four long with image | 6,945 / 4,030 | 3,020 / 2,330 | 1,956 / 1,050 | 4,686 / 2,378 |
+
+Four long reads ranged from 6,243–6,248 to 3,395–3,399 ms.
+Each follow-up restored 2,164 tokens and the first reuse promoted
+one boundary. GDN downloads fell from 241.5 to 211.3 MiB and L3
+publication from 197.7 to 167.1 MiB. No additional boundary for
+single, duplicate-only or short controls. Reopen restored 2,216 and
+2,164 tokens, four fewer on the second read than the reference.
+All 28 groups matched including logprobs. Prefer the hint for known
+fan-out with serial execution. Keep the default off for independent
+traffic. Omitting the hint restores ordinary planning.
+
 ### Single-token reads and longer arrivals
 
 The reference was `e4ea697` with the optional 64-token yield policy

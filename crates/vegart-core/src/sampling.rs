@@ -28,6 +28,9 @@ pub struct SamplingParams {
     /// `top_logprobs` without masking the vocabulary or changing the sampled token.
     #[serde(skip)]
     pub logprob_token_ids: Vec<TokenId>,
+    /// Internal scheduling metadata, never used to change sampling.
+    #[serde(skip)]
+    pub shared_prefix_hint: bool,
     pub logit_bias: HashMap<u32, f32>,
     /// Optional token-ID allowlist: masks every token outside this set to `-inf` (renormalizing
     /// `log_softmax` over the allowed set) and returns logprobs for all allowed tokens when
@@ -53,6 +56,7 @@ impl Default for SamplingParams {
             logprobs: false,
             top_logprobs: 0,
             logprob_token_ids: Vec::new(),
+            shared_prefix_hint: false,
             logit_bias: HashMap::new(),
             allowed_token_ids: Vec::new(),
             stop_sequences: Vec::new(),

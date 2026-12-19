@@ -136,6 +136,16 @@ Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.
 
 ### Chat options
 
+For related local Nano label reads, set
+`scheduler.hinted_boundary_min_tokens = 1024` and leave the global
+penultimate threshold unset. A direct loopback caller can pass
+`chat_template_kwargs.shared_prefix: true` to Chat Completions when
+different questions share the preceding user message. The server
+checks both the aligned prefix length and new prefill work. Omit the
+hint for standalone or identical reads. The feature defaults to off.
+See [checkpoint selection](ARCHITECTURE.md#l3-recovery-and-measurement)
+and [measurements](OPTIMIZATIONS.md#request-scoped-prefix-reuse).
+
 Chat Completions, Responses and Messages accept an optional `sampling_profile`.
 The temperature defaults for `classification`, `extraction`, `tools`, `coding`
 and `prose` are 0, 0.1, 0.3, 0.5 and 1.0 respectively. An explicit temperature

@@ -62,7 +62,7 @@ fn scripted(reasoning: &str) -> (AppState, VegaEngine) {
 
 async fn run(state: &AppState, body: Value) -> (StatusCode, String) {
     let req = serde_json::from_value(body).unwrap();
-    let response = chat_completions_handler(State(state.clone()), Ok(Json(req))).await;
+    let response = chat_completions_handler(None, State(state.clone()), Ok(Json(req))).await;
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
     (status, String::from_utf8(bytes.to_vec()).unwrap())

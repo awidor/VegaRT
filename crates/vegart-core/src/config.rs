@@ -196,6 +196,9 @@ pub struct SchedulerConfig {
     pub nemo_yield_cached: bool,
     /// Transfer only allowlisted logits on eligible single-token Nano requests.
     pub nemo_compact_labels: bool,
+    /// Opt in to a penultimate checkpoint only for explicitly related label reads.
+    /// Both the aligned shared prefix and remaining prompt must reach this length.
+    pub hinted_boundary_min_tokens: Option<usize>,
     /// Minimum prefill tokens guaranteed in a mixed sweep when `decode_tokens >= budget` (subject
     /// to `max_batch_tokens`) so prefilling requests never starve under heavy decode concurrency.
     pub min_mixed_prefill_tokens: usize,
@@ -546,6 +549,7 @@ impl Default for SchedulerConfig {
             nemo_yield_tokens: 64,
             nemo_yield_cached: false,
             nemo_compact_labels: false,
+            hinted_boundary_min_tokens: None,
             min_mixed_prefill_tokens: 16,
             l2_preemption_enabled: true,
             slo_target_mixed_step_ms: None,
@@ -780,6 +784,11 @@ impl RuntimeConfig {
         if !(64..=256).contains(&self.scheduler.nemo_yield_tokens) {
             return Err(VegaError::InvalidConfig(
                 "scheduler.nemo_yield_tokens must be in 64..=256".into(),
+            ));
+        }
+        if self.scheduler.hinted_boundary_min_tokens == Some(0) {
+            return Err(VegaError::InvalidConfig(
+                "hinted_boundary_min_tokens must be positive".into(),
             ));
         }
         if self.scheduler.max_coalesced_prompts == 0 {

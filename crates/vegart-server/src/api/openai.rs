@@ -442,6 +442,7 @@ pub async fn model_by_id_handler(
 
 /// `POST /v1/chat/completions`
 pub async fn chat_completions_handler(
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     State(state): State<AppState>,
     payload: std::result::Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Response {
@@ -532,6 +533,18 @@ pub async fn chat_completions_handler(
     if let Err(e) = apply_allowed_token_ids(&mut sampling, req.allowed_token_ids, state.engine.vocab_size()) {
         return api_error_response(e);
     }
+
+    // A caller can signal reuse but cannot supply a token offset or cache key.
+    sampling.shared_prefix_hint = peer.is_some_and(|axum::Extension(addr)| addr.0.ip().is_loopback())
+        && state.engine.is_nemo()
+        && !enable_thinking
+        && matches!(req.response_format, None | Some(ResponseFormat::Text))
+        && effective_tools.is_none()
+        && matches!(normalized.as_slice(), [.., a, b] if a.role == "user" && b.role == "user")
+        && req.chat_template_kwargs.as_ref()
+            .and_then(|kw| kw.get("shared_prefix"))
+            .and_then(|flag| flag.as_bool()) == Some(true)
+        && !sampling.compact_labels(state.engine.vocab_size()).is_empty();
 
     let mut thinking_schema = false;
     let grammar = match req.response_format {
@@ -1835,6 +1848,7 @@ pub(crate) fn build_sampling_params(
         logprobs,
         top_logprobs,
         logprob_token_ids: Vec::new(),
+        shared_prefix_hint: false,
         logit_bias: parsed_bias,
         allowed_token_ids: Vec::new(),
         stop_sequences,

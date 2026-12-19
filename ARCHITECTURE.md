@@ -231,6 +231,18 @@ evictions skip its write. `cache.l3_boundary` counts these captures,
 successful second uses, promotion work, errors and evictions independently
 from short-prefix deferral. No VGR3 layout change is needed.
 
+**Request-scoped prefix reuse.** When the global threshold is unset,
+`scheduler.hinted_boundary_min_tokens` sets an optional minimum for a
+single related read. Only a direct loopback Nano Chat Completions call
+with the boolean `chat_template_kwargs.shared_prefix`, two trailing user
+messages, no thinking, tools or schema, and compact-eligible one-token
+label sampling can signal reuse. No forwarded address or client-supplied
+offset participates. Both the page-aligned penultimate boundary and the
+uncached suffix must reach the minimum. The scheduler copies the policy
+for that sequence at normal admission and after asynchronous L3 restore.
+The hint changes neither tokenization nor the cache key. The same
+optional promotion on RAM reuse applies to this additional boundary.
+
 **Asynchronous restore costs.** The default minimum improvement over
 the RAM match is 64 tokens. `cache.async_l3_min_gain_tokens` sets a
 higher minimum for experiments, with a one-block floor. The optional
