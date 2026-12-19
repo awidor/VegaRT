@@ -106,7 +106,19 @@ cargo run -p vegart-cli -- serve --mock --bind 127.0.0.1:8080
 
 ## Dual-MI50 Performance
 
-The figures below apply to the Qwen backend.
+### NemoChonk Nano 95B-A7B results
+
+In a two-turn tool workload on two 32 GB MI50s at 180 W each, the
+`e13e801` reference processed 713 new input tokens/s on the first turn and
+decoded 89.0 tokens/s across both turns. A separate mixed-load trial
+reduced mean time to first content for short requests from 449 to 292 ms
+with `short_prefill_first` and three active streams.
+
+See [optimization results and reproduction commands](OPTIMIZATIONS.md)
+for the exact comparisons, trade-offs and options that did not improve
+performance on these workloads.
+
+### Qwen results
 
 Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.95`, `top_k = 20`, thinking + tools):
 
@@ -317,7 +329,7 @@ unchanged.
 | `speculative` | `nemo_adaptive_mtp` | Measure direct and speculative wall time per committed token within each request and decode group size. Select zero to three drafts using these measurements and acceptance history. Periodically probe for recovery. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
-| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight wave64 rows per block. Each result scatters to the original rank. |
+| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight rows per block with 16 lanes per row. Each result scatters to the original rank. |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
 | `pipeline` | `nemo_decode_graphs` | Capture single-sequence target passes after three warmups per shape. The [bounded graph cache](ARCHITECTURE.md#native-nano-backend) covers dense and sparse attention up to 1,048,576 positions. Images, drafts, multiple sequences and partial logits use direct launches. |
 
@@ -534,6 +546,7 @@ The agentic verification script checks the accounting when samples are present.
 
 ## Docs & License
 
+- [OPTIMIZATIONS.md](OPTIMIZATIONS.md) — Measured effects, rejected variants, parity evidence and reproduction commands.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System architecture, memory layout, caching, and `gfx906` kernel notes.
 - [AGENTS.md](AGENTS.md) — Quality/parity gate, Rust/FFI rules, and benchmarking guidelines.
 - Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).

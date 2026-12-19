@@ -1,15 +1,48 @@
 # Engineering Guidelines
 
-## Git workflow
+## Required Git workflow
 
-Before editing, update the current working branch from its matching branch on
-`origin` with `git pull --ff-only`. After making changes, review and test them,
-stage only the files or hunks belonging to the task, and commit on the working
-branch. Run `git fetch origin` and account for any incoming changes before
-pushing to the matching branch on `origin`. After the push, run
-`git pull --ff-only` again and verify that the local and remote tips match.
-Investigate failed fast-forwards and preserve unrelated work. Never force-push
-or discard changes to resolve divergence.
+These rules apply to every VegaRT change, including benchmark, test and
+documentation changes, whether working here alone or across repositories.
+
+1. Before editing, check the working tree and current branch with
+   `git status --short --branch`. Confirm that the upstream is the matching
+   branch on `origin` and run `git pull --ff-only`. Investigate a failed
+   fast-forward before editing. Protect any unrelated local work.
+2. Review and test the change. Stage only the files or hunks for this task,
+   inspect the staged diff, run `git diff --cached --check` and commit on
+   the working branch. Include required optimization documentation.
+3. Before pushing, run `git fetch origin`, compare the branch tips and
+   account for incoming changes. Recheck the integrated result. Push the
+   reviewed commits to the matching branch with `git push origin <branch>`.
+4. After the push, run `git pull --ff-only` again. Check
+   `git status --short --branch` and verify that
+   `git rev-list --left-right --count HEAD...origin/<branch>` reports
+   `0 0`. Preserve and report any unrelated local changes.
+
+Never force-push or discard changes to resolve divergence.
+
+## Required optimization documentation
+
+Maintain [OPTIMIZATIONS.md](OPTIMIZATIONS.md) in this repository. This
+obligation applies even when VegaRT is the only checkout. Every optimization
+change or completed performance experiment must update the relevant section
+in the same work, including regressions, inconclusive trials and rejected
+variants. Commit and push the update using the [required Git workflow](#required-git-workflow).
+
+- Identify the backend, baseline and candidate revisions or settings,
+  hardware, power limit, workload, sampling, cache state, run count and
+  order. Link the in-repository test or give a reproducible command.
+- Report comparable measurements with units, quality and parity results,
+  trade-offs and limitations. Distinguish kernel timings from end-to-end
+  results. If a measurement is unavailable, state what remains unverified.
+- Record the decision, the actual default, any opt-in or fallback path and
+  what evidence would justify revisiting the decision. Update README and
+  architecture references when controls or behavior change.
+- Describe workloads with synthetic examples. Publish only portable technical details.
+  Exclude private identifiers, infrastructure details, local paths, secrets,
+  user content, raw traces and links to resources outside the public project
+  that a reader would need to access to reproduce the experiment.
 
 ## Output Quality & Parity Gate
 

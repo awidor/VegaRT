@@ -1,0 +1,461 @@
+# VegaRT optimization results
+
+This page records measured changes to **NemoChonk Nano 95B-A7B** on two
+AMD Instinct MI50s. Start with the workload closest to yours. See the
+[Qwen measurements](README.md#qwen-results) for the other backend.
+
+| Goal | Finding on the tested hardware | Setting to evaluate |
+| --- | --- | --- |
+| Keep short requests responsive during prefill | Mean wait fell from 449 to 292 ms beside three streams. | [Short completed prompts first](#prefill-and-cache-reuse) |
+| Keep text responsive during image encoding | The first of three short questions waited 142 instead of 1,700 ms. | [Parallel vision without a CU mask](#vision-and-text-concurrency) |
+| Reduce decode transfers | The 72-token sampling trial transferred 1 MiB of dense logits instead of 140 MiB. | [GPU sampling and adaptive drafts](#sampling-and-draft-depth) |
+| Balance throughput and energy | Automatic verification reduced total time by 1.8% and estimated board energy per token by 6.4% across five cases. | [Batch mode 3](#verification-across-two-stages) |
+| Speed up long prompts | Faster expert kernels gave much smaller end-to-end gains. | [MXFP4 groups of four](#projection-and-attention-kernels) |
+| Reduce launch and copy overhead | Graph replay, extra copy streams and cooperative launches had no consistent end-to-end advantage. | [Direct launches](#hip-graphs) and the [standard stage link](#stage-transfers-and-launches) |
+
+These are separate experiments. Their gains cannot be added. The
+[configuration defaults](crates/vegart-core/src/config.rs) leave the optional
+Nano optimizations off or at zero. The settings below describe trial choices.
+See [how to reproduce the trials](#reproducing-the-trials) and
+[how to maintain these results](#updating-this-record).
+
+## Measurement conventions
+
+- Two 32 GB MI50s, `gfx906`, wave64, 60 compute units (CUs) each, **180 W per
+  card**. The [native pack](README.md#nemochonk-nano-95b-a7b) has MXFP4 experts,
+  Q8 projections and a multi-token prediction (MTP) head. Eight slots share
+  the KV pool. The full window holds 1,048,576 tokens including output.
+- Synthetic inputs, isolated loopback server and uncontested GPUs. The trial
+  driver keeps weights resident and recreates the engine with empty prefix
+  caches between profiles. Restore probes deliberately reuse cached data.
+  Record revisions and flags when comparing builds. A later kernel or
+  scheduler can change the ranking.
+- Wall time includes prefill and the local HTTP round trip. For a group it
+  ends with the last reply. Time to first content starts at submission of
+  that request. Decode time starts at the first token. A gap between stream
+  events can span multiple tokens.
+- Timing tables report milliseconds unless marked otherwise. Paired trials
+  generally ran twice per setting in opposite order. Small differences in
+  these samples warrant repeat measurements. Energy estimates integrate
+  both boards' power readings at roughly 50 ms intervals, including prompt
+  processing, and exclude the rest of the system.
+- The seeded text trials use temperature 1, top-p 0.95, top-k 20 and min-p
+  0.005 unless specified. Mixed groups alternate seeded and greedy streams.
+  Thinking is disabled for these microbenchmarks. The long tool workload
+  uses thinking and tools.
+
+## Sampling and draft depth
+
+[Greedy trials](scripts/compare_nano_decode.py) at `6373ee9` fixed the draft
+depth and disabled adaptive backoff and grammar jumps. With three drafts,
+the combined time for prose, code and four concurrent top-1 requests fell
+from 3.46 to 2.87 s across two runs per sampler. Dense transfers fell from
+328 to 6 MiB, plus 1,548 bytes for selected IDs and status. At zero drafts
+the four-request case took 1,080 ms versus 1,316 ms at depth three in the
+first GPU run. Prose went the other way, from 820 to 775 ms. Keep draft
+depth adaptive when workloads differ.
+
+The [policy trial](scripts/compare_nano_policy.py) at `4d04801` enabled
+`nemo_target_only_at = 4` and `nemo_gpu_grammar` together. Two runs per
+profile used a 256-token mixed prefill budget and four decode steps.
+Median time fell from 1,685 to 1,378 ms for four 40-token requests and
+from 650 to 587 ms for strict JSON. Grammar masking reduced dense
+device-to-host logits from 59 to 1 MiB and uploaded 57 masks of 32 KiB.
+The 1.1% single-request difference was too small to draw a conclusion.
+
+The [load suite](scripts/compare_nano_load.py) at `06204fa` explains the
+cutoff. In two runs per profile, suspending drafts saved 28–30% for four
+to eight mixed streams of 32 tokens each. Suspending at two also helped
+some prose, but hurt predictable continuations. For 48-token number
+sequences a greedy pair rose from 1,000 to 1,235 ms and a seeded triple
+from 1,777 to 1,915 ms. They accepted 69/71 and 103/107 proposals.
+**Count active decoders**, including those sharing a prefill sweep.
+Allow drafting again as soon as the count falls below four.
+
+In the [engine comparison](scripts/compare_nano_engine.py) at `4bb64ca`,
+each row compares a feature combination with those optional features off
+in the same build. Two runs per setting used a 128-token mixed prefill
+budget and two decode steps. An independent `06204fa` binary supplied
+reference outputs. The 69 runs agreed on the checked outputs.
+
+| Workload | Change | Control (ms) | Trial (ms) |
+| --- | --- | ---: | ---: |
+| 72 seeded tokens | GPU sampling | 1,437 | 1,192 |
+| Same | Adaptive MTP | 1,437 | 1,252 |
+| Same | Both | 1,437 | 1,035 |
+| 48 tokens, no top-k cap | GPU sampling | 1,098 | 855 |
+| Two seeded streams, 48 tokens each | GPU sampling and pipelining | 1,753 | 1,212 |
+| Three greedy streams, 48 tokens each | Pipelining | 1,913 | 1,571 |
+| Eight mixed streams, 24 tokens each | GPU sampling | 2,230 | 1,705 |
+
+Use the [sampling eligibility rules](README.md#optional-native-nano-optimizations)
+when interpreting transfers. Broad distributions and ambiguous numerical
+boundaries can trigger CPU fallback. A request for logprobs keeps dense
+logits available.
+
+## Verification across two stages
+
+Mode 1 combines verification. Mode 2 overlaps two groups on separate
+stages. Both share draft generation. In the 80-token trials at `d7cd558`,
+seeds started at 739. Times and MTP acceptance are means of two runs.
+A second series with 48 tokens and seeds starting at 851 also favored
+overlap for predictable triples.
+
+| Streams | Mode 1 (ms) | Mode 2 (ms) | Acceptance, mode 1 / 2 |
+| --- | ---: | ---: | ---: |
+| 2 greedy | 1,778 | 1,802 | 63% / 61% |
+| 2 seeded | 1,823 | 1,825 | 61% / 64% |
+| 2 mixed | 1,851 | 1,881 | 61% / 61% |
+| 2 number sequences | 1,216 | 1,229 | 97% / 97% |
+| 3 greedy | 2,461 | 2,503 | 54% / 54% |
+| 3 seeded | 2,409 | 2,584 | 59% / 50% |
+| 3 mixed | 2,468 | 2,590 | 53% / 49% |
+| 3 number sequences | 1,751 | 1,619 | 97% / 97% |
+
+[Mode 3](crates/vegart-runtime/src/spec.rs) combines pairs. It overlaps
+triples only when every participating sequence has a moving acceptance
+rate of at least 65%. This is a heuristic. The draft cutoff takes priority.
+
+A separate mode 2 vs 3 comparison used the two-stream greedy and number
+cases and the three-stream seeded, mixed and number cases above. Total time
+fell from 9.764 to 9.613 s and from 9.826 to 9.628 s in reverse order.
+Token-weighted energy fell from 2,204 to 2,063 J per 1,000 output tokens.
+Both number cases took slightly longer with mode 3 (0.5% and 0.7%).
+In a separate single pass comparing the complete `cd62d40` and `d7cd558`
+profiles, groups of two to eight short streams took 0.1–2.8% longer.
+At eight streams the median wait for first content rose from 487 to 685 ms.
+Check burst latency as well as aggregate time.
+
+## Prefill and cache reuse
+
+With a long input of 1,599 tokens beside an 88-token stream and a short
+question arriving 80 ms later, reducing the mixed prefill budget and decode
+burst from 256/4 to 128/2 cut short-request wait from 1,140 to 522 ms.
+The longest stream gap fell from 631 to 358 ms. Group time rose from
+4,071 to 4,103 ms. These are means of two runs in opposite order.
+
+Further reducing the budget to 64/1 proved costly. In the three-stream
+test at `d7cd558` with 64 tokens per stream, a 2,142-token cold input,
+an 80 ms delay and seeds from 851, group time rose from 6.37 to 6.93 s.
+A combined 128-row sweep took 7.63 s. The respective short-request waits
+were 598, 361 and 478 ms. Both separate and combined paths suspended
+drafts with four active decoders.
+
+**Return completed short prompts early.** When prefill and decode run
+separately, [the planner](crates/vegart-runtime/src/prefill.rs) can finish
+a group of short inputs totaling up to 64 tokens before starting a partial
+long input. The deferred input gains priority on the next sweep. The table
+isolates `scheduler.short_prefill_first` in mode 2 at 128/2 with seeds from
+739 and two runs per setting. Group timing starts with the cold input.
+
+| Streams / delay | Wait, off / on (ms) | Longest gap, off / on (ms) | Group, off / on (s) |
+| --- | ---: | ---: | ---: |
+| 3 / 20 ms | 290 / 134 | 360 / 318 | 6.37 / 6.22 |
+| 3 / 80 ms | 595 / 443 | 386 / 322 | 6.41 / 6.29 |
+| 3 / 220 ms | 461 / 299 | 359 / 319 | 6.42 / 6.27 |
+| 4 / 80 ms | 500 / 346 | 353 / 297 | 6.22 / 6.09 |
+
+Across the six three-stream pairs, mean wait fell 35% and group time fell
+2.2%. Estimated energy per output token rose 1.1%, including the warm
+replay. A separate 96-token comparison of the complete profiles reduced
+wait from 605 to 449 ms and the longest gap from 373 to 327 ms.
+
+**Checkpoint spacing.** In a single trial per profile with a 1,759-token
+input, holding the idle budget at 2,048 and reducing the checkpoint
+interval from 2,048 to 1,024 let an edited suffix reuse 1,024 tokens.
+Time fell from 2,780 to 1,329 ms. Cold time rose from 2,868 to 3,035 ms.
+An unchanged repeat reused 1,756 tokens in both cases. Reducing the idle
+budget to 512 with the original interval pushed cold time to 3,485 ms.
+
+**NVMe pressure.** Four checkpoints occupied 133.37 MiB. With a 24 GiB
+budget, reopening with empty GPU and RAM caches restored the oldest prefix
+in 134 ms. An 80 MiB budget evicted two entries and recomputing the oldest
+took 897 ms. Text, finish reason and top-five logprobs matched. Size the
+cache from observed reuse and evictions.
+
+## Projection and attention kernels
+
+Grouping up to four assignments per expert at 64 or more rows reduced
+cold time from 3,978 to 3,881 ms for 2,329 tokens and from 4,094 to
+3,994 ms for 2,364 tokens at `4bb64ca`. Each input ran twice per setting.
+Both comparisons retained the order of the per-rank sum.
+
+The [kernel benchmark](kernels/tests/bench_nemo_prefill.cu) at `d7cd558`
+used two warmups and four alternating rounds of ten repetitions. Each
+candidate had to produce finite, bit-identical output. The table shows
+GPU 0 means in **microseconds** for the measured component. LDS is
+on-chip memory shared by threads in a workgroup.
+
+| Operation | Reference (µs) | Alternatives (µs) |
+| --- | ---: | --- |
+| Q8, 9,216 × 3,072, 32 rows | 362 at 8 tokens/tile | 520 at 4, 382 at 12 |
+| Same matrix, 128 rows | 1,398 at 8 | 2,137 at 4, 1,397 at 12 |
+| MXFP4 up, 128 rows, 512 experts | 1,765 at 128 threads | 1,894 at 64, 1,792 at 256 |
+| MXFP4 down, same workload | 2,153 at 256 threads | 3,357 at 64, 2,777 at 128, **1,949 at 512**, 2,224 at 1,024 |
+| Attention, 32 rows, end 128 | 103 | 126 fused, 99 shared query |
+| Attention, end 2,048 | 838 | 877 / 1,045 at 4 / 2 heads, 1,379 fused, 1,154 shared query |
+| Attention, end 8,192 | 836 | 874 at 8 heads per logits wave, 1,391 fused, 1,183 shared query |
+| Sparse indexing, end 8,192 | 308 at 4 queries | 304 at 2 |
+
+- **Down projection.** At 128 input rows and 512 active experts, moving
+  from 256 to 512 threads saved 9.5% on GPU 0 and 9.3% on GPU 1. With
+  only 64 active experts the savings across tested row counts were 2.4–3.8%.
+  The complete builds (`cd62d40` vs `d7cd558`) averaged 3,873 vs 3,855 ms
+  and 3,976 vs 3,969 ms on the two cold inputs above. One of four
+  comparisons was 3 ms slower. Avoid projecting kernel gains onto a request.
+- **Attention.** Sharing queries in 16 KiB LDS helped only the short window.
+  Fusing softmax and value reduction with 8 KiB LDS lost at every length.
+  A 16-head reduction spilled 92 bytes and failed the pre-timing gate.
+  Keep these experiments out of the serving path.
+- **Revision matters.** `e13e801` changed projection, recurrent and sparse
+  kernels together. Its [quad down projection](kernels/include/nemo_projection.cuh)
+  uses **128 threads, 16 lanes per row** for eight rows per block. The
+  128-thread timing above used 64 lanes per row. The original matrix
+  and attention results apply to the earlier kernels. No isolated speedup
+  is available here for each part of the later revision.
+
+## Stage transfers and launches
+
+The [hardware trials](scripts/compare_nano_hardware.py) at `cd62d40`
+used `4bb64ca` for output parity. HIP reported no peer access in either
+direction on the tested pair. The text path transferred activations
+through pinned host memory. Other interconnects need a fresh probe.
+
+| Workload | Both off (ms) | GPU timings only | Extra copy streams only | Both on |
+| --- | ---: | ---: | ---: | ---: |
+| 2,330 input tokens | 3,856 | 3,841 | 3,839 | 3,837 |
+| 1 stream, 72 output tokens | 1,035 | 1,030 | 1,030 | 1,027 |
+| 3 streams, 144 total | 1,567 | 1,567 | 1,554 | 1,560 |
+| 8 streams, 192 total | 1,673 | 1,668 | 1,681 | 1,713 |
+
+Two runs per variant showed no consistent gain from `nemo_async_link`.
+For the long input, device intervals for the two transfer directions
+fell from 8.91/9.02 to 8.24/8.79 ms. The host wait included earlier GPU
+work. At eight streams energy rose from 1,767 to 1,875 J per 1,000 output
+tokens with the extra streams alone. Use `nemo_timings` for diagnosis,
+check pending and skipped events and avoid adding overlapping intervals.
+
+**Weight uploads** follow a separate path. `893f4de` introduced bounded
+pinned staging of read-only weights. `df23fe9` overlapped the next host
+copy with the current upload using two 1 MiB buffers per stage and a
+completion fence. See the [buffer lifetime](ARCHITECTURE.md#native-nano-backend).
+There is no isolated load-time comparison here for that change.
+
+**Cooperative launch.** The [proposal reduction test](kernels/tests/bench_nemo_cooperative.cu)
+compared two ordinary launches with one grid-synchronized kernel for
+one to three rows. Ten warmups preceded 100 repetitions per measurement,
+in direct, cooperative, cooperative, direct order. GPU 1 averaged
+7.7–12.9 µs for direct launches and 37.8–57.2 µs for cooperative launch.
+GPU 0 agreed on the ordering. IDs and metadata matched, including ties
+and invalid logits. Retain the two ordinary launches.
+
+## Vision and text concurrency
+
+The tiled Pixtral path at `4bb64ca` reduced mean response time for
+synthetic JPEGs from 1,417 to 912 ms at 320 × 240 and from 3,505 to
+2,298 ms at 640 × 360. A separate 1,280 × 720 comparison took 24.29 vs
+19.56 s. Tiling alternates two 128 MiB pinned buffers.
+
+At `cd62d40`, three short questions arrived during a 640 × 360 image
+request. The offsets were 50 ms, 45% and 80% of the standalone reference
+duration. Means of two runs per setting follow.
+
+| Image execution | Image total (ms) | Wait for first content, questions 1 / 2 / 3 (ms) | Completed before encoding ended |
+| --- | ---: | ---: | ---: |
+| Serial | 2,729 | 1,700 / 749 / 904 | 0 of 3 |
+| Parallel, unrestricted | 2,697 | 142 / 252 / 182 | 2 of 3 |
+| Parallel, 48 of 60 CUs | 2,795 | 238 / 330 / 294 | 2 of 3 |
+
+Prefer `nemo_parallel_vision` with `nemo_vision_cus = 0` for concurrent
+text. The first question waited 92% less even though encoding itself
+rose from 1,571 to 1,871 ms. The mask restricted only the image stream.
+A disconnected client released the encode in about 87 ms. The next image
+matched the expected output and top-five logprobs. Across 38 hardware
+variants the checked outputs matched their references.
+
+A separate four-image residency probe at `06204fa` found an average
+88 ms first-content penalty for loading the encoder. The encoder occupied
+1,408 MiB, leaving about 749 MiB free on the first card in the trial.
+Choose the idle timeout using available memory and expected reuse.
+
+## HIP graphs
+
+**Keep `pipeline.nemo_decode_graphs = false` as the default.** A long input alone says little
+about the number of repeated decode shapes. Graphs must save enough per
+replay to recover capture and instantiation costs. The initial 80-token
+greedy test at `4bb64ca` saved 0.6% on average. Its second graph run was
+slower. The old path stopped at 2,048 positions, where the sparse indexer
+starts. A prompt above that cutoff produced zero replays on the old build.
+
+The [extended implementation](crates/vegart-hip/src/nemo_graph.rs) at
+`e51a43d` supports single-sequence target graphs through 1,048,576 positions.
+It retains the 2,048-key selection limit. The following comparisons used
+one build, cold prefix caches and persistent graphs. The order was off,
+on, on, off. Decode time starts at first content. Captures and replays
+sum both stages. A new width can trigger a capture even on the second run.
+
+| Input / output tokens | Direct (ms) | Graphs (ms) | Captures | Replays | Host capture time (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 37 / 384 | 2,610 / 2,605 | 2,643 / 2,615 | 4 / 0 | 174 / 190 | 27.45 / 0 |
+| 1,917 / 256 | 1,859 / 1,850 | 1,873 / 1,855 | 4 / 0 | 112 / 128 | 18.51 / 0 |
+| 2,097 / 384 | 2,808 / 2,820 | 2,829 / 2,843 | 0 / 2 | 192 / 192 | 0 / 11.18 |
+
+All 12 replies matched by workload. Mean decode time increased by
+0.8%, 0.5% and 0.8%, respectively. The middle case crossed the sparse
+threshold and primed shapes for the last case. Even the 2,829 ms run
+with no capture was slower than both direct controls.
+
+### Two-turn tool workload
+
+The first turn had 17,657 input tokens. The second reused 17,656 of
+19,018 tokens. The workload used thinking, tools, temperature 1, top-p
+0.95 and top-k 20. Both turns had measurable decode intervals.
+
+| Metric | Direct, `e13e801` | Graphs, `e51a43d` |
+| --- | ---: | ---: |
+| First turn to first token | 24.778 s | 24.794 s |
+| First-turn input tokens/s | 713 | 712 |
+| Second turn to first token | 2.182 s | 2.180 s |
+| Decode tokens/s across both turns | 89.0 | 85.6 |
+| Mean inter-token interval | 11.2 ms | 11.7 ms |
+| Accepted / drafted tokens in the measured interval | 160 / 236 | 142 / 205 |
+| KV / recurrent state copied to host | 117 / 604 MiB | 117 / 604 MiB |
+| L3 writes / corrupt entries | 2 / 0 | 2 / 0 |
+
+Six captures cost 43.2 ms with 438 replays. Both runs produced identical
+content, reasoning, tool calls, arguments, finish reasons and token counts.
+This is one comparison across two builds. Adaptive draft length also varied.
+Use the same-build table above to assess graph overhead. Before enabling
+a range, repeat with multiple seeds, long prose and code, including requests
+just below and above bucket boundaries and the 32,768-position selector switch.
+
+### Quality checks
+
+The extended graph build passed all five live parity paths with zero
+maximum logprob difference. The eight-stream check, strict JSON and
+four-seed sampling checks passed. Radix, RAM and NVMe restores each reused
+2,136 of 2,140 tokens with matching answers and top-five logprobs.
+[Replay tests](kernels/tests/test_nemo_parity.cu) selected identical key
+IDs through 1,048,576 positions on both cards using repeated physical
+pages. Full-model testing used shorter contexts. The spill audit reported
+zero scratch bytes for all 868 library kernels and 101 kernels in the test
+object. See the [quality gates](AGENTS.md#output-quality--parity-gate).
+
+## Reproducing the trials
+
+Use the [build instructions](README.md#build--run) and [parity gates](AGENTS.md#output-quality--parity-gate).
+Run from the repository root on an isolated dual-GPU host. Set
+`NANO_CONFIG` to a test TOML file with the native pack, eight slots, MTP,
+elastic vision, the full KV pool, RAM and NVMe caching, and separate
+prefill and decode sweeps. Set `TMPDIR` to an empty writable directory on
+the test NVMe device. Image probes require Pillow. Keep weights, power
+limits, clocks, sampling and cache state fixed within each comparison.
+
+Use the revision cited in each section for historical kernel shapes.
+Commands below use the current driver interfaces. Running them on a newer
+revision tests the same questions with that revision's code. Record the
+effective profile because the drivers inherit unspecified flags from TOML.
+
+```bash
+cargo build --release -p vegart-cli --features hip --example prefill_trials
+python3 -m unittest discover -s scripts
+
+python3 scripts/compare_nano_decode.py --config "$NANO_CONFIG" \
+  --scheduler '{"idle":2048,"decoding":256,"steps":4,"grid":1024}'
+python3 scripts/compare_nano_policy.py --config "$NANO_CONFIG" --rounds 2
+python3 scripts/compare_nano_load.py --config "$NANO_CONFIG" \
+  --suite load overlap cache vision --rounds 2 --seed 739
+python3 scripts/compare_nano_load.py --config "$NANO_CONFIG" \
+  --suite predictable --tokens 48 --seed 851 --rounds 2
+
+python3 scripts/compare_nano_inference.py --config "$NANO_CONFIG" \
+  --suite pipeline scheduler --rounds 2 --tokens 48 --stream-tokens 64 --seed 851
+python3 scripts/compare_nano_inference.py --config "$NANO_CONFIG" \
+  --suite pipeline auto short graphs --rounds 2 --tokens 80 --stream-tokens 64 \
+  --seed 739 --probe kernels/build/bench_nemo_hardware
+```
+
+For the fixed-depth and cutoff trials, start with the newer optional
+sampling and adaptive controls off. The `auto` suite now includes eight
+workloads. To compare with the five-case total above, select the two
+pair and three triple cases listed under [verification](#verification-across-two-stages).
+For the checkpoint comparison, vary `idle` and `grid` with
+[compare_prefill.py](README.md#comparing-nano-scheduler-settings).
+
+For independent reference comparisons, build and retain the reference
+`prefill_trials` binaries from `06204fa` and `4bb64ca`. Set `ENGINE_REF`
+and `HARDWARE_REF` respectively to those executable paths. Use a config
+compatible with both revisions in each pair. The [kernel trial guide](README.md#nano-inference-trials)
+maps numerical arms to variants.
+
+```bash
+python3 scripts/compare_nano_engine.py --config "$NANO_CONFIG" \
+  --reference "$ENGINE_REF" --rounds 2 --large
+python3 scripts/compare_nano_hardware.py --config "$NANO_CONFIG" \
+  --reference "$HARDWARE_REF" --rounds 2 --width 640
+kernels/build/bench_nemo_cooperative
+kernels/build/bench_nemo_prefill
+kernels/build/test_nemo_parity
+```
+
+For the two-turn workload, merge these options into the corresponding
+sections of the same test config for both binaries. The trial driver sets
+the graph switch independently for each arm.
+
+```toml
+[speculative]
+enabled = true
+nemo_gpu_greedy = true
+nemo_gpu_grammar = true
+nemo_gpu_sampling = true
+nemo_adaptive_mtp = true
+nemo_target_only_at = 4
+nemo_batch_mode = 3
+
+[scheduler]
+short_prefill_first = true
+
+[pipeline]
+nemo_prefill_quads = true
+nemo_timings = true
+```
+
+Set `DIRECT_REF` to the `e13e801` trial binary and
+`GRAPH_TRIAL` to the `e51a43d` trial binary. The synthetic tool responses
+come from the [workload driver](scripts/verify_and_bench.py). This
+example measures timing. Check output parity separately before drawing
+a performance conclusion.
+
+```bash
+PYTHONPATH=scripts python3 - "$NANO_CONFIG" "$DIRECT_REF" "$GRAPH_TRIAL" <<'PY'
+import sys
+from compare_prefill import profiles, status, wait_idle
+from verify_and_bench import run_agentic_workload_gate
+
+config, direct, candidate = sys.argv[1:]
+for binary, enabled in ((direct, False), (candidate, True)):
+    with profiles(binary, config) as (start, _, advance):
+        url = start(dict(idle=2048, decoding=128, steps=2, grid=1024, graphs=enabled))
+        run_agentic_workload_gate(
+            url, status(url)["model_id"], min_turns=2, max_turns=2,
+            target_prompt_tokens=16385, max_tokens=1024, small_tools=True,
+            system_tag="source fixture:" + " green" * 16500,
+        )
+        backend = wait_idle(url)["backend"]
+        print({k: backend[k] for k in (
+            "nemo_graph_captures", "nemo_graph_replays", "nemo_graph_capture_us")})
+        advance()
+PY
+```
+
+Use [native-default sampling trials](README.md#replaying-nano-with-its-native-sampling-defaults)
+for a separate check without explicit sampling filters. Keep those
+results distinct from the fixed-seed top-k comparisons above.
+
+## Updating this record
+
+Follow [the contribution rules](AGENTS.md#required-optimization-documentation).
+Update the relevant section when a comparison, decision or implementation
+changes. A useful entry names the workload and revision, shows the control
+and candidate in the same units, reports parity and costs, and explains
+when to use or revisit the change.
