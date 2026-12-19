@@ -45,6 +45,18 @@ A ready event fences the host copy before its staging buffer can be reused.
 The transfer stream waits for the previous reader's consumed event before
 overwriting a device layer. Both device layers fit in the original scratch.
 
+The [tiled image path](README.md#nano-vision-trials) loads four
+adjacent FP32 inputs and four BF16 weights at a time into padded
+LDS. Matrix width and row count select a 64 × 64, 128 × 64 or
+64 × 128 output tile. The patch grid is even in both dimensions.
+At 64 patches and above, a layout kernel copies K and V into two
+planes in the unused FFN workspace. A Wave64 workgroup processes
+16 queries, or 24 from 2,048 patches. Eight lanes cooperate on each
+query. A separate accumulator per query preserves the online
+softmax order. Below 64 patches the original attention runs.
+The standard non-tiled path remains available. The frame dimensions,
+projection outputs and three-layer cancellation checks are unchanged.
+
 [Optional short-arrival handling](README.md#short-arrivals-and-resource-trials)
 checks the first 64 pending actor commands without blocking the GPU
 submission thread. A queued, uncancelled short text submission can

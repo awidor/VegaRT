@@ -7,6 +7,7 @@ AMD Instinct MI50s. Start with the workload closest to yours. See the
 | Goal | Finding on the tested hardware | Setting to evaluate |
 | --- | --- | --- |
 | Keep short requests responsive during prefill | Mean wait fell from 449 to 292 ms beside three streams. | [Short completed prompts first](#prefill-and-cache-reuse) |
+| Reduce image latency and energy | At 1,280 × 720 the response fell from 19.38 to 6.34 s and board energy from 4.07 to 1.42 kJ. | [Tiled Nano encoder](#native-nano-vision-kernels) |
 | Keep text responsive during image encoding | The first of three short questions waited 142 instead of 1,700 ms. | [Parallel vision without a CU mask](#vision-and-text-concurrency) |
 | Reduce decode transfers | The 72-token sampling trial transferred 1 MiB of dense logits instead of 140 MiB. | [GPU sampling and adaptive drafts](#sampling-and-draft-depth) |
 | Balance throughput and energy | Automatic verification reduced total time by 1.8% and estimated board energy per token by 6.4% across five cases. | [Batch mode 3](#verification-across-two-stages) |
@@ -1093,6 +1094,166 @@ in direct, cooperative, cooperative, direct order. GPU 1 averaged
 7.7–12.9 µs for direct launches and 37.8–57.2 µs for cooperative launch.
 GPU 0 agreed on the ordering. IDs and metadata matched, including ties
 and invalid logits. Retain the two ordinary launches.
+
+## Native Nano vision kernels
+
+Reference `0e9f6ed`, two gfx906 MI50s with a 180 W limit each,
+Wave64, Clang 17 release build without fast math. The candidate only
+changes the tiled [image encoder](kernels/src/nemo_vision.cu).
+Model weights, patch grid, resize policy, attention mask, frame
+selection and text scheduling are identical. These tests use fixed
+high clocks, a dedicated host, a warm file cache, synthetic images
+and a private loopback server. See [commands](README.md#nano-vision-trials).
+
+### Visual attention and projections
+
+The original online softmax visited every key with a wave of 64
+lanes per query and head. At 4,784 patches each of 30 blocks spent
+about 498 ms on attention alone. Keeping two or four queries in
+one wave saved roughly half. Assigning consecutive workgroups to
+the same head without changing memory layout could instead take
+5,881 ms with one query. A head-major copy reduced this to 298 ms.
+A single exponential with magnitude of the score difference looked
+algebraically equivalent, but the four-patch check caught a rounding
+difference. It was rejected before timing. Retain both exponentials,
+the order of keys and the exact reduction tree.
+
+The [selected kernels](kernels/include/nemo_vision_tiles.cuh) use
+eight lanes per query. Each lane handles eight pairs of components
+and folds the outer XOR reductions with explicit FP32 rounding.
+The final three steps use subwave swizzles. Consecutive queries reuse
+keys and values. The large tile uses 199 VGPRs and the smaller one
+125, at most one or two waves per SIMD by register count. Measured
+throughput improved despite lower occupancy. A four-lane experiment
+won at 432 patches but was slower at 1,196 and 12,100. Reordering
+keys and values uses existing FFN workspace. No additional KV
+capacity, inter-device copies or persistent buffers are required.
+
+Median HIP event times in ms for one attention pass on GPU 0,
+including the layout conversion. GPU 1 is an isolated cross-check.
+The serving encoder runs on GPU 0. Four alternating rounds after two
+warmups per arm, six repeats below 513 patches, three through 2,000,
+one above. The maximum uses two rounds on GPU 0. All measured arms
+matched finite outputs bit for bit.
+
+| Patches | GPU 0 reference / selected | GPU 1 reference / selected |
+| ---: | ---: | ---: |
+| 4 | 0.005 / unchanged | 0.005 / unchanged |
+| 64 | 0.066 / 0.065 | 0.067 / 0.065 |
+| 432 | 2.59 / 0.76 | 2.56 / 0.75 |
+| 1,196 | 25.05 / 5.13 | 25.09 / 5.08 |
+| 2,048 | 83.23 / 13.51 | 83.04 / 13.26 |
+| 4,784 | 498.41 / 73.82 | 498.57 / 72.51 |
+| 12,100 | 3,306.60 / 460.27 | – |
+
+The BF16 matrix sweep compares a 64 × 64 scalar tile with
+vector loads and 128 × 64, 64 × 128 and 128 × 128 alternatives.
+It retains FP32 accumulation in the original order. At 4,784 rows
+on GPU 0, the 2,048-column square projection fell from 6.79 to
+5.78 ms, the expansion from 19.42 to 15.94 and the contraction
+from 20.00 to 16.75 including residual initialization. The patch
+projection fell from 1.78 to 1.33 ms. The widest square tile used
+more LDS and did not win. Four alternating rounds with four repeats
+up to 2,000 rows and two above. Patch tails include 588 columns.
+All 875 library kernels and 73 benchmark kernels audited at zero
+scratch bytes.
+
+### Vision comparison in the full model
+
+Two pairs in reference, candidate, candidate, reference order.
+Eight slots, 1,048,576 positions, 64 GiB private L3, parallel tiled
+vision, no CU mask, timings on, adaptive MTP, bounded short admission,
+yielding enabled and buffered transfers from 64 rows. Each new
+profile starts with an unloaded encoder and empty caches. Greedy,
+thinking off, up to eight output tokens. Use the same synthetic JPEG
+with contrasting details for each arm. Measure through the complete
+response, then repeat warm outside the energy interval. Power samples
+integrate both boards at about 50 ms intervals. CPU and the rest of
+the host are excluded.
+
+| Image | Response s, reference / candidate | Encoder s | Board J |
+| --- | ---: | ---: | ---: |
+| 320 × 240 | 1.029 / 1.008 | 0.664 / 0.640 | 180 / 176 |
+| 640 × 360 | 2.410 / 1.774 | 1.758 / 1.120 | 496 / 357 |
+| 1,280 × 720 | 19.381 / 6.345 | 17.668 / 4.633 | 4,065 / 1,420 |
+| 1,540 × 1,540 | 103.264 / 23.811 | 98.984 / 19.518 | 21,393 / 5,205 |
+
+The last row is one pair at 3,025 merged image tokens. The other
+rows are means of two runs. At 1,280 × 720 the two reference times
+were 19.375 and 19.387 s, the candidate 6.345 and 6.344 s. The
+corresponding energies were 4.061 and 4.070 kJ versus 1.420 and
+1.419 kJ. Total latency fell 67.3% and board energy 65.1%. At
+320 × 240 the change was small, and one pair used more energy.
+The repeated HD request reused 1,248 of 1,253 prompt tokens and took
+65–68 ms on the candidate. No second encoding ran. All response
+digests including top-five logprobs matched the reference.
+
+**Concurrent text.** The same build order, independent red images, three
+short arithmetic requests at fixed offsets (50, 450 and 800 ms for
+640 × 360, 50, 1,350 and 2,400 ms for HD). Each run finished all three
+questions before encoding ended. HD image times fell from 19.48 / 19.42
+to 6.35 / 6.34 s. The slowest question per run waited 2,549 / 2,469
+versus 405 / 406 ms. The earliest reference question varied widely
+(123 / 1,280 ms), so not every individual question improved. The
+two boards used 4.15 / 4.08 versus 1.47 / 1.48 kJ with concurrent text.
+Free device memory stayed above 748 and 1,954 MiB, respectively.
+The fixed image workspace remains 1,408 MiB on the first device.
+
+**Other paths.** Clippy passed with and without HIP, 244 workspace
+tests, seven example tests, 38 Python tests and the Nano device tests passed. All five
+live paths matched a non-drafting reference with zero maximum logprob
+difference. Alias, structured output, decisions, eight-way sampling,
+positive-temperature distribution, parked state, radix, L2, L3, vision
+unload and reload passed. The two-turn synthetic tool workload
+(temperature 1, top-p 0.95, top-k 20, thinking high, up to 1,024
+output tokens per turn) reused 17,656 tokens in the second turn.
+All four ordered output digests matched, including arguments and
+reasoning. Every run transferred 123,159,296 KV bytes and 664,731,648
+state bytes to the host with two L3 writes. The first turn took
+23.641 / 23.666 versus 23.648 / 23.635 s to first output. Accepted
+drafts were 166/241 and 166/240 versus 166/241 and 157/234. No
+text-only speedup is inferred.
+
+### Separating encoder costs
+
+To isolate the gains, use a temporary build of
+[vision_forward](kernels/src/nemo_vision.cu) with independent switches
+on the new matrix dispatch and head-major attention. Keep tiled layer
+uploads on in every case. Read the vision section at the end of the
+native pack and verify its length against the patch, 30 encoder layers
+and projector layouts. Run three layers per slice, one nonblocking
+stream, the normal 1,408 MiB workspace and two pinned 128 MiB buffers.
+Set input float at index `j` to
+`sinf(j*0.017f)*1.75f+cosf(j*0.043f)`. Time the complete encoder
+including transfers in order reference, matrix only, attention only,
+both, then reverse. Compare every output float bitwise and reject
+non-finite results before interpreting the times.
+
+| Padded grid | Reference ms | Matrix only | Attention only | Both |
+| --- | ---: | ---: | ---: | ---: |
+| 28 × 28 | 527 | 457 | 465 | 457 |
+| 336 × 252 | 599 | 567 | 548 | 526 |
+| 644 × 364 | 1,686 | 1,610 | 1,117 | 1,046 |
+| 1,288 × 728 | 17,805 | 17,385 | 5,096 | 4,671 |
+
+All four cases matched at every output, including 3,674,112 floats
+per HD pass. One additional pair at 1,540 × 1,540 took 99.387 /
+19.546 s for the encoder. All 9,292,800 output floats were bitwise
+identical, with no non-finite values and zero relative L2 error. The first tiny image includes startup variability.
+Transfers of the full 3,339,485,184-byte tower through a single pinned
+128 MiB buffer took 561–570 ms in four serialized trials. Some of that
+work already overlaps compute in the serving path. Keeping the full
+tower resident would exceed the observed memory margin. Direct
+peer copies were unavailable in both directions. Splitting the
+encoder across two devices was not tested. That would compete with
+text and require separate latency, memory and energy checks.
+
+Keep the new kernels in the existing tiled path. Revert to the
+reference revision to keep the previous tiled implementation or
+disable tiled vision for the original staged path. No image resolution,
+model precision or consumer policy changed. The synthetic checks
+establish numerical parity and service performance on the stated
+fixtures. Field image recognition accuracy was not evaluated.
 
 ## Vision and text concurrency
 

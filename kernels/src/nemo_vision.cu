@@ -1,4 +1,4 @@
-#include "nemo.cuh"
+#include "nemo_vision_tiles.cuh"
 #include <cstring>
 
 namespace nemo {
@@ -96,6 +96,20 @@ struct LayerUpload {
     }
 };
 inline void dense(bool tiled, Stream s, int n, float *y, const float *x, Matrix w, bool residual = false) {
+    if (tiled && w.rows % 128 == 0 && w.cols % 4 == 0) {
+        auto launch = [&]<int R, int C>() {
+            dim3 grid(w.rows / (16 * C), (n + 16 * R - 1) / (16 * R));
+            vision_mm<R, C, true><<<grid, dim3(16, 16), 0, s>>>(
+                y, x, reinterpret_cast<const uint16_t *>(w.data), n, w.rows, w.cols, residual);
+        };
+        if (n < 384 || w.cols == 6144)
+            launch.template operator()<4, 4>();
+        else if (w.cols == 588 || w.cols == H)
+            launch.template operator()<4, 8>();
+        else
+            launch.template operator()<8, 4>();
+        return;
+    }
     if (tiled && w.rows % 64 == 0) {
         mm_tile<<<dim3(w.rows / 64, (n + 63) / 64), dim3(16, 16), 0, s>>>(
             y, x, reinterpret_cast<const uint16_t *>(w.data), n, w.rows, w.cols, residual);
@@ -206,9 +220,27 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
         dense(tiled, s, n, v, tmp, w.v);
         rotate<<<n * 16, 64, 0, s>>>(reinterpret_cast<float2 *>(q), reinterpret_cast<float2 *>(k),
                                      width / 14);
-        visual_attention<<<n * 16, 64, 0, s>>>(reinterpret_cast<float2 *>(tmp), reinterpret_cast<float2 *>(q),
-                                               reinterpret_cast<float2 *>(k), reinterpret_cast<float2 *>(v),
-                                               n);
+        auto *dst = reinterpret_cast<float2 *>(tmp);
+        auto *queries = reinterpret_cast<float2 *>(q);
+        auto *keys = reinterpret_cast<float2 *>(k);
+        auto *values = reinterpret_cast<float2 *>(v);
+        if (tiled && n >= 64) {
+            // Patch grids have even width and height. Both streams are
+            // packed into 2*n*V floats within the 3*n*V FFN scratch.
+            auto *packed = reinterpret_cast<float2 *>(mid);
+            head_major<<<n * 16, 64, 0, s>>>(packed, keys, values, n);
+            auto launch = [&]<int K, int Q>() {
+                constexpr int per = 8 * Q;
+                attention_fold<K, Q><<<dim3((n + per - 1) / per, 16), 64, 0, s>>>(
+                    dst, queries, packed, packed + n * (V / 2), n);
+            };
+            if (n >= 2048)
+                launch.template operator()<2, 3>();
+            else
+                launch.template operator()<1, 2>();
+        } else {
+            visual_attention<<<n * 16, 64, 0, s>>>(dst, queries, keys, values, n);
+        }
         dense(tiled, s, n, x, tmp, w.o, true);
         norm(s, n, tmp, x, w.ffn);
         dense(tiled, s, n, q, tmp, w.gate);

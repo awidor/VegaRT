@@ -148,7 +148,7 @@ if(VEGART_BUILD_TESTS)
 
     # Routed-MoE prefill / decode microbenchmarks; their --parity-only modes are bitwise parity tests
     # (prefill schedules vs each other, decode Lever 2A fast kernels vs the legacy kernels).
-    foreach(bname IN ITEMS bench_nemo_cooperative bench_nemo_hardware bench_nemo_prefill bench_nemo_q8 bench_moe_prefill bench_moe_decode bench_decode_micro bench_mmvq_decode bench_mmq_prefill
+    foreach(bname IN ITEMS bench_nemo_cooperative bench_nemo_hardware bench_nemo_prefill bench_nemo_q8 bench_nemo_vision bench_moe_prefill bench_moe_decode bench_decode_micro bench_mmvq_decode bench_mmq_prefill
                           bench_host_sync bench_qsa_prefill)
         set(moe_bench_src "${CMAKE_CURRENT_SOURCE_DIR}/tests/${bname}.cu")
         set_source_files_properties(${moe_bench_src} PROPERTIES LANGUAGE HIP)
@@ -159,7 +159,7 @@ if(VEGART_BUILD_TESTS)
         )
     endforeach()
     # Build the larger experimental sweep only on explicit request.
-    set_target_properties(bench_nemo_q8 PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    set_target_properties(bench_nemo_q8 bench_nemo_vision PROPERTIES EXCLUDE_FROM_ALL TRUE)
     add_test(NAME test_moe_prefill_schedule_parity COMMAND bench_moe_prefill --parity-only)
     add_test(NAME test_moe_decode_fast_parity COMMAND bench_moe_decode --parity-only)
     # M9 decode micro-kernels (router / GDN alpha-beta + recurrence / DFlash2 conv2 / planar Q6_K) vs legacy, 0 bit diffs.

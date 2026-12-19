@@ -452,6 +452,38 @@ timed short batches. Use `--capped` to compare standard admission with
 The optional `--combined` flag adds this policy and yielding to the
 buffered arm in link or tool trials.
 
+### Nano vision trials
+
+The tiled Pixtral path uses [shape-dependent BF16 matrix tiles and
+head-major attention](OPTIMIZATIONS.md#native-nano-vision-kernels).
+Use the same full-context isolated trial profile as the Q8 tests.
+Build a separate reference example at `0e9f6ed` and set `DIRECT_REF`
+to its absolute path. The Python comparison requires Pillow.
+The largest image takes substantially longer on the reference.
+
+```bash
+cmake --build kernels/build --target audit_zero_spill bench_nemo_vision
+python3 kernels/scripts/audit_zero_spill.py kernels/build/CMakeFiles/bench_nemo_vision.dir/tests/bench_nemo_vision.cu.o
+HIP_VISIBLE_DEVICES=0 kernels/build/bench_nemo_vision
+HIP_VISIBLE_DEVICES=1 kernels/build/bench_nemo_vision
+HIP_VISIBLE_DEVICES=0 kernels/build/bench_nemo_vision --large
+cargo build --release -p vegart-cli --features hip --example prefill_trials
+opts=(--config "$NANO_CONFIG" --reference "$DIRECT_REF" --candidate target/release/examples/prefill_trials --probe kernels/build/bench_nemo_hardware)
+python3 scripts/compare_nano_vision.py "${opts[@]}" --suite image --rounds 2
+python3 scripts/compare_nano_vision.py "${opts[@]}" --suite concurrent --rounds 2
+python3 scripts/compare_nano_vision.py "${opts[@]}" --suite large --rounds 1
+```
+
+The [device sweep](kernels/tests/bench_nemo_vision.cu) checks every
+output against arm zero before timing. The columns following `PREFILL`
+are operation, patches or rows, width, arm, round and microseconds.
+Attention arms 1–5 use (keys, queries per subwave) of (1,2), (2,3),
+(1,1), (2,2), (1,4). The largest sweep runs arms 0–2. Matrix arms
+1–6 use vector 64 × 64, scalar 128 × 64 and 64 × 128, then vector
+128 × 64, 64 × 128 and 128 × 128. Check for `VISION PASS`.
+[Full-model runs](scripts/compare_nano_vision.py) compare response
+digests including top-five logprobs and validate warm image reuse.
+
 ### Dense Q8 trials
 
 The [Q8 sweep](kernels/tests/bench_nemo_q8.cu) is an explicit build target.
