@@ -211,6 +211,39 @@ For a cold long-prompt comparison across two independent caches, pass a fresh
 `--baseline-file` uses the saved prefix. A cache hit that leaves only one
 prefill sweep still fails the chunking check.
 
+### Replaying Nano with its native sampling defaults
+
+[The default-sampling suite](scripts/compare_nano_defaults.py) runs the
+same requests on a known-good binary and a candidate. It reads the effective
+defaults from `/props` and sends no sampling filters or penalties. A paired
+seed lets the two builds draw the same random numbers. The JSONL records
+contain timings, token counts, cache and transfer counters, and SHA-256
+digests of the requests and responses. The comparison covers text, reasoning,
+tool arguments, finish reasons, token counts and the requested logprobs.
+
+Use an isolated pair of GPUs, the same source fixtures and the same config
+for both runs. The full suite needs eight slots, 16,384 L1 blocks, a
+1,048,576-token context, RAM and NVMe caching, vision and Python Pillow.
+Pass the serving scheduler's idle budget, decoding budget and step count
+in `--scheduler`. For example, with 2048, 128 and 2, respectively, run
+
+```bash
+cargo build --release -p vegart-cli --features hip --example prefill_trials
+opts=(--config /path/to/nano.toml --scheduler '{"idle":2048,"decoding":128,"steps":2}')
+python3 scripts/compare_nano_defaults.py "${opts[@]}" \
+  --binary /path/to/baseline/prefill_trials > baseline.jsonl
+python3 scripts/compare_nano_defaults.py "${opts[@]}" \
+  --reference baseline.jsonl > candidate.jsonl
+```
+
+Only use a baseline from a successful run. Select cases with `--suite`
+(`short`, `structured`, `cache`, `batch`, `agent`, `vision`, `decode`).
+The cache trial disables slot parking to exercise RAM and NVMe restores.
+The agent reads cache source files, requests a test run, receives a
+simulated result and answers two follow-ups with over 16k cached tokens.
+No generated tool calls are executed. Use repeated `--arm` JSON arguments
+with `--rounds 2` to compare execution settings in alternating order.
+
 ### Comparing Nano scheduler settings
 
 Use a dedicated GPU window and an unauthenticated local Nano configuration
