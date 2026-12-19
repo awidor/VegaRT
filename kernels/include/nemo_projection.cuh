@@ -1,5 +1,8 @@
 #pragma once
 #include "nemo.cuh"
+#ifdef VEGART_NEMO_Q8_TRACE
+#include "../tests/nemo_q8_trace.cuh"
+#endif
 
 namespace nemo {
 // Signed Q8 activations scaled independently per group of 32. MXFP4 pairs are
@@ -25,6 +28,28 @@ inline Act pack(Stream s, float *work, const float *x, int count, bool paired) {
     quantize<<<count / 256, 256, 0, s>>>(a, x, paired);
     return a;
 }
+// One 32-value block per eight lanes. Keep the same divisor and rounding
+// as quantize; paired MXFP4 activations never go through this path.
+__global__ void pack4(Act a, const float4 *input) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float4 v = input[i];
+    float d = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x101F>(d));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x081F>(d));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x041F>(d)) * (1.f / 127.f);
+    if (!(i & 7))
+        a.scale[i / 8] = d;
+    auto byte = [&](float x) { return d == 0 ? 0u : unsigned(int(rintf(x / d))) & 255u; };
+    reinterpret_cast<unsigned *>(a.q)[i] =
+        byte(v.x) | (byte(v.y) << 8) | (byte(v.z) << 16) | (byte(v.w) << 24);
+}
+
+inline Act vector_pack(Stream s, float *work, const float *x, int count) {
+    Act a{reinterpret_cast<Group32 *>(work), work + count / 4};
+    pack4<<<count / 256, 64, 0, s>>>(a, reinterpret_cast<const float4 *>(x));
+    return a;
+}
+
 __device__ __forceinline__ int dot32(Group32 q, Group32 x) {
     int v = vega_sdot4(q.lo.x, x.lo.x, 0);
     v = vega_sdot4(q.lo.y, x.lo.y, v);
@@ -93,12 +118,17 @@ template <bool activate> __global__ void matvec(float *out, Matrix w, Act a) {
         out[row] = activate ? relu2(sum) : sum;
 }
 template <int tokens, int lanes, int cols = 0, int threads = 256, int rows = 2,
-          int unroll = 1, int N>
+          int unroll = 1, bool striped = false, int N>
 __global__ void __launch_bounds__(threads, 1)
     dense_tile(Bundle<N> bundle, Act a, int n, bool activate) {
     constexpr int groups = threads / lanes;
     constexpr int parts = (cols == 768 ? 32 : 64) / lanes;
-    int row = blockIdx.x * (groups * rows) + threadIdx.x / lanes;
+    // A stripe revisits a small range of weights across token tiles
+    // before advancing in z. Each output still has a single writer.
+    int block = blockIdx.x;
+    if constexpr (striped)
+        block += blockIdx.z * gridDim.x;
+    int row = block * (groups * rows) + threadIdx.x / lanes;
     int lane = threadIdx.x % lanes, first = blockIdx.y * tokens;
     Projection op = bundle.ops[0];
 #pragma unroll
@@ -149,16 +179,32 @@ __global__ void __launch_bounds__(threads, 1)
 }
 // The bundled GDP and attention projections all take H inputs. Single
 // matrices select their input width in linear() below.
-template <int N, int cols = H>
+template <int N, int cols = H, bool tuned = true>
 inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, bool activate = false) {
     int rows = 0;
     for (auto op : b.ops)
         rows += op.w.rows;
-    Act a = pack(s, work, x, n * b.ops[0].w.cols, false);
+#ifdef VEGART_NEMO_Q8_TRACE
+    trace::ProjectionTrace sample(s, b.ops[0].w.cols, rows, N);
+#endif
+    int count = n * b.ops[0].w.cols;
+    Act a = tuned && count >= 131072 ? vector_pack(s, work, x, count) : pack(s, work, x, count, false);
+#ifdef VEGART_NEMO_Q8_TRACE
+    sample.packed();
+#endif
     auto launch = [&]<int tokens, int lanes, int threads = 256, int outputs = 2, int unroll = 1>() {
         constexpr int per_cta = (threads / lanes) * outputs;
-        dim3 grid(rows / per_cta, (n + tokens - 1) / tokens);
-        dense_tile<tokens, lanes, cols, threads, outputs, unroll>
+        constexpr bool stripe = tuned && tokens >= 8 && cols != 768;
+        int blocks = rows / per_cta;
+        dim3 grid(blocks, (n + tokens - 1) / tokens);
+        if constexpr (stripe) {
+            constexpr int span = cols == 12288 ? 16 : cols == 1536 ? 64 : 32;
+            if (n >= 16 && blocks % span == 0) {
+                grid.x = span;
+                grid.z = blocks / span;
+            }
+        }
+        dense_tile<tokens, lanes, cols, threads, outputs, unroll, stripe>
             <<<grid, threads, 0, s>>>(b, a, n, activate);
     };
     if (n == 1) {
@@ -179,7 +225,13 @@ inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, boo
     // or multiplies a fourth activation. Long tiles reuse each weight for
     // eight tokens and avoid unrolling the wide projections.
     auto verify = [&]<int tokens>() {
-        if constexpr (cols == 4096)
+        if constexpr (tuned && (cols == 4096 || (cols == 12288 && tokens == 2)))
+            launch.template operator()<tokens, 64, 256, 2, 2>();
+        else if constexpr (tuned && cols == H && N == 1 && tokens == 2)
+            launch.template operator()<tokens, 32, 128, 1, 2>();
+        else if constexpr (tuned && cols == 768 && tokens == 4)
+            launch.template operator()<tokens, 16, 128, 2, 2>();
+        else if constexpr (cols == 4096)
             launch.template operator()<tokens, 32, 128, 2, 4>();
         else if constexpr (cols == 1536)
             launch.template operator()<tokens, 16, 256, 2, 4>();

@@ -18,6 +18,17 @@ pipeline runs 21 steps on GPU 0 and 19 on GPU 1. Stage 1 also loads the
 embedding when drafting is enabled. The stages share one logical block
 pool and store their own local KV and index data for each token.
 
+[Dense Q8 projections](OPTIMIZATIONS.md#dense-q8-after-cache-recency)
+pack each shared input once, using a scale per 32 values. Large inputs
+use four values per lane. During prefill the grid can traverse a stripe
+of output blocks across successive token tiles before advancing to the
+next stripe. This retains the original weight layout, block scaling and
+reduction order. Short verification windows use width-specific Wave64
+partitions. The single-token matvec, MXFP4 experts, BF16 projections
+and vocabulary head retain separate paths. The optional
+[Q8 diagnostic build](README.md#dense-q8-trials) synchronizes at stage
+boundaries and requires direct launches.
+
 The pack stays mapped read-only. Each stage alternates between two 1 MiB
 pinned host buffers. While the GPU reads one buffer, the CPU fills the
 other. A stream event protects both the source and destination until the

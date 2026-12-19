@@ -507,6 +507,298 @@ these comparisons requires a test build with both dispatch paths.
 | 32 | Vocabulary branch of `precise` |
 | 64 | Attention logits and value gathering |
 
+## Dense Q8 after cache recency
+
+The reference is `5a6831a`. The previous 574–581 ms saving compares
+two older kernel sets. The measurements below isolate the remaining
+cost of dense Q8 and the incremental benefit of changing this path.
+
+The [layer sequence](kernels/include/nemo.cuh), [layout](kernels/include/nemo_layout.inc)
+and [forward pass](kernels/src/nemo.cu) give the following counts per
+target invocation, independent of the number of input rows. A bundle uses
+one activation pack and one projection launch. The draft column is per
+additional proposal pass on stage 1. Target passes already populate draft
+keys and values. The vocabulary projection, embedding lookup, BF16 gates,
+index projections and MXFP4 experts are outside these counts.
+
+| Outputs per matrix | Input columns | Stage 0 | Stage 1 | Draft |
+| --- | ---: | ---: | ---: | ---: |
+| 3072 + 9216 + 4608 + 1536 | 3072 | 17 | 15 | 0 |
+| 3072 | 1536 | 17 | 15 | 0 |
+| 4096 + 256 + 256 | 3072 | 4 | 4 | 1 |
+| 3072 (attention and shared expert) | 4096 | 19 | 17 | 2 |
+| 12288 | 3072 | 2 | 2 | 0 |
+| 3072 | 12288 | 2 | 2 | 0 |
+| 768 | 3072 | 15 | 13 | 1 |
+| 3072 | 768 | 15 | 13 | 1 |
+| 4096 | 3072 | 15 | 13 | 1 |
+| 3072 | 6144 | 0 | 1 | 1 |
+| 256 + 256 | 3072 | 0 | 1 | 0 |
+| **Total** | | **106** | **96** | **7** |
+
+Counting each weight once with its FP16 scale per 32 bytes gives
+1,772.25 and 1,608.09 MiB per target pass and 76.50 MiB per draft.
+At 128 rows, 75.4% and 74.2% of target dot work has 3,072 columns.
+Actual HBM traffic depends on tile reloads and cache reuse. In the
+[trace summary](scripts/nano_q8_trace.py), weight GB/s counts one logical
+read per matrix. Dot TOP/s counts two operations per live element and
+excludes scaling, reduction and padded rows. Both divide by projection
+time alone. The stage share includes packing. Never sum overlapping
+stage intervals to infer wall time.
+
+**Compiler screen.** Clang 17, gfx906 Wave64, release flags without fast
+math. The initial benchmark object failed the zero-spill gate on 51
+specializations. In particular, unrolling by two at 6,144 columns,
+eight tokens, 32 lanes, two outputs and 128 threads cost 1,216 bytes.
+The new three-block traversal also spilled without explicit launch
+bounds. The revised version specifies 128 threads and limits the tiles to
+six tokens for two outputs or four tokens for four outputs. The
+sweep skips the second unroll on long tiles and at 6,144 columns. A remaining 84-byte spill at 1,536 columns
+disappeared with 32 instead of 16 lanes for eight tokens. All 295 kernels
+in the revised Q8 test object audited at zero bytes. No spilling variant
+was timed.
+
+| Kernel | VGPRs | Register-only waves/SIMD estimate |
+| --- | ---: | ---: |
+| Reference pack / four-value pack | 9 / 13 | 10 / 10 |
+| Single-row matvec | 47 | 5 |
+| Reference 3,072-column prefill, single / bundled | 121 / 127 | 2 / 2 |
+| Three-block prefill, single / bundled | 222 / 225 | 1 / 1 |
+| Reference 12-token tile at 4,096 or 12,288 columns | 59 | 4 |
+
+The [three-block kernel](kernels/tests/nemo_q8_trials.cuh) keeps 32
+lanes active across 96 blocks. For each lane it processes offsets 0 and
+64 with the original FMA sequence, then adds offset 32 with separate
+rounding before the subwave reduction. The higher register count limits occupancy. The four-value activation pack uses eight lanes
+per scale, the same FP32 division and round-to-nearest-even, and separate
+tests for zero groups and half-way values. No weight format changes.
+
+### Stage attribution and dispatch choice
+
+A separate instrumented reference used direct launches on both 180 W
+cards. The 2,341-token cold prefill ran 18 steps of 128 rows, one of
+32 and one of five on each stage. The following times include device
+event overhead. The extra markers and synchronization change the
+execution schedule. These shares describe the instrumented forward
+passes only.
+
+| Stage | Calls | Pack ms | Projection ms | Forward ms | Q8 share |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2,120 | 30.95 | 1,214.03 | 2,691.05 | 46.26% |
+| 1 | 1,920 | 28.57 | 1,107.64 | 2,460.33 | 46.18% |
+
+Across the five fixed-depth cases below, Q8 including packing accounted
+for 57.7 / 47.9% of stage 0 / 1 at one target row, 53.2 / 44.0% at two,
+45.6 / 38.7% at three and 46.2 / 38.2% at four. Proposal passes on stage
+1 spent 12.3% in this path. For the largest bundle, one row reached
+706 GB/s logical weight throughput on both devices. At 128 rows the
+same projection reached 7.43 TOP/s on each, with 30.8 GB/s of unique
+weights. A streaming matvec already reads weights once. The wider
+workloads can reuse weights across token tiles. No HBM performance
+counters were collected.
+
+The [selected dispatch](kernels/include/nemo_projection.cuh) keeps
+the one-row path and changes three independent operations.
+
+- **Prefill.** Group consecutive output workgroups in grid x. Reuse
+  their weight range across token tiles in y before advancing in z.
+  Compute the original output block as `x + z * gridDim.x`. At 16 or
+  more rows use 32 workgroups per stripe, 64 for 1,536 columns and 16
+  for 12,288. Keep the original grid at 768 columns or if the stripe
+  does not divide the block count. Neither the matrix layout nor the
+  dot product changes. The 3,072-column path retains 121–127 VGPRs.
+- **Pack.** At 131,072 or more input values use four FP32 values per
+  lane. Smaller packs retain the scalar path. The launch control
+  measured 1.69 / 1.78 µs. For one 3,072-value row the vector variant
+  was about 4% slower in the initial sweep.
+- **Verification.** At 4,096 columns use 64 lanes, 256 threads and
+  unroll two for two through four rows. With three rows VGPR use fell
+  from 186 to 97, raising the register limit from one to two waves
+  per SIMD. Use this same tile at 12,288 columns for two rows. Unroll
+  twice for two rows on single 3,072-column matrices. At 768 columns
+  and four rows use two outputs per group of 16 lanes.
+
+**Rejected alternatives.** At 128 rows the 96-block traversal cost
+51–66% more than the reference for the largest bundle. A second
+sweep tried 64, 128 and 256 threads, 16 or 32 lanes, 6–16 tokens and
+1–4 outputs. Increasing the eight-token, two-output, 32-lane tile to
+12 or 16 tokens cost 33% or 41% on the same bundle. Keeping the tile
+and varying the grid was more effective. In two extra sweeps, vary
+the stripe span through powers of two from 1 to 512, halving until
+divisible. Keep scalar packing, six alternating rounds of eight
+repetitions and the original tile. At 128 rows spans 32 and 64 both
+saved about 11% for the largest bundle. A span of 256 lost that gain.
+The wider tile and span sweeps used temporary benchmark builds.
+
+**Selected microbenchmarks.** Six rounds alternating order, medians in
+µs, stock / selected, including packing for all matrix rows. Use
+`--selected` for eight repetitions per interval at 32 or more rows and
+30 below. Each device matched all 12 shapes at 16 row counts, including
+incomplete tiles, with finite bitwise-identical outputs. The pack test
+also compared bytes and scales for 66 shapes on each GPU.
+
+| Operation | Rows | GPU 0 | GPU 1 |
+| --- | ---: | ---: | ---: |
+| Pack only, 3,072 columns | 128 | 7.33 / 5.42 | 7.33 / 5.41 |
+| GDP bundle | 128 | 2,199 / 1,963 | 2,170 / 1,935 |
+| GDP output | 128 | 266 / 246 | 257 / 240 |
+| QKV | 128 | 537 / 497 | 520 / 486 |
+| 4,096 columns | 128 | 526 / 481 | 520 / 472 |
+| Dense up | 128 | 1,693 / 1,511 | 1,666 / 1,487 |
+| Dense down | 128 | 1,357 / 1,267 | 1,335 / 1,252 |
+| Shared up | 128 | 539 / 492 | 543 / 496 |
+| Draft input | 128 | 729 / 643 | 737 / 662 |
+| Dense up | 2 | 77.09 / 59.88 | 76.82 / 59.51 |
+| 4,096 columns | 3 | 33.24 / 29.01 | 32.97 / 29.18 |
+| 768 columns | 4 | 12.82 / 11.02 | 12.84 / 11.05 |
+
+At 128 rows the GDP bundle won 11 of 12 pairs. GPU 0 ranged from
+1,883–2,217 to 1,906–1,987 µs, GPU 1 from 1,894–2,193 to
+1,876–1,964 µs. The small KV bundle showed no consistent gain.
+The unchanged 768-column prefill varied by less than 1% in median.
+
+**Protocol.** Follow the [Q8 build and trial instructions](README.md#dense-q8-trials).
+Run the synthetic sweep separately on both exclusive MI50s at 180 W each.
+Use six alternating rounds, two warmups per arm, 6 repetitions at 32 or
+more rows and 20 below, 40 for packing and 200 for the single-store launch
+control. The latter measures amortized dispatch plus minimal device work.
+Compare paired spreads and both devices before trying a shape-specific
+dispatch in a separate full build.
+
+For full-model timing use the unchanged reference and the selected build
+without tracing, in alternating order with at least two rounds. Use the
+eight-slot profile above, direct launches, GPU timings, parallel vision,
+64 GiB private L3, recency tracking and shadow budgets. Start each case
+cold. Use 2,341 prompt tokens and 72 output tokens, greedy with two
+drafts, then 37 and 72 at depths 1, 2, 3 and 0. Repeat the two-turn
+[tool workload](#two-turn-tool-workload) with a warm second turn and
+adaptive MTP. For two slots submit a short question during a cold long
+prefill. At three through eight add one through six concurrent seeded
+and greedy streams, then replay the long prompt warm. Compare identical
+outputs, cache state, acceptance, TTFT, rates, stream gaps, transfer
+volume, peak memory and energy.
+
+### Full-model Q8 measurements
+
+Four pairs of builds without Q8 tracing ran in reference/candidate order
+on even rounds starting at zero, reversed on odd rounds. Each build
+ran the cold cases in the same order. Only the dense Q8 path changed.
+The reference executable reproduced the original release byte for
+byte. Measurements include local HTTP and the same GPU stage counters
+in both builds. Tables show medians with observed minima and maxima.
+
+| 2,341 input, 72 output, two drafts | Reference | Selected |
+| --- | ---: | ---: |
+| Time to first content (ms) | 3,221 [3,217–3,230] | 3,076 [3,076–3,077] |
+| Prefill (tokens/s, busy time) | 729 [727–730] | 762.82 [762.54–763.34] |
+| Decode (ms) | 562 [562–569] | 560 [559–562] |
+| Decode (tokens/s) | 126.24 [124.72–126.36] | 126.73 [126.33–126.97] |
+| Mean interval (ms/token) | 7.92 | 7.89 |
+| Total (ms) | 3,786 [3,782–3,792] | 3,637 [3,636–3,639] |
+| Estimated board energy (J) | 1,075 [1,068–1,119] | 1,066 [1,057–1,093] |
+
+All four pairs improved first-content latency by 140–153 ms, or 4.5%
+at the medians. Total time fell 3.9%. Each accepted 47 of 47 drafts.
+Each run transferred 15,240,448 KV bytes and 94,961,664 state bytes
+to the host. Integrated board power sampled at 50 ms intervals
+corresponds to 14.94 / 14.81 kJ per 1,000 output tokens including
+prefill. The energy ranges overlap.
+
+| 37 input, 72 output | Decode ms, reference | Decode ms, selected | Tokens/s, ref / selected | Accepted per run |
+| --- | ---: | ---: | ---: | ---: |
+| No drafts | 866.75 [865.85–907.99] | 866.97 [865.35–869.24] | 81.91 / 81.89 | 0/0 |
+| One draft | 636.96 [635.52–638.40] | 624.42 [619.50–626.83] | 111.47 / 113.71 | 35/36 |
+| Two drafts | 549.24 [547.96–551.03] | 546.11 [544.98–548.67] | 129.27 / 130.01 | 46/48 |
+| Three drafts | 510.66 [507.38–515.67] | 508.84 [507.99–512.28] | 139.04 / 139.53 | 52/55 |
+
+The one-draft result separated cleanly. The other short decode
+ranges overlap, including target-only decode. Keep adaptive MTP
+and its existing load thresholds. No change to sampling or weights
+is required for these results.
+
+**Long tool dialog.** Two runs per binary in reference, selected,
+selected, reference order. Temperature 1, top-p 0.95, top-k 20,
+thinking high, up to 1,024 completion tokens per turn and adaptive
+MTP. Each first turn used 17,657 input tokens and generated 84.
+The next reused 17,656 of 19,018 and generated 290. Each dialog
+wrote two private L3 entries without evictions and transferred
+123,159,296 KV and 664,731,648 state bytes to the host.
+
+| Measure | Reference, both runs | Selected, both runs |
+| --- | ---: | ---: |
+| First turn TTFT (s) | 24.788 / 24.787 | 23.740 / 23.721 |
+| New tokens per second to first output | 712 / 712 | 744 / 744 |
+| Second turn TTFT (s) | 2.183 / 2.191 | 2.094 / 2.104 |
+| Decode across turns (tokens/s) | 89.10 / 89.09 | 89.95 / 89.25 |
+| Mean interval (ms/token) | 11.22 / 11.22 | 11.12 / 11.20 |
+| Longest stream event gap (ms) | 450 / 448 | 448 / 449 |
+| Accepted / proposed | 161 of 239 / 158 of 231 | 162 of 236 / 161 of 239 |
+| Board energy (kJ) | 9.47 / 9.38 | 9.05 / 9.06 |
+
+First-turn latency fell by 1.05–1.07 s. The longer run also showed
+lower measured energy in both pairs, 24.21 versus 25.07–25.31 kJ
+per 1,000 output tokens. Two pairs and adaptive proposal counts
+limit generalization. Stream event gaps can cover several tokens.
+
+**Mixed traffic.** Two runs per binary in the same order. We sent the
+short question 80 ms into the long request. Columns show the mean
+of the two observed times in ms, reference / selected. Gap means
+the longest stream gap during overlap on each run. A running stream
+generates 80 tokens. At two slots there is no preceding decoder,
+so the long request starts with the larger idle prefill budget.
+
+| Requests | Short TTFT | Gap | Wall time from long submission through last stream |
+| ---: | ---: | ---: | ---: |
+| 2 | 3,300 / 3,146 | – | – |
+| 3 | 301 / 291 | 247 / 240 | 5,177 / 5,027 |
+| 4 | 339 / 325 | 262 / 253 | 5,617 / 5,428 |
+| 5 | 375 / 368 | 278 / 269 | 6,125 / 5,974 |
+| 6 | 284 / 271 | 255 / 248 | 5,921 / 5,777 |
+| 7 | 306 / 293 | 264 / 256 | 6,456 / 6,300 |
+| 8 | 309 / 299 | 266 / 257 | 6,585 / 6,442 |
+
+The short question improved in all 14 pairs. At eight requests
+it took 307.52–310.13 versus 298.89–299.67 ms. The two-request
+case still waited more than three seconds. From four preceding
+decoders onward no drafts ran. Energy at eight requests averaged
+3.94 / 3.94 kJ per 1,000 output tokens including warm replay.
+Stream contents, stop reasons and lengths matched for each case.
+Memory samples left at least 2,156 / 1,954 MiB free during text
+comparisons. No cache eviction or async I/O failure was observed.
+
+**Concurrent vision.** Run the [image helper](scripts/compare_nano_hardware.py)
+once per build at 1,280 × 720, with a solo reference image for offsets
+and three short questions. The image finished in 19.43 / 19.35 s.
+Two questions finished before encoding ended and all three before
+the image response in both builds. Text TTFTs were 1.86, 1.44 and
+1.71 s versus 1.80, 1.43 and 1.70 s. Results including image top-five
+logprobs matched. The first card retained at least 748 MiB free.
+One pair establishes functional parity only.
+
+**Quality and fallback.** The reference passed all 13 GPU tests. After
+the dispatch change the Nano kernel suite passed independently on both
+cards through 1,048,576 positions. Both builds passed Clippy with and
+without HIP, 240 workspace tests, seven trial-server tests and 29
+Python tests. All 869 library kernels and 416 kernels across the two
+benchmark objects passed the zero-spill audit for the selected build.
+
+All five live paths matched a reference without speculative decoding,
+with zero maximum logprob difference. The cache probe reused 2,136 of
+2,140 tokens after a private NVMe reopen, radix lookup, L2 spill and
+parked restore with identical top-five logprobs. The eight-way mixed
+sampling probe, both decision routes, constrained JSON, temperature
+probe and elastic vision checks passed. The tool comparison above
+also checked ordered function names, arguments, reasoning, output,
+termination, prompt lengths and reused tokens. All input was synthetic.
+
+Use the selected dispatch by default. Keep the 96-block traversal
+benchmark-only. The previous dispatch remains available as
+`dense<N, cols, false>` for isolated comparisons. To revert the
+full build, use `5a6831a` with the same pack and cache configuration.
+Recheck on different hardware or compilers before transferring the
+grid choice. The distribution of tile shapes, clock variation and
+adaptive draft acceptance limit extrapolation to other workloads.
+
 ## Projection and attention kernels
 
 Grouping up to four assignments per expert at 64 or more rows reduced

@@ -180,6 +180,9 @@ extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_
         return VEGA_ERR_INVALID_ARG;
     if (p->mode && (!p->stage || !p->embedding || !p->draft_tokens || p->outputs != p->rows))
         return VEGA_ERR_INVALID_ARG;
+#ifdef VEGART_NEMO_Q8_TRACE
+    trace::StepTrace step(*p, reinterpret_cast<Stream>(stream));
+#endif
     walk<true>(*p, reinterpret_cast<Stream>(stream), quad != 0);
     return hipGetLastError() == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
 }

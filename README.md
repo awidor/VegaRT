@@ -405,6 +405,55 @@ wave and shared queries. Logits and sparse index timings include clearing
 unused output positions. Each timing uses ten repetitions in four
 alternating rounds. Timings cover only the measured components.
 
+### Dense Q8 trials
+
+The [Q8 sweep](kernels/tests/bench_nemo_q8.cu) is an explicit build target.
+Use a dedicated host. Audit the benchmark object separately from the library.
+
+```bash
+cmake --build kernels/build --target audit_zero_spill bench_nemo_q8
+python3 kernels/scripts/audit_zero_spill.py kernels/build/CMakeFiles/bench_nemo_q8.dir/tests/bench_nemo_q8.cu.o
+HIP_VISIBLE_DEVICES=0 kernels/build/bench_nemo_q8
+HIP_VISIBLE_DEVICES=1 kernels/build/bench_nemo_q8
+HIP_VISIBLE_DEVICES=0 kernels/build/bench_nemo_q8 --selected
+HIP_VISIBLE_DEVICES=1 kernels/build/bench_nemo_q8 --selected
+```
+
+Read only complete runs ending in `Q8 PASS`. Each `PREFILL` row gives
+shape, token count, input columns, arm, round and microseconds. The
+`pack` rows compare the original pack with four values per lane. Matrix
+rows in the default sweep include the original pack in all arms. Arm 0
+uses the `5a6831a` dispatch. With `--selected`, arm 1 runs the full
+new dispatch including its packing threshold. Without that option,
+the sweep measures tile alternatives. Arms 1–4 vary lanes, outputs,
+threads and unrolling. At 3,072 columns, arms 5 and 6 use the specialized 96-block traversal. Above four
+rows the last two arms use four- and six-token tiles. See the [shape
+table and compiler results](OPTIMIZATIONS.md#dense-q8-after-cache-recency).
+
+For stage attribution only, configure a separate HIP build directory
+with `-DVEGART_NEMO_Q8_TRACE=ON`, audit it and set `VEGART_KERNELS_LIB_DIR`
+to its absolute path when building a separate `prefill_trials` example.
+To instrument the old reference with the current source, set the
+`tuned` template default of `dense` to false in that separate tree.
+Keep graphs off. With the fixed suite and just this binary as reference,
+pipe the server's standard error to `python3 scripts/nano_q8_trace.py`.
+It groups pack and projection intervals by device, mode, input rows
+and shape. Mode 0 is the target, modes 1 and 2 are proposal passes.
+The fixed single-request suite uses more than four rows for prefill.
+The diagnostic build synchronizes after each forward. Keep it out of
+service and rebuild without the option for all end-to-end comparisons.
+
+```bash
+python3 scripts/compare_nano_q8.py --config "$NANO_CONFIG" \
+  --reference "$DIRECT_REF" --candidate "$Q8_TRIAL" --rounds 4 \
+  --probe kernels/build/bench_nemo_hardware --suite fixed mixed tools
+```
+
+The [loopback driver](scripts/compare_nano_q8.py) requires a fresh private
+cache for each profile. The default suite is `fixed`. Only `tools` enables
+thinking. Use the [trial profile](OPTIMIZATIONS.md#dense-q8-after-cache-recency)
+and retain the same weights and tokenizer for every build.
+
 ### Native GPU diagnostics and overlap
 
 The following `[pipeline]` controls default to off. They are independent
