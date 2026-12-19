@@ -258,6 +258,7 @@ impl<B: StageBackend> StageExecutor<B> {
                 fork_point_min_hits: cfg.cache.fork_point_min_hits,
                 min_message_boundary_delta: cfg.cache.min_message_boundary_tokens,
                 interior_message_boundaries: cfg.cache.interior_message_boundaries,
+                penultimate_min_new_tokens: cfg.cache.penultimate_message_boundary_min_tokens,
             },
             write_through_l3: cfg.cache.l3_nvme_dir.is_some(),
             l1_free_reserve_blocks: cfg.cache.l1_free_reserve_blocks.min(l1_blocks / 16),
@@ -265,10 +266,13 @@ impl<B: StageBackend> StageExecutor<B> {
 
         hicache.configure_l3(cfg.cache.l3_shadow_budgets, cfg.cache.l3_short_min_us_per_mib);
         hicache.limit_short_admission(cfg.cache.l3_short_max_tokens);
+        hicache.configure_boundary_reuse(cfg.cache.penultimate_boundary_persist_on_reuse);
+        hicache.configure_l3_recheck(cfg.cache.async_l3_recheck_gain);
         let max_slots = cfg.pipeline.max_active_slots.min(backend.max_slots());
         let scheduler = LpmScheduler::new(cfg.scheduler.clone(), max_slots)
             .with_slot_parking(cfg.cache.park_idle_slots)
-            .with_async_l3_restore(cfg.cache.async_l3_restore);
+            .with_async_l3_restore(cfg.cache.async_l3_restore)
+            .with_async_l3_min_gain(cfg.cache.async_l3_min_gain_tokens);
         // M16: dense coalesced prefill within both the backend's exact limits and the config.
         let dense = backend
             .coalesced_prefill_limits()
@@ -399,6 +403,10 @@ impl<B: StageBackend> StageExecutor<B> {
     }
 
     pub fn submit(&mut self, req: InferenceRequest) -> Result<SeqId> {
+        self.submit_at(req, Instant::now())
+    }
+
+    pub(crate) fn submit_at(&mut self, req: InferenceRequest, enqueued_at: Instant) -> Result<SeqId> {
         if req.has_images && !self.cfg.pipeline.elastic_vision {
             return Err(VegaError::InvalidRequest(
                 "multimodal image request rejected: elastic_vision is disabled".into(),
@@ -420,7 +428,7 @@ impl<B: StageBackend> StageExecutor<B> {
         if req.cancel_flag.load(std::sync::atomic::Ordering::Acquire) || req.event_tx.is_closed() {
             return Err(VegaError::Cancelled);
         }
-        let seq_id = self.scheduler.enqueue(req)?;
+        let seq_id = self.scheduler.enqueue_at(req, enqueued_at)?;
         self.total_requests_submitted += 1;
         Ok(seq_id)
     }
@@ -1491,6 +1499,9 @@ impl<B: StageBackend> StageExecutor<B> {
         for (&seq_idx, slice) in plan.seq_indices.iter().zip(plan.slices.iter()) {
             let seq = &mut self.scheduler.active_sequences_mut()[seq_idx];
             seq.prefill_cursor = slice.start_pos + slice.tokens.len();
+            if let Some(activated) = seq.l3_activated_at.take() {
+                self.hicache.record_l3_resumed_prefill(activated.elapsed());
+            }
         }
 
         let vocab_size = self.backend.vocab_size();

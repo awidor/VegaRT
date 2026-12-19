@@ -235,6 +235,8 @@ pub struct Sequence {
     pub preempt_count: u32,
     /// Background L3 prefix restore this `Restoring` sequence is waiting for.
     pub l3_restore: Option<L3RestoreWait>,
+    /// Activation time for the first successful prefill after asynchronous L3 restore.
+    pub l3_activated_at: Option<Instant>,
     /// Admit from the in-memory radix match only (a background L3 restore failed or was refused).
     pub skip_l3: bool,
 
@@ -245,6 +247,8 @@ pub struct Sequence {
 
     /// Per-request latency timestamps for TTFT / ITL Prometheus histograms.
     pub submitted_at: Instant,
+    /// From engine command submission to sequence creation by the actor.
+    pub engine_queue_us: u64,
     pub first_token_at: Option<Instant>,
     pub last_token_at: Option<Instant>,
 
@@ -300,9 +304,11 @@ impl Sequence {
             preempt_resume_phase: None,
             preempt_count: 0,
             l3_restore: None,
+            l3_activated_at: None,
             skip_l3: false,
             parkable_tip: None,
             submitted_at: Instant::now(),
+            engine_queue_us: 0,
             first_token_at: None,
             last_token_at: None,
             cancel_flag: req.cancel_flag,

@@ -28,6 +28,7 @@ pub struct LpmScheduler {
     /// Read L3 prefixes on the background reader (`SequencePhase::Restoring`) instead of on
     /// admission.
     async_l3_restore: bool,
+    async_l3_min_gain_tokens: usize,
 }
 
 impl LpmScheduler {
@@ -45,12 +46,18 @@ impl LpmScheduler {
             active: Vec::new(),
             park_idle_slots: false,
             async_l3_restore: true,
+            async_l3_min_gain_tokens: L3_RESTORE_MIN_GAIN_TOKENS,
         }
     }
 
     /// Enable background L3 prefix restores (`CacheConfig::async_l3_restore`).
     pub fn with_async_l3_restore(mut self, enabled: bool) -> Self {
         self.async_l3_restore = enabled;
+        self
+    }
+
+    pub fn with_async_l3_min_gain(mut self, tokens: usize) -> Self {
+        self.async_l3_min_gain_tokens = tokens.max(L3_RESTORE_MIN_GAIN_TOKENS);
         self
     }
 
@@ -150,6 +157,10 @@ impl LpmScheduler {
     }
 
     pub fn enqueue(&mut self, req: InferenceRequest) -> Result<SeqId> {
+        self.enqueue_at(req, std::time::Instant::now())
+    }
+
+    pub(crate) fn enqueue_at(&mut self, req: InferenceRequest, enqueued_at: std::time::Instant) -> Result<SeqId> {
         if req.prompt_tokens.is_empty() {
             return Err(VegaError::InvalidRequest(
                 "prompt_tokens must contain at least 1 token".into(),
@@ -165,7 +176,9 @@ impl LpmScheduler {
         }
         let seq_id = SeqId::new(self.next_seq_id);
         self.next_seq_id += 1;
-        self.waiting.push(Sequence::from_request(seq_id, req));
+        let mut seq = Sequence::from_request(seq_id, req);
+        seq.engine_queue_us = seq.submitted_at.saturating_duration_since(enqueued_at).as_micros() as u64;
+        self.waiting.push(seq);
         Ok(seq_id)
     }
 
@@ -457,6 +470,11 @@ impl LpmScheduler {
                                     wait.fork_point,
                                 );
                                 Self::activate(&mut seq, slot, restored, checkpoints, wait.fork_point);
+                                seq.l3_activated_at = Some(std::time::Instant::now());
+                                hicache.record_l3_request_queue(
+                                    wait.started_at.saturating_duration_since(seq.submitted_at),
+                                    seq.engine_queue_us,
+                                );
                                 self.active.push(seq);
                                 admitted += 1;
                                 continue;
@@ -551,7 +569,7 @@ impl LpmScheduler {
             // of the in-memory match, restore from L1/L2 right away instead.
             if self.async_l3_restore
                 && !seq.skip_l3
-                && full_match.l3_gain() >= L3_RESTORE_MIN_GAIN_TOKENS
+                && full_match.l3_gain() >= self.async_l3_min_gain_tokens
             {
                 if self.free_slots.len() <= restoring {
                     // Every free slot is spoken for by a read in flight: wait for one.
@@ -563,7 +581,7 @@ impl LpmScheduler {
                     seq.l3_restore = Some(L3RestoreWait {
                         ticket,
                         fork_point: full_match.fork_point,
-                        started_at: std::time::Instant::now(),
+                        started_at: hicache.l3_restore_started_at(ticket).expect("new restore ticket"),
                     });
                     seq.phase = SequencePhase::Restoring;
                     restoring += 1;
@@ -679,6 +697,16 @@ mod tests {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             event_tx: tx,
         }
+    }
+
+    #[test]
+    fn queue_timestamp_includes_actor_command_wait() {
+        let mut scheduler = LpmScheduler::new(SchedulerConfig::default(), 1);
+        let queued_at = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        scheduler.enqueue_at(mk_req(1, vec![1, 2]), queued_at).unwrap();
+        let seq = &scheduler.waiting[0];
+        assert!(seq.engine_queue_us >= 2_000_000);
+        assert!(seq.submitted_at >= queued_at);
     }
 
     #[test]

@@ -217,6 +217,66 @@ second uses, promotion enqueues, errors and host time. Deferred bytes can
 include checkpoints normally written only at eviction. Compare actual
 `cache.l3_nvme.published_bytes` (manifest plus new block bytes) separately.
 
+**Additional message boundary.** With the normal sparse message-boundary
+policy, `cache.penultimate_message_boundary_min_tokens` optionally retains
+the penultimate eligible message boundary when the new suffix meets the
+specified length. The default is unset. The existing page alignment,
+fork-point priority, minimum boundary spacing, redundant request-end
+suppression and periodic-grid spacing still apply. The broader interior
+message-boundary option retains its existing semantics. Measure actual
+reuse and saved prefill against the extra checkpoint and write traffic.
+The separate opt-in `cache.penultimate_boundary_persist_on_reuse` promotes
+only the additional boundary after a successful RAM restore. Earlier
+evictions skip its write. `cache.l3_boundary` counts these captures,
+successful second uses, promotion work, errors and evictions independently
+from short-prefix deferral. No VGR3 layout change is needed.
+
+**Asynchronous restore costs.** The default minimum improvement over
+the RAM match is 64 tokens. `cache.async_l3_min_gain_tokens` sets a
+higher minimum for experiments, with a one-block floor. The optional
+`cache.async_l3_recheck_gain = true` checks the current RAM match again
+before transferring a verified background result. If another request
+has already supplied the entire candidate prefix in RAM, admission falls
+through to the regular RAM or cold path and releases the read's holds.
+A positive remaining gain retains the verified disk result. The
+`cache.async_l3_redundant_reads` counter is a subset of restore fallbacks.
+
+`cache.l3_restore_timing` under `/v1/status` contains cumulative timing
+and logical byte totals for successful asynchronous restores. Compare
+deltas over a measured interval and divide by the restore count where
+appropriate. `restored_tokens` is the full prefix, while `gain_tokens`
+counts the additional tokens over the RAM match at submission and
+`gain_at_admission_tokens` measures the gain before slot admission.
+
+- `engine_queue_us` runs from engine-command submission until sequence
+  creation by the actor; it includes waiting behind a preceding GPU batch.
+  `request_queue_us` runs from sequence creation to background read
+  submission. `reader_queue_us` includes waiting for the reader and
+  pending writes it depends on.
+- `file_io_us` measures filesystem calls, including reads served by the
+  operating system page cache. `reader_validate_decode_us` measures
+  digest verification and payload parsing/copying. Other worker
+  preparation is in `reader_other_us`.
+- `ready_poll_us` measures the delay until the engine polls the reader;
+  `ready_admission_us` measures the remaining delay until slot admission.
+  Both can include scheduler activity and GPU synchronization. Their
+  sum corresponds to `ready_wait_us` subject to rounding.
+- Shape validation, capacity reservation, KV preparation and KV, GDN and
+  tap transfer calls are measured separately. Backend calls can include
+  synchronization; these timings are wall time, not device event times.
+  The finalization time includes accepting the checkpoint into radix.
+- `resumed_prefill_complete_us` measures from slot activation until
+  completion of its first resumed prefill batch. The resumed count may
+  lag the restore count if requests are still running or are cancelled.
+- `cache.l3_nvme.reader_*` counters include all processed async read
+  work, including failed, cancelled and discarded reads. Logical file bytes
+  do not measure physical storage traffic. Compare OS block I/O counters
+  separately.
+
+Concurrent request timings overlap and should not be added as host or
+GPU utilization. Report independent resource counters and use repeated
+isolated trials for causal comparisons.
+
 **Budget comparison.** Set `cache.l3_shadow_budgets = true` to enable
 [metadata replay](crates/vegart-cache/src/l3_nvme/shadow.rs). Defaults to
 false. Read `cache.l3_shadows` under `/v1/status`. Each simulated LRU

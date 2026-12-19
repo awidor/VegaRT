@@ -44,6 +44,7 @@ pub enum L3Admission {
     #[default]
     Cold,
     Deferred,
+    DeferredBoundary,
     Reused,
 }
 
@@ -619,7 +620,7 @@ fn common_prefix_len(a: &[PrefixAtom], b: &[PrefixAtom]) -> usize {
 pub fn gdn_eviction_tier(kind: CheckpointKind) -> u8 {
     match kind {
         CheckpointKind::PeriodicGrid => 0,
-        CheckpointKind::MessageBoundary | CheckpointKind::RequestEnd => 1,
+        CheckpointKind::MessageBoundary | CheckpointKind::PenultimateMessageBoundary | CheckpointKind::RequestEnd => 1,
         CheckpointKind::ForkPoint => 2,
         CheckpointKind::Preempted => 3,
     }

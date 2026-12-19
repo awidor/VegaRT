@@ -15,7 +15,7 @@ use crate::checkpoint_policy::{CheckpointKind, CheckpointPolicy};
 use crate::l2_ram::{L2RamConfig, L2RamPool, L2RamStats};
 use crate::l3_nvme::{
     L3BlockHash, L3Bytes, L3ExpectedShape, L3Key, L3KvBlockData, L3KvBlockInput, L3NvmeStore,
-    L3PartialEntryData, L3Stats, L3WriteEntry, compute_kv_block_hash_parts,
+    L3PartialEntryData, L3ReadTiming, L3Stats, L3WriteEntry, compute_kv_block_hash_parts,
 };
 use crate::paged_kv_pool::{CowForkOutcome, PagedKvPool, PoolStats};
 use crate::parked_slots::{ParkKind, ParkedSlotTable};
@@ -126,6 +126,8 @@ struct PendingL3Restore {
     holds: HashMap<L3BlockHash, RestoreHold>,
     /// `None` while the read runs; `Some(None)` on a miss; `Some(Some(data))` when ready.
     result: Option<Option<L3PartialEntryData>>,
+    read_timing: Option<L3ReadTiming>,
+    ready_observed_at: Option<Instant>,
 }
 
 /// BLAKE3 hashes of freshly copied KV blocks, spread over a few scoped threads (a 1.5 MiB block
@@ -270,11 +272,65 @@ impl ShortPrefixStats {
     }
 }
 
+/// Cumulative timings and logical bytes for successful asynchronous L3 restores.
+/// Timing fields are wall-clock microseconds summed across requests; they can
+/// overlap across concurrent requests. Backend call times include synchronization.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct L3RestoreStats {
+    pub count: u64,
+    pub pending_ram: u64,
+    pub restored_tokens: u64,
+    /// Additional tokens compared with the RAM match at read submission.
+    pub gain_tokens: u64,
+    /// Additional tokens compared with the RAM match when admission actually starts.
+    pub gain_at_admission_tokens: u64,
+    pub engine_queue_us: u64,
+    pub request_queue_us: u64,
+    pub reader_queue_us: u64,
+    pub file_io_us: u64,
+    pub reader_validate_decode_us: u64,
+    pub reader_other_us: u64,
+    pub ready_wait_us: u64,
+    /// From the reader finishing to the engine polling its result.
+    pub ready_poll_us: u64,
+    /// From the engine observing the result to successful slot admission.
+    pub ready_admission_us: u64,
+    pub shape_validation_us: u64,
+    pub capacity_us: u64,
+    pub kv_prepare_us: u64,
+    pub kv_copy_us: u64,
+    pub slot_reset_us: u64,
+    pub gdn_copy_us: u64,
+    pub tap_copy_us: u64,
+    pub finalize_us: u64,
+    pub total_us: u64,
+    pub resumed_prefill_count: u64,
+    pub resumed_prefill_complete_us: u64,
+    pub file_read_bytes: u64,
+    pub kv_copy_bytes: u64,
+    pub gdn_copy_bytes: u64,
+    pub tap_copy_bytes: u64,
+}
+
+/// Admission and promotion of additional message-boundary checkpoints.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BoundaryReuseStats {
+    pub deferred: u64,
+    pub deferred_state_bytes: u64,
+    pub second_uses: u64,
+    pub promotion_enqueues: u64,
+    pub promotion_errors: u64,
+    pub promotion_us: u64,
+    pub evictions_before_reuse: u64,
+}
+
 /// Cumulative HiCache observability metrics exported on `/v1/status` and `/metrics`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HiCacheStats {
     #[serde(default)]
     pub l3_short: ShortPrefixStats,
+    #[serde(default)]
+    pub l3_boundary: BoundaryReuseStats,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l3_shadows: Option<Box<[crate::ShadowStats; 4]>>,
     pub l1_pool: PoolStats,
@@ -315,6 +371,8 @@ pub struct HiCacheStats {
     #[serde(default)]
     pub async_l3_restores: u64,
     #[serde(default)]
+    pub l3_restore_timing: L3RestoreStats,
+    #[serde(default)]
     pub async_l3_restores_started: u64,
     /// Background restores that fell back to the radix match or cold prefill (miss, corrupt,
     /// shape mismatch) and ones dropped because the client went away.
@@ -322,6 +380,8 @@ pub struct HiCacheStats {
     pub async_l3_restore_fallbacks: u64,
     #[serde(default)]
     pub async_l3_restores_cancelled: u64,
+    #[serde(default)]
+    pub async_l3_redundant_reads: u64,
     /// Background restores in flight right now.
     #[serde(default)]
     pub async_l3_restores_inflight: usize,
@@ -362,6 +422,8 @@ pub struct HiCache {
     l2_kv_hashes: HashMap<KvSpillHandle, (u8, L3BlockHash)>,
     /// Background L3 restores keyed by their L3 read ticket.
     l3_restores: HashMap<u64, PendingL3Restore>,
+    l3_recheck_gain: bool,
+    persist_boundary_on_reuse: bool,
     /// `(radix_generation, free blocks)` of the last reserve top-up that could not reach the
     /// target: skipped until either changes, so a full pool is not rescanned every tick.
     reserve_stalled_at: Option<(u64, u32)>,
@@ -393,6 +455,8 @@ impl HiCache {
             l1_l3_block_hashes: HashMap::new(),
             l2_kv_hashes: HashMap::new(),
             l3_restores: HashMap::new(),
+            l3_recheck_gain: false,
+            persist_boundary_on_reuse: false,
             reserve_stalled_at: None,
             preempted: HashMap::new(),
             next_preempt_id: 1,
@@ -418,6 +482,24 @@ impl HiCache {
     /// Limit deferral independently of the measured cost per token.
     pub fn limit_short_admission(&mut self, max_tokens: Option<usize>) {
         self.stats.l3_short.max_tokens = max_tokens;
+    }
+
+    pub fn configure_l3_recheck(&mut self, enabled: bool) {
+        self.l3_recheck_gain = enabled;
+    }
+
+    pub fn configure_boundary_reuse(&mut self, enabled: bool) {
+        self.persist_boundary_on_reuse = enabled;
+    }
+
+    pub fn record_l3_request_queue(&mut self, elapsed: std::time::Duration, engine_queue_us: u64) {
+        self.stats.l3_restore_timing.engine_queue_us += engine_queue_us;
+        self.stats.l3_restore_timing.request_queue_us += elapsed.as_micros() as u64;
+    }
+
+    pub fn record_l3_resumed_prefill(&mut self, elapsed: std::time::Duration) {
+        self.stats.l3_restore_timing.resumed_prefill_count += 1;
+        self.stats.l3_restore_timing.resumed_prefill_complete_us += elapsed.as_micros() as u64;
     }
 
     pub fn record_prefill(&mut self, tokens: usize, elapsed: std::time::Duration) {
@@ -944,6 +1026,17 @@ impl HiCache {
             self.stats.l3_short.promotion_us += start.elapsed().as_micros() as u64;
         }
 
+        if cp.l3_admission == L3Admission::DeferredBoundary {
+            self.stats.l3_boundary.second_uses += 1;
+            let start = Instant::now();
+            match self.flush_node_to_l3_if_needed(backend, node_id) {
+                Ok(true) => self.stats.l3_boundary.promotion_enqueues += 1,
+                Ok(false) => {}
+                Err(_) => self.stats.l3_boundary.promotion_errors += 1,
+            }
+            self.stats.l3_boundary.promotion_us += start.elapsed().as_micros() as u64;
+        }
+
         let tier = if readmitted {
             self.stats.gdn_l1_parked_hits += 1;
             CacheTier::L1Parked
@@ -1308,7 +1401,10 @@ impl HiCache {
             self.stats.l3_short.defer(priority, prefix_len, state_bytes)
                 && !l3.contains(&L3Key::compute(&self.cfg.model_id, &self.cfg.layout_fingerprint, prefix_atoms))
         });
-        let write_through = persist_to_l3 && self.cfg.write_through_l3 && !defer_l3;
+        let defer_boundary = self.persist_boundary_on_reuse
+            && self.l3.is_some()
+            && priority == CheckpointKind::PenultimateMessageBoundary;
+        let write_through = persist_to_l3 && self.cfg.write_through_l3 && !defer_l3 && !defer_boundary;
         let l3_payload = if let Some(l3) = self.l3.as_mut().filter(|l3| write_through && l3.accepting_writes()) {
             let key = L3Key::compute(
                 &self.cfg.model_id,
@@ -1457,7 +1553,13 @@ impl HiCache {
         self.next_checkpoint_id += 1;
         let cp = NodeCheckpoint {
             id: cp_id,
-            l3_admission: if defer_l3 { L3Admission::Deferred } else { L3Admission::Cold },
+            l3_admission: if defer_boundary {
+                L3Admission::DeferredBoundary
+            } else if defer_l3 {
+                L3Admission::Deferred
+            } else {
+                L3Admission::Cold
+            },
             gdn: GdnLoc::L2Ram(gdn_handle),
             taps: tap_loc,
             kv_blocks: kv_refs,
@@ -1488,6 +1590,10 @@ impl HiCache {
         if defer_l3 {
             self.stats.l3_short.deferred += 1;
             self.stats.l3_short.deferred_state_bytes += state_bytes as u64;
+        }
+        if defer_boundary {
+            self.stats.l3_boundary.deferred += 1;
+            self.stats.l3_boundary.deferred_state_bytes += state_bytes as u64;
         }
         if is_fork_point {
             self.stats.fork_points_captured += 1;
@@ -2099,6 +2205,10 @@ impl HiCache {
         let cold = cp.l3_admission == L3Admission::Cold && !cp.is_fork_point
             && (cp.priority == CheckpointKind::PeriodicGrid
                 || cp.l3_key.is_some_and(|key| !l3_ref.contains(&key)));
+        if cp.l3_admission == L3Admission::DeferredBoundary {
+            self.stats.l3_boundary.evictions_before_reuse += 1;
+            return Ok(false);
+        }
         if cp.l3_admission == L3Admission::Deferred || cold {
             self.stats.l3_cold_evictions_skipped += 1;
             return Ok(false);
@@ -2416,6 +2526,8 @@ impl HiCache {
         for done in l3.poll_restore_reads() {
             if let Some(r) = self.l3_restores.get_mut(&done.ticket) {
                 r.result = Some(done.data);
+                r.read_timing = done.timing;
+                r.ready_observed_at = Some(Instant::now());
             }
         }
     }
@@ -2491,10 +2603,16 @@ impl HiCache {
                 target_len,
                 holds,
                 result: None,
+                read_timing: None,
+                ready_observed_at: None,
             },
         );
         self.stats.async_l3_restores_started += 1;
         Some(L3RestoreTicket(ticket))
+    }
+
+    pub fn l3_restore_started_at(&self, ticket: L3RestoreTicket) -> Option<Instant> {
+        self.l3_restores.get(&ticket.0).map(|r| r.started)
     }
 
     pub fn l3_restore_state(&self, ticket: L3RestoreTicket) -> L3RestoreState {
@@ -2604,6 +2722,7 @@ impl HiCache {
         ticket: L3RestoreTicket,
         atoms: &[PrefixAtom],
     ) -> Result<Option<RestoredPrefix>> {
+        let admission_started = Instant::now();
         let id = ticket.0;
         let verdict = match self.l3_restores.get(&id) {
             Some(r) => match &r.result {
@@ -2638,12 +2757,24 @@ impl HiCache {
             return Ok(None);
         }
 
+        let memory_len_at_admission = self.peek_lpm_score(&atoms[..atoms.len().saturating_sub(1)]);
+        // The disk read is already paid for. Skip the state transfers only
+        // when RAM can now restore the entire candidate (or a longer prefix).
+        if self.l3_recheck_gain && self.l3_restores[&id].target_len <= memory_len_at_admission {
+            self.cancel_l3_restore(ticket);
+            self.stats.async_l3_redundant_reads += 1;
+            return Ok(None);
+        }
+        let capacity_started = Instant::now();
         self.ensure_l1_free_with_reserve(backend, allocs, None)?;
+        let capacity_elapsed = capacity_started.elapsed();
 
         let r = self.l3_restores.remove(&id).expect("checked above");
         let Some(Some(partial)) = r.result else {
             unreachable!("validated ready above");
         };
+        let mut timings = L3RestoreStats::default();
+        let prepare_started = Instant::now();
         let mut seq_blocks: Vec<BlockId> = Vec::with_capacity(partial.kv_blocks.len());
         let stage_res: Result<()> = (|| {
             let mut h2d: Vec<(BlockId, Arc<[Vec<u8>; 2]>)> = Vec::with_capacity(allocs);
@@ -2675,15 +2806,29 @@ impl HiCache {
                     h2d.push((blk, data));
                 }
             }
+            timings.kv_prepare_us = prepare_started.elapsed().as_micros() as u64;
             if !h2d.is_empty() {
                 let refs: Vec<(BlockId, &[Vec<u8>; 2])> =
                     h2d.iter().map(|(b, d)| (*b, &**d)).collect();
+                timings.kv_copy_bytes = h2d.iter()
+                    .map(|(_, d)| (d[0].len() + d[1].len()) as u64)
+                    .sum();
+                let started = Instant::now();
                 backend.copy_kv_blocks_h2d(&refs)?;
+                timings.kv_copy_us = started.elapsed().as_micros() as u64;
             }
+            let started = Instant::now();
             backend.reset_slot(slot)?;
+            timings.slot_reset_us = started.elapsed().as_micros() as u64;
+            let started = Instant::now();
             backend.restore_slot_gdn(slot, &partial.gdn_state)?;
+            timings.gdn_copy_us = started.elapsed().as_micros() as u64;
+            timings.gdn_copy_bytes = partial.gdn_state.len() as u64;
             if !partial.tap_state.is_empty() {
+                let started = Instant::now();
                 backend.restore_slot_taps(slot, &partial.tap_state)?;
+                timings.tap_copy_us = started.elapsed().as_micros() as u64;
+                timings.tap_copy_bytes = partial.tap_state.len() as u64;
             }
             Ok(())
         })();
@@ -2693,6 +2838,7 @@ impl HiCache {
             return Err(e);
         }
 
+        let finalize_started = Instant::now();
         for (&blk, b) in seq_blocks.iter().zip(partial.kv_blocks.iter()) {
             if let (TOKENS_PER_BLOCK_U8, Some(h)) = (b.valid_tokens, b.hash) {
                 self.l1_l3_block_hashes.insert(blk, (TOKENS_PER_BLOCK_U8, h));
@@ -2702,8 +2848,56 @@ impl HiCache {
 
         let warm_taps_restored = !partial.tap_state.is_empty();
         let target_len = r.target_len;
+        timings.pending_ram = u64::from(partial.from_pending_ram);
         self.accept_l3(backend, &atoms[..target_len], &seq_blocks, partial, r.key,
                        r.gain, r.started.elapsed());
+        timings.count = 1;
+        timings.restored_tokens = target_len as u64;
+        timings.gain_tokens = r.gain as u64;
+        timings.gain_at_admission_tokens = target_len.saturating_sub(memory_len_at_admission) as u64;
+        timings.finalize_us = finalize_started.elapsed().as_micros() as u64;
+        timings.total_us = r.started.elapsed().as_micros() as u64;
+        timings.shape_validation_us = (capacity_started - admission_started).as_micros() as u64;
+        timings.capacity_us = capacity_elapsed.as_micros() as u64;
+        if let Some(read) = r.read_timing {
+            timings.reader_queue_us = read.worker_started.saturating_duration_since(r.started).as_micros() as u64;
+            timings.file_io_us = read.file_io.as_micros() as u64;
+            timings.file_read_bytes = read.file_bytes;
+            timings.reader_validate_decode_us = read.validate_decode.as_micros() as u64;
+            timings.reader_other_us = (read.worker_finished - read.worker_started)
+                .saturating_sub(read.file_io + read.validate_decode).as_micros() as u64;
+            timings.ready_wait_us = admission_started.saturating_duration_since(read.worker_finished).as_micros() as u64;
+            if let Some(observed) = r.ready_observed_at {
+                timings.ready_poll_us = observed.saturating_duration_since(read.worker_finished).as_micros() as u64;
+                timings.ready_admission_us = admission_started.saturating_duration_since(observed).as_micros() as u64;
+            }
+        }
+        let totals = &mut self.stats.l3_restore_timing;
+        totals.count += timings.count;
+        totals.pending_ram += timings.pending_ram;
+        totals.restored_tokens += timings.restored_tokens;
+        totals.gain_tokens += timings.gain_tokens;
+        totals.gain_at_admission_tokens += timings.gain_at_admission_tokens;
+        totals.reader_queue_us += timings.reader_queue_us;
+        totals.file_io_us += timings.file_io_us;
+        totals.reader_validate_decode_us += timings.reader_validate_decode_us;
+        totals.reader_other_us += timings.reader_other_us;
+        totals.ready_wait_us += timings.ready_wait_us;
+        totals.ready_poll_us += timings.ready_poll_us;
+        totals.ready_admission_us += timings.ready_admission_us;
+        totals.shape_validation_us += timings.shape_validation_us;
+        totals.capacity_us += timings.capacity_us;
+        totals.kv_prepare_us += timings.kv_prepare_us;
+        totals.kv_copy_us += timings.kv_copy_us;
+        totals.slot_reset_us += timings.slot_reset_us;
+        totals.gdn_copy_us += timings.gdn_copy_us;
+        totals.tap_copy_us += timings.tap_copy_us;
+        totals.finalize_us += timings.finalize_us;
+        totals.total_us += timings.total_us;
+        totals.file_read_bytes += timings.file_read_bytes;
+        totals.kv_copy_bytes += timings.kv_copy_bytes;
+        totals.gdn_copy_bytes += timings.gdn_copy_bytes;
+        totals.tap_copy_bytes += timings.tap_copy_bytes;
         self.stats.l3_hits += 1;
         self.stats.async_l3_restores += 1;
         self.stats.restored_tokens_total += target_len as u64;
@@ -2829,6 +3023,7 @@ mod tests {
                 fork_point_min_hits: 2,
                 min_message_boundary_delta: 0,
                 interior_message_boundaries: true,
+                penultimate_min_new_tokens: None,
             },
             write_through_l3: true,
             l1_free_reserve_blocks: 0,
@@ -3132,6 +3327,7 @@ mod tests {
                 fork_point_min_hits: 2,
                 min_message_boundary_delta: 0,
                 interior_message_boundaries: true,
+                penultimate_min_new_tokens: None,
             },
             write_through_l3: true,
             l1_free_reserve_blocks: 0,
@@ -3695,7 +3891,8 @@ mod tests {
             .unwrap()
             .set_read_delay_for_tests(std::time::Duration::ZERO);
 
-        // (c) L1 holds: the restored sequence shares the radix blocks and reads only blocks 2-3.
+        // (c) L1 holds: a positive RAM gain is still worth completing after recheck.
+        cache.configure_l3_recheck(true);
         let t = cache.begin_l3_restore(&backend, &m).unwrap();
         assert_eq!(wait_restore(&mut cache, t), L3RestoreState::Ready);
         let mut r = cache
@@ -3715,6 +3912,7 @@ mod tests {
         cache.audit_invariants(&[]).unwrap();
 
         // (c) L2 holds: spill every radix block to L2 (hashes carried over), restore again.
+        cache.configure_l3_recheck(false);
         assert!(cache.spill_all_radix_l1_to_l2(&backend).unwrap() > 0);
         let mut short_atoms = atoms.clone();
         short_atoms.truncate(300);
@@ -3742,10 +3940,35 @@ mod tests {
         cache.audit_invariants(&[]).unwrap();
         let st = cache.stats();
         assert_eq!(st.async_l3_restores, 2);
+        let timing = &st.l3_restore_timing;
+        assert_eq!(timing.count, 2);
+        assert_eq!(timing.restored_tokens, 512);
+        assert_eq!(timing.gain_tokens, 256);
+        assert_eq!(timing.pending_ram, 0);
+        assert!(timing.file_read_bytes > 0);
+        assert!(timing.kv_copy_bytes > 0);
+        assert_eq!(timing.gdn_copy_bytes, 2 * backend.gdn_snapshot_bytes() as u64);
+        assert!(timing.total_us >= timing.file_io_us);
+        assert!(st.l3_nvme.unwrap().reader_file_bytes >= timing.file_read_bytes);
+        assert_eq!(timing.gain_at_admission_tokens, 128);
+
         assert_eq!(st.l3_nvme.unwrap().hits, 2);
         assert_eq!(st.l3_shadows.unwrap()[0].prefill_tokens_vs_radix, 256);
         assert_eq!(st.async_l3_restores_inflight, 0);
         assert_eq!(st.l3_nvme.unwrap().corrupt_quarantined, 0);
+
+        // A concurrent sibling made the full disk prefix redundant in RAM.
+        // Rechecking cancels the ready read without touching the supplied slot.
+        cache.configure_l3_recheck(true);
+        let ticket = cache.begin_l3_restore(&backend, &m2).unwrap();
+        assert_eq!(wait_restore(&mut cache, ticket), L3RestoreState::Ready);
+        assert!(cache.complete_l3_restore(&backend, SlotId(3), ticket, &atoms).unwrap().is_none());
+        let stats = cache.stats();
+        assert_eq!(stats.async_l3_redundant_reads, 1);
+        assert_eq!(stats.async_l3_restores, 2);
+        assert_eq!(stats.async_l3_restores_inflight, 0);
+        assert!(stats.l3_nvme.unwrap().reader_file_bytes > timing.file_read_bytes);
+        cache.audit_invariants(&[]).unwrap();
     }
 
     /// Part 2 micro-benchmark: a full cache (500+ radix checkpoints filling L1, L2 KV full, 200+

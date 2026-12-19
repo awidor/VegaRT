@@ -444,6 +444,338 @@ cargo test -p vegart-runtime --test async_l3_restore
 cargo run -p vegart-cli -- parity
 ```
 
+### Asynchronous L3 restore costs and extra message boundaries
+
+The reference serving build was `f2fc742`; the comparison build
+incorporated `96e11e1` and the optional cache policies described in
+[the architecture](ARCHITECTURE.md#l3-recovery-and-measurement).
+The same two 32-GiB MI50s ran at 180 W each, with eight slots, the
+1,048,576-token shared pool, 64 GiB private L3, the enabled Q8 and
+vision paths, 2,048/128-token prefill budgets, 128-token cached-yield
+policy, adaptive MTP, batch mode 3, and buffered links from 64 rows.
+The driver used fresh private caches, explicit RAM spill/reopen and
+alternating arm order. The normal demand-controlled GPU clocks
+were retained. During an initial repeated-clock-reset series a
+transient driver memory-clock command warning was observed after
+the measured cases, without reset or page fault; both cards returned
+to idle at 180 W. The chat tier cases were repeated with the
+30-second hold maintained across consecutive profiles. The following
+chat measurements are from that repeated series.
+
+**Tier costs.** The [trial driver](scripts/compare_nano_cache_costs.py)
+uses deterministic one-token requests with top-five log probabilities
+and records client TTFT, wall-time phase totals, server CPU, sampled
+board energy, peak RSS/VRAM, device-stage timings, OS read/write counts
+and logical cache transfers separately. Two rounds per arm, reversed
+order in the second round. The identical chat replay verified the
+actual tier counters. Each request's response and log probabilities
+matched its cold reference exactly.
+
+| Reused prefix | Cold TTFT (ms) | L1 (ms) | Parked (ms) | L2 (ms) | L3 reopen (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 472 | 664–672 | 36.4 | 31.3 | 35.8 | 61.2 |
+| 2,072 | 2,644–2,653 | 39.9 | 36.1 | 40.9 | 72.9 |
+
+Cached medians in the order L1/parked/L2/L3 for 472 tokens were
+14.68/13.46/14.70/23.92 J across both boards, and
+90/75/95/100 ms server CPU time. The parked replay skipped the
+30.19 MiB GDN upload, whereas L2/L3 also uploaded 3.14 MiB of KV
+at 472 or 12.96 MiB at 2,072 tokens. A token-list-only primer
+without a chat boundary did not yield an actual parked-slot hit;
+the identical chat probe did.
+
+**Gain versus recomputation.** A synthetic raw-token prefix of
+448 or 2,048 tokens was persisted and the engine reopened. For
+partial gains a shorter RAM checkpoint was constructed after
+reopen. The target appended eight tokens to the longer prefix.
+The 64, 128 and 256 minimum-gain settings were compared against
+a threshold above the prompt size, with two paired rounds.
+The table reports TTFT and board joules through request/cache idle.
+
+| Full L3 prefix | Additional tokens over RAM | Restore ms / J | Recompute ms / J |
+| ---: | ---: | ---: | ---: |
+| 448 | 64 | 65.8 / 26.5 | 142.9 / 54.4 |
+| 448 | 128 | 68.7 / 26.0 | 226.4 / 73.9 |
+| 448 | 236 | 66.7 / 25.8 | 370.2 / 101.5 |
+| 448 | 448 | 64.5 / 25.1 | 613.3 / 187.5 |
+| 2,048 | 236 | 69.8 / 27.6 | 393.0 / 116.5 |
+| 2,048 | 2,048 | 74.7 / 25.1 | 2,581.6 / 816.2 |
+
+The restore recomputed eight tokens in each arm; the corresponding
+recomputation totals were the RAM miss plus eight tokens. In the
+64-token comparison, the 128- and 256-token thresholds also
+recomputed 72 tokens. Keep the 64-token minimum.
+
+Reopening the engine did not normally cause physical reads:
+`/proc/PID/io` reported zero read bytes during the above hits.
+The reader's wall-clock file-call time includes page-cache work.
+A second experiment advised away pages from only the disposable
+trial payload files using POSIX DONTNEED before reopen. Actual
+process read traffic was 33,304,576 bytes in every one of four
+trials with an additional gain of 236 tokens. For 448/2,048-token
+full prefixes, TTFT ranged 79.4–84.6/78.2–80.2 ms and file-call
+time ranged 20.3–22.2/22.2–22.8 ms. Digest verification and
+payload decoding consumed 17.7–20.2/13.0–14.2 ms. The total
+asynchronous restore was 43.6–48.2/40.2–41.8 ms. The same
+warm-file arms measured file calls around 6.7 and 8.5 ms.
+The OS counters capture process-attributed block reads; physical SSD
+service time remains unmeasured.
+
+**Concurrent work.** For a 448-token disk prefix with a 236-token
+gain over RAM, compare the 64-token threshold with 256 (which
+recomputes). Two paired rounds with a 2,304-word text task, a
+synthetic 1,280-pixel image, or both. The labels below describe
+the measured foreground TTFT and the combined board energy to
+the end of all requests and cache work.
+
+| Background / foreground | TTFT ms, restore / recompute | CPU ms | Board J |
+| --- | ---: | ---: | ---: |
+| Text / one | 3,072 / 3,437 | 1,280 / 1,495 | 967 / 1,060 |
+| Image / one | 537 / 1,240 | 5,790 / 6,525 | 1,429 / 1,518 |
+| Text + image / one | 3,445 / 4,173 | 6,930 / 8,215 | 2,396 / 2,452 |
+| Text + image / six | 3,932 / 7,967 | 7,800 / 13,050 | 2,404 / 2,890 |
+
+The one-request text case spent 496 ms in asynchronous L3 restoration,
+of which 469 ms elapsed between reader completion and admission.
+Filesystem calls consumed 7.5 ms. The two background requests plus
+six L3 requests reached a worst TTFT of 3,945 ms; the corresponding
+recomputation reached 7,987 ms. The 3,034 ms total ready wait
+across six disk restorations overlaps between requests, so it
+cannot be interpreted as a single elapsed restore. The image
+case spent 44 ms in the restore and 437 ms through the first
+resumed prefill, consistent with work sharing the GPU.
+
+For distinct prefixes each gaining 236 tokens, all eight slot widths
+were repeated in reverse order. At eight slots the restore arm used
+64 new tokens, 820 ms CPU, 68 J and 12.57 MiB KV H2D across the
+group. Recomputing used 1,952 new tokens, 2,520 ms CPU and 826 J.
+Both wrote 244.74 MiB of new L3 data. The reader skipped resident prefix blocks per request; it uploaded about 1.57 MiB per request instead
+of the full 2.75 MiB KV of a cold 448-token restore.
+
+| Slots | Median TTFT ms, L3 / recompute | Maximum TTFT ms | Board J |
+| ---: | ---: | ---: | ---: |
+| 1 | 67 / 370 | 72 / 370 | 23 / 104 |
+| 2 | 89 / 561 | 116 / 752 | 38 / 215 |
+| 3 | 136 / 1,159 | 146 / 1,168 | 39 / 309 |
+| 4 | 142 / 1,356 | 211 / 1,569 | 53 / 418 |
+| 5 | 139 / 1,551 | 225 / 1,976 | 53 / 503 |
+| 6 | 186 / 2,336 | 243 / 2,357 | 54 / 610 |
+| 7 | 239 / 2,727 | 327 / 2,744 | 67 / 710 |
+| 8 | 243 / 3,105 | 344 / 3,122 | 68 / 826 |
+
+At eight slots the one-token batch's output rate through the last
+response rose from 2.6 to 23.3 token/s. These are brief classifications,
+so their rates include the prefix phase and are not sustained decode
+benchmarks.
+
+**Redundant reads.** With concurrent siblings sharing the same
+448-token disk checkpoint and a 212-token RAM checkpoint, every
+background read initially expected a 236-token gain. After the first
+admission, RAM already contained the entire candidate. A recheck
+redirected the remaining requests to ordinary RAM admission.
+Two alternating rounds yielded the following aggregate KV transfers.
+
+| Siblings | L3 / RAM hits with recheck | KV H2D MiB, original / recheck | Median TTFT ms | Board J |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 1 / 1 | 3.14 / 1.57 | 93.2 / 92.5 | 37.7 / 37.5 |
+| 4 | 1 / 3 | 6.29 / 1.57 | 140.4 / 145.2 | 47.4 / 46.9 |
+| 8 | 1 / 7 | 12.57 / 1.57 | 224.6 / 236.8 | 69.8 / 68.5 |
+
+The reader had already processed the duplicate payloads
+(254.17 MiB across eight requests); GDN H2D remained 241.5 MiB.
+Eight-request CPU time was 795/785 ms and worst TTFT was
+345.8/338.5 ms. The final variant skips a result only when the
+entire disk candidate is now resident in RAM; it retains any
+positive remaining token gain. This avoids redundant KV allocations
+and transfers while preserving the original threshold for initiating
+a read. Performance is close within the tested small repeated sample;
+the transfer reduction justifies the narrower optional policy.
+
+Repeating text interference after adding the engine-command timestamp
+gave 2,526–2,543 ms before the engine actor created the sequence,
+0.1–0.2 ms from sequence creation to L3 submission, 7–9 ms in
+filesystem calls, 463–466 ms waiting after the read, 495–496 ms
+for the whole asynchronous restoration and 31–33 ms through the
+first resumed prefill. The client TTFT was 3,058–3,075 ms.
+The phase timings distinguish a long preceding GPU batch from
+the reader's own work.
+
+Submitting the L3 request first and the long text request once its
+reader was observed pending produced the reverse ordering in four
+paired cases. The engine-command queue was negligible, the
+asynchronous restore lasted 2,551–2,571 ms including
+2,523–2,542 ms of ready wait and only 6–8 ms of file calls.
+Foreground TTFT was 2,589–2,609 ms for L3 and 372–393 ms
+for recomputation; the background text completed in 3,099–3,123
+versus 3,425–3,464 ms. Combined board energy was 960–1,001
+versus 1,047–1,067 J. This ordering exposes the loss of short
+foreground latency when a long GPU prefill starts before a
+verified background state can be admitted. A future targeted
+trial can examine yielding at the existing GPU batch boundary
+for a ready L3 sequence with a short remaining suffix. The
+global minimum remains 64 tokens.
+
+
+At eight distinct prefixes the stage 0/1 prefill device times
+were about 91/86 ms for disk restoration and 2,106/1,841 ms
+for recomputation. Both arms showed 30,595/30,797 MiB peak
+VRAM and 256,671,744 bytes process-attributed writes. Peak RSS
+was 54,315–54,318 MiB during the restores versus 54,051–54,075
+MiB with recomputation; the reader's temporary state buffers
+add to the host footprint. In the shared-sibling recheck case
+peak RSS and VRAM remained comparable across both arms.
+
+
+**Constrained cache replay.** Twelve distinct 448-token fillers
+were issued after the target prefix. With an artificial eight-slot
+GDN pool, the target required L3 even in the RAM replay cases
+(63–68 ms). With 32 GDN slots, it remained in L1 or L2
+(40–43 ms); 14 slots were occupied. Fillers wrote 395.4 MiB
+per arm. A private 80-MiB L3 evicted eleven entries during
+filling and recomputed the displaced target after reopening
+(614 ms). Each comparison was repeated twice. These pressure
+profiles demonstrate the effect of retention and LRU; they
+are deliberately small capacities and provide no basis for
+resizing a large production cache.
+
+**Short admission.** For raw 32-, 48-, 63-, 64- and 96-token
+checkpoints the eager policy was paired with
+`l3_short_min_us_per_mib = 8000` and `l3_short_max_tokens = 63`.
+Two rounds, each with a RAM replay and a separate reopen arm.
+For 32/48/63 tokens the first write of about 30.59 MiB was
+deferred and successful RAM reuse enqueued exactly one promotion.
+The cold reopen used zero disk-prefix tokens at all three lengths
+for both policies, consistent with the 64-token minimum gain.
+At 64 and 96 tokens the initial write and L3 reuse remained
+enabled for both settings. The 63-token bound preserves
+useful disk hits beginning at one whole KV block while avoiding
+writes for unreused shorter states.
+
+**Additional eligible message boundary.** A synthetic sequence of
+four distinct serial classification probes used the same long state
+message (2,112 filler words) and different final questions, each
+producing one greedy label token. Four rounds reversed the arm order.
+The actual cached token counts were 0/1,024/1,024/2,168 with
+the sparse production policy and 0/2,164/2,164/2,164 with a
+penultimate boundary for at least 1,024 new tokens. The latter
+uses the existing page alignment, boundary spacing, fork priority,
+request-end suppression and grid rules.
+
+| Four distinct probes | Original (median) | Additional boundary + persistence on reuse |
+| --- | ---: | ---: |
+| Sum of response times (ms) | 6,181 | 3,350 |
+| Process CPU ms | 2,445 | 1,745 |
+| Board J | 1,921 | 1,029 |
+| New prefill tokens | 4,642 | 2,366 |
+| GDN D2H MiB | 241.5 | 211.3 |
+| KV D2H MiB | 30.25 | 16.50 |
+| Published L3 MiB | 197.7 | 167.1 |
+
+The first cold probe took 2,915 vs 2,987 ms and incurred one
+additional 30.19 MiB state copy. Keeping the additional boundary
+only in RAM reduced the four-probe writes further (136.52 MiB).
+After reopening a changed question had zero cached tokens.
+The optional promotion on successful RAM reuse enqueued exactly
+one write, using a median 469 us of host time. Reopening then
+restored 2,216/2,164 tokens on the first/changed questions,
+against 2,216/2,168 in the original profile. Two replay calls
+took 215 vs 193 ms. Enabling all interior boundaries did more
+state copying (nine versus seven captures for the four probes)
+and also lacked the extra boundary after reopening.
+
+All tested synthetic classification outputs and probabilities
+matched across arms. This is a useful candidate for long shared
+states with multiple different continuations; global use incurs
+the extra state copy on isolated single requests. Both additional
+boundary controls therefore default to disabled. The trial driver
+includes a portable serial shared-state fixture
+(`--shared-state --boundary-compare`) and changed-dialogue probes.
+
+The narrowed zero-gain policy was repeated on two and eight sibling
+slots. At eight slots the median TTFT was 249.9/211.0 ms and worst
+TTFT 354.6/322.9 ms, with 800/795 ms CPU and the same 12.57/1.57
+MiB KV H2D. In this demand-clock series sampled energy was
+64.45/79.62 J, unlike the earlier nearly neutral comparison.
+A separate two-round comparison at the same fixed high clocks
+gave 67.51/67.24 J without recheck and 66.84/66.97 J with it,
+median TTFT 243.6/239.5 ms, worst TTFT 344.7/332.2 ms and CPU
+785/765 ms. Seven redundant state transfers were avoided in
+each recheck arm. The transfer benefit is reproducible and board
+energy savings are unresolved under demand clocks. Enable
+`cache.async_l3_recheck_gain` where avoiding already redundant
+transfers is desired; it has no effect on a positive remaining
+token gain. The public default stays false.
+
+**Portable fixture.** One additional run of the public
+`--shared-state --boundary-compare` fixture reproduced the finding
+with a different synthetic text. The original, penultimate-only,
+reuse-persisted and all-interior arms used 4,522/2,258/2,258/2,258
+new prefill tokens and took 5,980/3,150/3,156/3,159 ms in the
+four responses. The original and persisted arms wrote 196.92 and
+167.11 MiB and recovered 2,176/2,156 tokens across the two
+reopened questions; the RAM-only arm recovered 2,176/0. Exact
+response and log-probability digests matched across all four
+arms. The earlier repeated serial sequence supplies the variability
+and energy comparison.
+
+**Combined validation.** Clippy passed with and without HIP,
+249 workspace tests and seven trial-example tests passed, and the
+static audit verified 876 gfx906 kernels at zero scratch spill.
+The Nano GPU parity probe and all five live parity paths matched
+the known-good reference with zero maximum log-probability
+difference. Eight concurrent stochastic/greedy requests, native
+decisions, structured output, the cache/parked/alias replay and
+vision checks passed. The dense-4 and schema-dense cases also
+matched the reference from the mixed-greedy optimization; the
+combined build reported 1,900/556 compact greedy bytes alongside
+194/98 MiB of dense logits.
+
+The two-round synthetic high-thinking tool comparison used the
+optional boundary and reuse controls in the combined arm. All four
+two-turn signatures matched across the original and new builds.
+The second turn reused 17,656 of 19,018 prompt tokens in every arm.
+Its TTFT was 2,088–2,091 ms originally and 2,094–2,106 ms for the
+combined candidate. No tool-workload speed advantage is established.
+
+**Reproduction.** Build the HIP trial example and hardware probe as
+described in the [benchmark instructions](README.md#nano-inference-trials).
+Run in a dedicated temporary cache directory with exclusive GPUs;
+the 64-GiB configuration is the common base. The shell example
+uses a caller-supplied loopback test configuration.
+
+```bash
+export TMPDIR=YOUR_EMPTY_PRIVATE_CACHE_DIRECTORY
+args=(--binary target/release/examples/prefill_trials --config trial.toml
+      --hardware kernels/build/bench_nemo_hardware
+      --profile '{"idle":2048,"decoding":128,"steps":2,"grid":1024,"timings":true}'
+      --rounds 2)
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --same-chat \
+  --lengths 448 2048 --gains 2048 --tiers l1 l2 parked l3 --thresholds 64
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" \
+  --lengths 448 --gains 64 128 236 448 --tiers l3 --thresholds 64 128 256 1048576
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" \
+  --lengths 448 --gains 236 --tiers l3 --thresholds 64 256 --slots 1 2 3 4 5 6 7 8
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --shared --recheck \
+  --lengths 448 --gains 236 --tiers l3 --thresholds 64 --slots 2 4 8
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --load text --restore-first \
+  --lengths 448 2048 --gains 236 --tiers l3 --thresholds 64 256
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --cold-files \
+  --lengths 448 2048 --gains 236 --tiers l3 --thresholds 64
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --admission-compare \
+  --lengths 32 48 63 64 96 --gains 2048 --tiers l1 l3 --thresholds 64
+python3 scripts/compare_nano_cache_costs.py "${args[@]}" --shared-state --boundary-compare \
+  --lengths 2112 --gains 2112 --tiers l3 --thresholds 64
+```
+
+Use `--load vision` or `--load both` for image or combined work,
+and `--pressure 12` with trial-only `l2_gdn_slots`, `l2_kv_blocks`
+or `l3_mib` profile overrides for constrained replay. The driver
+can emit profile start/stop events to an external demand-clock
+controller with `--coordinate`. It writes only synthetic-result
+digests and aggregate measurements. The private file-page mode
+advises only the disposable trial payload paths under TMPDIR.
+
+
 ## Isolating the Nano changes
 
 Seven comparisons separate weight upload from six groups of inference

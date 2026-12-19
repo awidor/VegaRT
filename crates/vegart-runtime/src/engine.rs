@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, oneshot};
 use vegart_core::vision::prepare_image_bytes;
@@ -37,6 +37,7 @@ enum EngineCommand {
     Submit {
         req: Box<InferenceRequest>,
         reply: oneshot::Sender<Result<SeqId>>,
+        enqueued_at: Instant,
     },
     EncodeImage {
         lease: ImageLease,
@@ -123,7 +124,7 @@ impl CommandQueue {
         // untouched and the real admission lookup remains authoritative.
         let mut budget = 32_768;
         for cmd in q.iter().take(64) {
-            let EngineCommand::Submit { req, reply } = cmd else { continue };
+            let EngineCommand::Submit { req, reply, .. } = cmd else { continue };
             if reply.is_closed() || req.has_images || req.cancel_flag.load(Ordering::Acquire) {
                 continue;
             }
@@ -188,7 +189,7 @@ fn short_waiting_is_bounded_read_only_and_ignores_cancelled_or_image_work() {
             eos_token_ids: vec![], grammar: None, has_images: image, starts_in_thinking: false,
             cancel_flag: cancel_flag.clone(), event_tx: mpsc::unbounded_channel().0,
         };
-        queue.push(EngineCommand::Submit { req: Box::new(req), reply });
+        queue.push(EngineCommand::Submit { req: Box::new(req), reply, enqueued_at: Instant::now() });
         assert!(!queue.short_waiting(64, None));
         assert_eq!(queue.short_waiting(128, None), direct);
         assert_eq!(queue.short_waiting(128, Some(&cache)), cached);
@@ -363,6 +364,7 @@ impl EngineHandle {
         self.send_cmd(EngineCommand::Submit {
             req: Box::new(req),
             reply: tx,
+            enqueued_at: Instant::now(),
         })?;
         rx.await
             .map_err(|_| VegaError::Internal("engine dropped submit reply".into()))?
@@ -564,8 +566,8 @@ fn handle_cmd<B: StageBackend>(
     vision: &mut Option<VisionWorker>,
 ) -> bool {
     match cmd {
-        EngineCommand::Submit { req, reply } => {
-            let res = executor.submit(*req);
+        EngineCommand::Submit { req, reply, enqueued_at } => {
+            let res = executor.submit_at(*req, enqueued_at);
             executor.publish_status_snapshot();
             let _ = reply.send(res);
             false

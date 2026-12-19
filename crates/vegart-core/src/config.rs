@@ -138,6 +138,11 @@ pub struct CacheConfig {
     /// interior boundary costs a prefill micro-chunk split and a 113 MiB GDN D2H copy, and agentic
     /// turns never resume from one.
     pub interior_message_boundaries: bool,
+    /// Optional minimum new suffix length for one additional eligible message
+    /// boundary immediately before the final resume boundary.
+    pub penultimate_message_boundary_min_tokens: Option<usize>,
+    /// Persist the additional boundary only after successful RAM reuse.
+    pub penultimate_boundary_persist_on_reuse: bool,
     /// Number of prefix hits before a shared prefix automatically pins a fork-point snapshot.
     pub fork_point_min_hits: u32,
     /// Zero-VRAM idle-slot GDN parking: a finished sequence whose cached generation tip was
@@ -152,6 +157,11 @@ pub struct CacheConfig {
     /// Restore L3 prefixes on a background reader thread while the request waits in a
     /// `Restoring` phase (decoders keep running). `false` restores synchronously on admission.
     pub async_l3_restore: bool,
+    /// Minimum additional tokens over the in-memory match for an asynchronous L3 restore.
+    /// Values below a full KV block are raised to one block.
+    pub async_l3_min_gain_tokens: usize,
+    /// Skip a finished L3 read when RAM now covers the entire candidate prefix.
+    pub async_l3_recheck_gain: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -476,10 +486,14 @@ impl Default for CacheConfig {
             min_checkpoint_spacing: 64,
             min_message_boundary_tokens: 24,
             interior_message_boundaries: false,
+            penultimate_message_boundary_min_tokens: None,
+            penultimate_boundary_persist_on_reuse: false,
             fork_point_min_hits: 2,
             park_idle_slots: true,
             l1_free_reserve_blocks: 64,
             async_l3_restore: true,
+            async_l3_min_gain_tokens: 64,
+            async_l3_recheck_gain: false,
         }
     }
 }

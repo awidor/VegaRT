@@ -43,15 +43,22 @@ struct Profile {
     yield_cached: Option<bool>,
     compact_labels: Option<bool>,
     short_us_per_mib: Option<u64>,
+    async_l3_min_gain_tokens: Option<usize>,
+    async_l3_recheck_gain: Option<bool>,
     short_max_tokens: Option<usize>,
     // Reopen only the immediately preceding private L3, never the configured directory.
     #[serde(default)]
     reopen_l3: bool,
     l3_mib: Option<u32>,
+    l2_gdn_slots: Option<u32>,
+    l2_kv_blocks: Option<u32>,
     vision_idle_secs: Option<u64>,
     // Optional for explicit L2 probes, where parked state can mask an L2 hit.
     park: Option<bool>,
     grid: Option<usize>,
+    interior_boundaries: Option<bool>,
+    penultimate_boundary_min_tokens: Option<usize>,
+    penultimate_boundary_persist_on_reuse: Option<bool>,
     // Optional fixed draft depth for a controlled comparison. Zero runs
     // target-only decode on the same loaded backend.
     mtp: Option<usize>,
@@ -105,6 +112,12 @@ impl Profile {
         if let Some(on) = self.compact_labels {
             cfg.scheduler.nemo_compact_labels = on;
         }
+        if let Some(on) = self.async_l3_recheck_gain {
+            cfg.cache.async_l3_recheck_gain = on;
+        }
+        if let Some(tokens) = self.async_l3_min_gain_tokens {
+            cfg.cache.async_l3_min_gain_tokens = tokens;
+        }
         if let Some(value) = self.short_us_per_mib {
             cfg.cache.l3_short_min_us_per_mib = value;
         }
@@ -116,6 +129,18 @@ impl Profile {
                 return Err(VegaError::InvalidConfig("need elastic vision with positive timeout".into()));
             }
             cfg.pipeline.vision_idle_unload_secs = seconds;
+        }
+        if let Some(slots) = self.l2_gdn_slots {
+            if slots == 0 {
+                return Err(VegaError::InvalidConfig("need positive L2 GDN capacity".into()));
+            }
+            cfg.cache.l2_gdn_slots_override = Some(slots);
+        }
+        if let Some(blocks) = self.l2_kv_blocks {
+            if blocks == 0 {
+                return Err(VegaError::InvalidConfig("need positive L2 KV capacity".into()));
+            }
+            cfg.cache.l2_kv_blocks_override = Some(blocks);
         }
         if self.l3_mib.is_some() || self.reopen_l3 {
             if cfg.cache.l3_nvme_dir.is_none() || self.l3_mib == Some(0) {
@@ -130,6 +155,15 @@ impl Profile {
         cfg.scheduler.decode_steps_per_prefill_chunk = self.steps;
         if let Some(grid) = self.grid {
             cfg.cache.periodic_checkpoint_interval = grid;
+        }
+        if let Some(on) = self.interior_boundaries {
+            cfg.cache.interior_message_boundaries = on;
+        }
+        if let Some(tokens) = self.penultimate_boundary_min_tokens {
+            cfg.cache.penultimate_message_boundary_min_tokens = Some(tokens);
+        }
+        if let Some(on) = self.penultimate_boundary_persist_on_reuse {
+            cfg.cache.penultimate_boundary_persist_on_reuse = on;
         }
         if let Some(park) = self.park {
             cfg.cache.park_idle_slots = park;
@@ -338,12 +372,19 @@ mod tests {
             yield_cached: None,
             compact_labels: None,
             short_us_per_mib: None,
+            async_l3_min_gain_tokens: None,
+            async_l3_recheck_gain: None,
             short_max_tokens: None,
             reopen_l3: false,
             l3_mib: None,
+            l2_gdn_slots: None,
+            l2_kv_blocks: None,
             vision_idle_secs: None,
             park: None,
             grid: None,
+            interior_boundaries: None,
+            penultimate_boundary_min_tokens: None,
+            penultimate_boundary_persist_on_reuse: None,
             mtp: None,
             cap: None,
             gpu_greedy: None,
@@ -426,7 +467,27 @@ mod tests {
         cfg.pipeline.elastic_vision = true;
         p.l3_mib = Some(80);
         p.vision_idle_secs = Some(2);
+        p.l2_gdn_slots = Some(8);
+        p.l2_kv_blocks = Some(64);
+        p.async_l3_min_gain_tokens = Some(236);
+        p.async_l3_recheck_gain = Some(true);
+        p.interior_boundaries = Some(!cfg.cache.interior_message_boundaries);
+        p.penultimate_boundary_min_tokens = Some(1024);
+        p.penultimate_boundary_persist_on_reuse = Some(true);
         let trial = p.apply(&cfg).unwrap();
+        assert_eq!(trial.cache.l2_gdn_slots_override, Some(8));
+        assert_eq!(trial.cache.l2_kv_blocks_override, Some(64));
+        assert_eq!(trial.cache.async_l3_min_gain_tokens, 236);
+        assert!(trial.cache.async_l3_recheck_gain);
+        assert_ne!(trial.cache.interior_message_boundaries, cfg.cache.interior_message_boundaries);
+        assert_eq!(trial.cache.penultimate_message_boundary_min_tokens, Some(1024));
+        assert!(cfg.cache.penultimate_message_boundary_min_tokens.is_none());
+        assert!(trial.cache.penultimate_boundary_persist_on_reuse);
+        assert!(!cfg.cache.penultimate_boundary_persist_on_reuse);
+        assert_eq!(cfg.cache.async_l3_min_gain_tokens, 64);
+        assert!(!cfg.cache.async_l3_recheck_gain);
+        assert_ne!(cfg.cache.l2_gdn_slots_override, Some(8));
+        assert_ne!(cfg.cache.l2_kv_blocks_override, Some(64));
         assert_eq!(trial.cache.l3_nvme_budget_bytes, 80 << 20);
         assert_eq!(trial.pipeline.vision_idle_unload_secs, 2);
         assert!(!cfg.scheduler.mixed_batch_enabled);

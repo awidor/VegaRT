@@ -7,6 +7,7 @@ use vegart_core::ids::TOKENS_PER_PAGE;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CheckpointKind {
     PeriodicGrid,
+    PenultimateMessageBoundary,
     MessageBoundary,
     RequestEnd,
     ForkPoint,
@@ -51,6 +52,10 @@ pub struct CheckpointPolicy {
     /// turns only ever resume from the last boundary, and each interior boundary costs a micro-chunk
     /// split plus a 113 MiB GDN D2H copy, so this is off in production.
     pub interior_message_boundaries: bool,
+    /// Optionally keep the penultimate eligible message boundary for long new
+    /// suffixes, retaining the normal request-end and grid policy.
+    #[serde(default)]
+    pub penultimate_min_new_tokens: Option<usize>,
 }
 
 impl Default for CheckpointPolicy {
@@ -61,6 +66,7 @@ impl Default for CheckpointPolicy {
             fork_point_min_hits: 2,
             min_message_boundary_delta: 0,
             interior_message_boundaries: true,
+            penultimate_min_new_tokens: None,
         }
     }
 }
@@ -142,12 +148,21 @@ impl CheckpointPolicy {
             .collect();
         eligible_mbs.sort_unstable();
         eligible_mbs.dedup();
+        let mut added_penultimate = None;
         if !self.interior_message_boundaries && eligible_mbs.len() > 1 {
             // Keep the resume point (last boundary) and, on a cold prompt, the shared system/tool
             // block (first boundary) that other sessions with the same preamble can restore.
             let first = eligible_mbs[0];
             let last = eligible_mbs[eligible_mbs.len() - 1];
+            let penultimate = eligible_mbs[eligible_mbs.len() - 2];
             eligible_mbs = if restored_len == 0 { vec![first, last] } else { vec![last] };
+            if self.penultimate_min_new_tokens.is_some_and(|min| new_tokens >= min)
+                && !eligible_mbs.contains(&penultimate)
+            {
+                eligible_mbs.push(penultimate);
+                eligible_mbs.sort_unstable();
+                added_penultimate = Some(penultimate);
+            }
         }
         let last_mb = eligible_mbs.last().copied();
         let mut prev_mb: Option<usize> = None;
@@ -158,7 +173,12 @@ impl CheckpointPolicy {
                 || prev_mb
                     .is_none_or(|p| aligned_b.saturating_sub(p) >= self.min_message_boundary_delta);
             if spaced_ok {
-                insert_priority(&mut chosen, aligned_b, CheckpointKind::MessageBoundary);
+                let kind = if Some(aligned_b) == added_penultimate {
+                    CheckpointKind::PenultimateMessageBoundary
+                } else {
+                    CheckpointKind::MessageBoundary
+                };
+                insert_priority(&mut chosen, aligned_b, kind);
                 prev_mb = Some(aligned_b);
             }
         }
@@ -179,7 +199,7 @@ impl CheckpointPolicy {
                     && prompt_len.saturating_sub(pos) <= 16
                     && matches!(
                         kind,
-                        CheckpointKind::MessageBoundary | CheckpointKind::ForkPoint
+                        CheckpointKind::MessageBoundary | CheckpointKind::PenultimateMessageBoundary | CheckpointKind::ForkPoint
                     )
             })
         {
@@ -249,6 +269,7 @@ mod tests {
             fork_point_min_hits: 2,
             min_message_boundary_delta: 0,
             interior_message_boundaries: true,
+            penultimate_min_new_tokens: None,
         };
 
         // Short prompt (no 4096 cliff): captures exact non-page-aligned end!
@@ -283,6 +304,7 @@ mod tests {
             fork_point_min_hits: 2,
             min_message_boundary_delta: 24,
             interior_message_boundaries: false,
+            penultimate_min_new_tokens: None,
         };
         assert_eq!(
             prod_policy.plan_checkpoints_detailed(282, 0, &[], Some(4)),
@@ -314,6 +336,7 @@ mod tests {
             fork_point_min_hits: 2,
             min_message_boundary_delta: 24,
             interior_message_boundaries: false,
+            penultimate_min_new_tokens: None,
         };
         let kinds = |cps: Vec<PlannedCheckpoint>| -> Vec<(usize, CheckpointKind)> {
             cps.into_iter().map(|c| (c.prefix_len, c.kind)).collect()
@@ -327,6 +350,21 @@ mod tests {
                 (1300, CheckpointKind::MessageBoundary),
                 (1388, CheckpointKind::MessageBoundary),
             ]
+        );
+        // The narrow opt-in retains the penultimate boundary without
+        // restoring suppressed request-end snapshots or relaxing the grid.
+        let extra = CheckpointPolicy { penultimate_min_new_tokens: Some(1024), ..policy };
+        assert_eq!(
+            kinds(extra.plan_checkpoints_detailed(1394, 0, &[1300, 1350, 1388], None)),
+            vec![
+                (1300, CheckpointKind::MessageBoundary),
+                (1348, CheckpointKind::PenultimateMessageBoundary),
+                (1388, CheckpointKind::MessageBoundary),
+            ]
+        );
+        assert_eq!(
+            extra.plan_checkpoints_detailed(1420, 1388, &[1414], None),
+            policy.plan_checkpoints_detailed(1420, 1388, &[1414], None)
         );
         // Follow-up turn: only the resume point survives (redundant RequestEnd 8 tokens later is
         // dropped); the periodic grid and fork points stay.

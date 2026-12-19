@@ -278,6 +278,37 @@ pub struct L3PartialEntryData {
     pub from_pending_ram: bool,
 }
 
+/// Timing of a completed background read, excluding engine-side admission.
+#[derive(Clone, Copy, Debug)]
+pub struct L3ReadTiming {
+    pub worker_started: Instant,
+    pub worker_finished: Instant,
+    /// Wall time inside file reads (including page-cache reads).
+    pub file_io: Duration,
+    pub validate_decode: Duration,
+    /// Logical bytes returned by file reads, not physical SSD traffic.
+    pub file_bytes: u64,
+}
+
+#[derive(Default)]
+struct ReadIo {
+    elapsed: Duration,
+    validate_decode: Duration,
+    bytes: u64,
+}
+
+impl ReadIo {
+    fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
+        let start = Instant::now();
+        let result = fs::read(path);
+        self.elapsed += start.elapsed();
+        if let Ok(bytes) = &result {
+            self.bytes += bytes.len() as u64;
+        }
+        result
+    }
+}
+
 /// One finished background L3 read (`L3NvmeStore::submit_read`), polled with `poll_reads`.
 #[derive(Debug)]
 pub struct L3ReadCompletion {
@@ -285,6 +316,7 @@ pub struct L3ReadCompletion {
     pub key: L3Key,
     /// Verified checkpoint, or `None` (missing, evicted, shape mismatch or corrupt: quarantined).
     pub data: Option<L3PartialEntryData>,
+    pub timing: Option<L3ReadTiming>,
 }
 
 /// Expected payload shape validated from the 104-byte L3 header BEFORE decoding or allocating body buffers.
@@ -343,6 +375,15 @@ pub struct L3Stats {
     pub async_reads_completed: u64,
     #[serde(default)]
     pub async_read_failures: u64,
+    /// All processed background read work, including failed and discarded reads.
+    #[serde(default)]
+    pub reader_file_bytes: u64,
+    #[serde(default)]
+    pub reader_file_io_us: u64,
+    #[serde(default)]
+    pub reader_validate_decode_us: u64,
+    #[serde(default)]
+    pub reader_work_us: u64,
     /// Background reads in flight right now.
     #[serde(default)]
     pub async_reads_inflight: usize,
@@ -398,6 +439,7 @@ struct ReadOutcome {
     key: L3Key,
     from_pending: bool,
     result: DiskReadResult,
+    timing: L3ReadTiming,
 }
 
 /// A read for a key whose write-behind job still references a block that is not durable yet;
@@ -587,6 +629,8 @@ impl L3NvmeStore {
             .name("vegart-l3-reader".to_string())
             .spawn(move || {
                 while let Ok(job) = read_job_rx.recv() {
+                    let worker_started = Instant::now();
+                    let mut io = ReadIo::default();
                     let delay = reader_delay.load(Ordering::Relaxed);
                     if delay > 0 {
                         thread::sleep(Duration::from_nanos(delay));
@@ -594,11 +638,11 @@ impl L3NvmeStore {
                     let (from_pending, result) = match &job.source {
                         ReadSource::Disk { path, expected } => (
                             false,
-                            read_entry_from_disk(&reader_root, &job.key, path, *expected, &job.skip),
+                            read_entry_from_disk(&reader_root, &job.key, path, *expected, &job.skip, &mut io),
                         ),
                         ReadSource::Pending { entry } => (
                             true,
-                            build_partial_from_pending(&reader_root, entry, &job.skip),
+                            build_partial_from_pending(&reader_root, entry, &job.skip, &mut io),
                         ),
                     };
                     if read_res_tx
@@ -607,6 +651,13 @@ impl L3NvmeStore {
                             key: job.key,
                             from_pending,
                             result,
+                            timing: L3ReadTiming {
+                                worker_started,
+                                worker_finished: Instant::now(),
+                                file_io: io.elapsed,
+                                validate_decode: io.validate_decode,
+                                file_bytes: io.bytes,
+                            },
                         })
                         .is_err()
                     {
@@ -1211,7 +1262,7 @@ impl L3NvmeStore {
                 return Ok(None);
             }
             if self.pending_entry_resolvable(&entry, skip_blocks) {
-                let result = build_partial_from_pending(&self.root_dir, &entry, skip_blocks);
+                let result = build_partial_from_pending(&self.root_dir, &entry, skip_blocks, &mut ReadIo::default());
                 return Ok(self.finish_read(key, result, true));
             }
             self.wait_for_key(key);
@@ -1221,7 +1272,7 @@ impl L3NvmeStore {
             self.stats.misses += 1;
             return Ok(None);
         };
-        let result = read_entry_from_disk(&self.root_dir, key, &path, expected, skip_blocks);
+        let result = read_entry_from_disk(&self.root_dir, key, &path, expected, skip_blocks, &mut ReadIo::default());
         Ok(self.finish_read(key, result, false))
     }
 
@@ -1369,6 +1420,7 @@ impl L3NvmeStore {
                         ticket: w.ticket,
                         key: w.key,
                         data: None,
+                        timing: None,
                     });
                 } else if self.pending_entry_resolvable(&entry, &w.skip) {
                     self.send_read(ReadJob {
@@ -1397,6 +1449,7 @@ impl L3NvmeStore {
                     ticket: w.ticket,
                     key: w.key,
                     data: None,
+                    timing: None,
                 });
             }
         }
@@ -1413,6 +1466,7 @@ impl L3NvmeStore {
                 ticket,
                 key,
                 data: None,
+                timing: None,
             });
         }
     }
@@ -1439,6 +1493,11 @@ impl L3NvmeStore {
                     self.inflight_reads.remove(&outcome.key);
                 }
             }
+            self.stats.reader_file_bytes += outcome.timing.file_bytes;
+            self.stats.reader_file_io_us += outcome.timing.file_io.as_micros() as u64;
+            self.stats.reader_validate_decode_us += outcome.timing.validate_decode.as_micros() as u64;
+            self.stats.reader_work_us += (outcome.timing.worker_finished - outcome.timing.worker_started)
+                .as_micros() as u64;
             let data = self.finish_read(&outcome.key, outcome.result, outcome.from_pending);
             if data.is_some() {
                 self.stats.async_reads_completed += 1;
@@ -1452,6 +1511,7 @@ impl L3NvmeStore {
                 ticket: outcome.ticket,
                 key: outcome.key,
                 data,
+                timing: Some(outcome.timing),
             });
         }
         self.maybe_drain_deferred_gc();
@@ -1968,25 +2028,38 @@ fn read_entry_from_disk(
     path: &Path,
     expected: Option<L3ExpectedShape>,
     skip: &HashSet<L3BlockHash>,
+    io: &mut ReadIo,
 ) -> DiskReadResult {
-    match fs::metadata(path) {
+    let started = Instant::now();
+    let metadata = fs::metadata(path);
+    io.elapsed += started.elapsed();
+    match metadata {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DiskReadResult::Missing,
         Err(e) => return DiskReadResult::Corrupt(e.to_string()),
     }
     // Pre-validate fixed header shape BEFORE reading & allocating the full manifest!
     if let Some(exp) = expected {
-        match read_manifest_header_shape(path, key) {
+        let started = Instant::now();
+        let shape = read_manifest_header_shape(path, key);
+        io.elapsed += started.elapsed();
+        if shape.is_ok() {
+            io.bytes += L3_FIXED_HEADER_BYTES as u64;
+        }
+        match shape {
             Ok(hdr) if shape_matches(&hdr, &exp) => {}
             Ok(_) => return DiskReadResult::Corrupt("manifest shape mismatch".into()),
             Err(e) => return DiskReadResult::Corrupt(e.to_string()),
         }
     }
-    let raw = match fs::read(path) {
+    let raw = match io.read(path) {
         Ok(b) => b,
         Err(_) => return DiskReadResult::Missing,
     };
-    let manifest = match decode_and_verify_manifest(key, &raw) {
+    let started = Instant::now();
+    let decoded = decode_and_verify_manifest(key, &raw);
+    io.validate_decode += started.elapsed();
+    let manifest = match decoded {
         Ok(m) => m,
         Err(e) => return DiskReadResult::Corrupt(e.to_string()),
     };
@@ -2001,7 +2074,7 @@ fn read_entry_from_disk(
             });
             continue;
         }
-        match read_and_verify_block(&block_path(root_dir, &bhash), &bhash, valid_tokens) {
+        match read_and_verify_block(&block_path(root_dir, &bhash), &bhash, valid_tokens, io) {
             Ok(blk) => kv_blocks.push(L3RestoredBlock {
                 hash: Some(bhash),
                 valid_tokens,
@@ -2030,6 +2103,7 @@ fn build_partial_from_pending(
     root_dir: &Path,
     entry: &L3WriteEntry,
     skip: &HashSet<L3BlockHash>,
+    io: &mut ReadIo,
 ) -> DiskReadResult {
     let mut kv_blocks = Vec::with_capacity(entry.kv_blocks.len());
     for blk in &entry.kv_blocks {
@@ -2043,7 +2117,9 @@ fn build_partial_from_pending(
                 valid_tokens,
                 stage_bytes,
             } => {
+                let started = Instant::now();
                 let hash = compute_kv_block_hash_parts(*valid_tokens, stage_bytes);
+                io.validate_decode += started.elapsed();
                 L3RestoredBlock {
                     hash: Some(hash),
                     valid_tokens: *valid_tokens,
@@ -2058,7 +2134,7 @@ fn build_partial_from_pending(
                         data: None,
                     }
                 } else {
-                    match read_and_verify_block(&block_path(root_dir, hash), hash, *valid_tokens) {
+                    match read_and_verify_block(&block_path(root_dir, hash), hash, *valid_tokens, io) {
                         Ok(b) => L3RestoredBlock {
                             hash: Some(*hash),
                             valid_tokens: *valid_tokens,
@@ -2264,8 +2340,20 @@ fn read_and_verify_block(
     path: &Path,
     expected_hash: &L3BlockHash,
     expected_valid_tokens: u8,
+    io: &mut ReadIo,
 ) -> Result<L3KvBlockData> {
-    let raw = fs::read(path)?;
+    let raw = io.read(path)?;
+    let started = Instant::now();
+    let block = decode_and_verify_block(&raw, expected_hash, expected_valid_tokens);
+    io.validate_decode += started.elapsed();
+    block
+}
+
+fn decode_and_verify_block(
+    raw: &[u8],
+    expected_hash: &L3BlockHash,
+    expected_valid_tokens: u8,
+) -> Result<L3KvBlockData> {
     if raw.len() < L3_BLOCK_FIXED_HEADER_BYTES {
         return Err(VegaError::Cache("L3 block truncated".into()));
     }

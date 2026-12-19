@@ -179,3 +179,48 @@ fn unsuccessful_probes_do_not_turn_cold_grid_points_into_writes() {
     cache.flush_l3();
     assert_eq!(cache.stats().l3_nvme.unwrap().writes, 1);
 }
+
+#[test]
+fn additional_boundary_only_persists_after_successful_ram_reuse() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+    let cfg = HiCacheConfig { l3_dir: Some(dir.path().into()), ..Default::default() };
+    let mut cache = HiCache::new(cfg.clone()).unwrap();
+    cache.configure_boundary_reuse(true);
+    let (cold, cold_atoms) = capture(&mut cache, &backend, 1, CheckpointKind::PenultimateMessageBoundary, false);
+    let (_, reused_atoms) = capture(&mut cache, &backend, 2, CheckpointKind::PenultimateMessageBoundary, false);
+    let (_, normal_atoms) = capture(&mut cache, &backend, 3, CheckpointKind::MessageBoundary, false);
+    let m = cache.match_prefix(&cold_atoms, true);
+    assert!(cache.restore_prefix(&backend, SlotId(999), &cold_atoms, &m).is_err());
+    assert!(!cache.flush_node_to_l3_if_needed(&backend, cold).unwrap());
+    assert_eq!(cache.stats().l3_nvme.unwrap().writes, 0);
+    assert!(cache.spill_all_radix_l1_to_l2(&backend).unwrap() > 0);
+    let m = cache.match_prefix(&reused_atoms, true);
+    let restored = cache.restore_prefix(&backend, SlotId(0), &reused_atoms, &m).unwrap();
+    assert_eq!(restored.tier, CacheTier::L2RamFull);
+    let gdn = backend.snapshot_slot_gdn(SlotId(0)).unwrap();
+    cache.release_sequence_blocks(&restored.blocks).unwrap();
+    cache.flush_l3();
+    let m = cache.match_prefix(&reused_atoms, true);
+    let again = cache.restore_prefix(&backend, SlotId(0), &reused_atoms, &m).unwrap();
+    cache.release_sequence_blocks(&again.blocks).unwrap();
+    cache.flush_l3();
+    let stats = cache.stats();
+    assert_eq!(stats.l3_boundary.deferred, 2);
+    assert_eq!(stats.l3_boundary.second_uses, 1);
+    assert_eq!(stats.l3_boundary.promotion_enqueues, 1);
+    assert_eq!(stats.l3_boundary.evictions_before_reuse, 1);
+    assert_eq!(stats.l3_short.second_uses, 0);
+    assert_eq!(stats.l3_nvme.unwrap().writes, 1);
+    cache.audit_invariants(&[]).unwrap();
+    drop(cache);
+
+    let mut cache = HiCache::new(cfg).unwrap();
+    let m = cache.match_prefix(&reused_atoms, true);
+    let restored = cache.restore_prefix(&backend, SlotId(1), &reused_atoms, &m).unwrap();
+    assert_eq!(restored.tier, CacheTier::L3Nvme);
+    assert_eq!(backend.snapshot_slot_gdn(SlotId(1)).unwrap(), gdn);
+    cache.release_sequence_blocks(&restored.blocks).unwrap();
+    assert_eq!(cache.match_prefix(&cold_atoms, true).usable_len, 0);
+    assert_eq!(cache.match_prefix(&normal_atoms, true).usable_len, 0);
+}
