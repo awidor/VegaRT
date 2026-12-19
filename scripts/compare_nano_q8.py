@@ -41,7 +41,9 @@ def stream_stats(stream):
                 prefill_tok_s=1000 * (prompt - cached) / stream["ttft_ms"],
                 decode_tok_s=1000 * (output - 1) / ms if timed else None,
                 itl_ms=ms / (output - 1) if timed else None,
-                longest_chunk_gap_ms=max(stream["chunk_gaps_ms"], default=None) if timed else None)
+                longest_chunk_gap_ms=max(stream["chunk_gaps_ms"], default=None) if timed else None,
+                first_chunk_gap_ms=stream["chunk_gaps_ms"][0] if timed and stream["chunk_gaps_ms"] else None,
+                steady_chunk_gap_ms=max(stream["chunk_gaps_ms"][4:], default=None) if timed else None)
 
 
 def tools(url, before, detailed=False):

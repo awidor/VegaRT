@@ -866,9 +866,34 @@ impl<B: StageBackend> StageExecutor<B> {
                 }
             }
 
+            // A standalone prefill can emit the first token while this tick's
+            // initial snapshot still has no decoders. Let a small new text group
+            // take one decode turn before a later actor admission/prefill tick.
+            let immediate_first_decode = !interleaved && has_prefilling && !has_decoding
+                && self.cfg.scheduler.nemo_first_decode_immediate
+                && self.backend.supports_nano_decode_policy()
+                && self.scheduler.waiting_len() == 0
+                && self.image_work.load(std::sync::atomic::Ordering::Acquire) == 0
+                && !self.scheduler.has_active_images()
+                && {
+                    let mut count = 0;
+                    let only_first_text = self.scheduler.active_sequences().iter().filter(|seq| {
+                        seq.phase == SequencePhase::Decoding && seq.remaining_generation_budget() > 0
+                    }).all(|seq| {
+                        count += 1;
+                        seq.generated_tokens.len() == 1 && seq.grammar.is_none() && !seq.is_cancelled()
+                    });
+                    only_first_text && (1..4).contains(&count)
+                };
+            if immediate_first_decode {
+                let still_prefilling = self.scheduler.active_sequences().iter().any(|seq| {
+                    seq.phase == SequencePhase::Prefilling && seq.remaining_prefill_tokens() > 0
+                });
+                self.set_busy(true, still_prefilling);
+            }
             // An interleaved prefill already ran one decode turn per micro-chunk this step.
             if !interleaved
-                && (has_decoding || !has_prefilling || self.spec.has_in_flight_decode())
+                && (has_decoding || !has_prefilling || self.spec.has_in_flight_decode() || immediate_first_decode)
             {
                 // When interleaving chunked prefill with active decoders, run up to
                 // `decode_steps_per_prefill_chunk` decode steps per prefill chunk so active
@@ -898,6 +923,9 @@ impl<B: StageBackend> StageExecutor<B> {
                         self.scheduler.active_sequences_mut(),
                         max_batch,
                     )?;
+                    if immediate_first_decode && dec_out.committed_tokens > 0 {
+                        self.spec.note_immediate_first_decode();
+                    }
                     if dec_out.committed_tokens > 0 || dec_out.had_terminal_events {
                         did_work = true;
                         self.total_tokens_generated += dec_out.committed_tokens as u64;

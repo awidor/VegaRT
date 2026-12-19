@@ -196,6 +196,8 @@ pub struct SchedulerConfig {
     pub nemo_yield_cached: bool,
     /// Yield to a verified short L3 suffix during exclusive text work.
     pub nemo_yield_l3_ready: bool,
+    /// Allow one first decode after a text-only prefill when no decoder was active before it.
+    pub nemo_first_decode_immediate: bool,
     /// Transfer only allowlisted logits on eligible single-token Nano requests.
     pub nemo_compact_labels: bool,
     /// Opt in to a penultimate checkpoint only for explicitly related label reads.
@@ -258,6 +260,10 @@ pub struct SpeculativeConfig {
     pub nemo_mtp_cost_feedback: bool,
     /// Also compare pooled board-energy samples when the dual-MI50 meter is available.
     pub nemo_mtp_energy_feedback: bool,
+    /// Keep the established per-request policy while any decoder is at its initial output tokens.
+    pub nemo_mtp_cost_startup_tokens: usize,
+    /// Re-probe less frequently while maximum depth has high acceptance and clearly lower cost.
+    pub nemo_mtp_high_acceptance_probe_period: usize,
     /// Native Nano speculative groups: 0 serial, 1 combined, 2 PP overlap,
     /// 3 select combined or overlapping verification from width and acceptance.
     pub nemo_batch_mode: u8,
@@ -555,6 +561,7 @@ impl Default for SchedulerConfig {
             nemo_yield_tokens: 64,
             nemo_yield_cached: false,
             nemo_yield_l3_ready: false,
+            nemo_first_decode_immediate: false,
             nemo_compact_labels: false,
             hinted_boundary_min_tokens: None,
             min_mixed_prefill_tokens: 16,
@@ -584,6 +591,8 @@ impl Default for SpeculativeConfig {
             nemo_adaptive_mtp: false,
             nemo_mtp_cost_feedback: false,
             nemo_mtp_energy_feedback: false,
+            nemo_mtp_cost_startup_tokens: 8,
+            nemo_mtp_high_acceptance_probe_period: 64,
             nemo_batch_mode: 0,
             nemo_gpu_sampling: false,
             solo_pw2: false,
@@ -743,6 +752,11 @@ impl RuntimeConfig {
         }
         if self.speculative.nemo_mtp_energy_feedback && !self.speculative.nemo_mtp_cost_feedback {
             return Err(VegaError::InvalidConfig("MTP energy feedback requires cost feedback".into()));
+        }
+        if self.speculative.nemo_mtp_cost_startup_tokens > 32
+            || !(16..=128).contains(&self.speculative.nemo_mtp_high_acceptance_probe_period)
+        {
+            return Err(VegaError::InvalidConfig("MTP startup must be in 0..=32 tokens and high-acceptance probe period in 16..=128 windows".into()));
         }
         if self.speculative.nemo_batch_mode > 3 {
             return Err(VegaError::InvalidConfig("nemo_batch_mode must be 0, 1, 2 or 3".into()));
@@ -915,6 +929,15 @@ mod tests {
         let mut cfg = RuntimeConfig::default();
         cfg.configure_nemo("nemo.pack".into());
         assert!(!cfg.speculative.nemo_mtp_cost_feedback && !cfg.speculative.nemo_mtp_energy_feedback);
+        assert_eq!(cfg.speculative.nemo_mtp_cost_startup_tokens, 8);
+        assert_eq!(cfg.speculative.nemo_mtp_high_acceptance_probe_period, 64);
+        assert!(!cfg.scheduler.nemo_first_decode_immediate);
+        cfg.speculative.nemo_mtp_cost_startup_tokens = 33;
+        assert!(cfg.validate().is_err());
+        cfg.speculative.nemo_mtp_cost_startup_tokens = 0;
+        cfg.speculative.nemo_mtp_high_acceptance_probe_period = 15;
+        assert!(cfg.validate().is_err());
+        cfg.speculative.nemo_mtp_high_acceptance_probe_period = 16;
         cfg.speculative.nemo_mtp_energy_feedback = true;
         assert!(cfg.validate().is_err());
         cfg.speculative.nemo_mtp_cost_feedback = true;

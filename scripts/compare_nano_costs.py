@@ -154,7 +154,44 @@ def wait_for_load(url, before, active, generated, pending):
         time.sleep(.005)
 
 
+def stream_gap_stats(replies):
+    timing = summarize(replies)
+    longest = []
+    for stream in replies:
+        gaps = stream['chunk_gaps_ms']
+        if gaps:
+            i = max(range(len(gaps)), key=gaps.__getitem__)
+            longest.append(dict(gap_ms=gaps[i], chunk=i+1,
+                                offset_ms=(stream['chunk_times'][i+1] - stream['t_first'])*1000))
+    timing['longest_stream_gaps'] = longest
+    timing['first_stream_gaps_ms'] = [s['chunk_gaps_ms'][0] if s['chunk_gaps_ms'] else None for s in replies]
+    timing['steady_stream_max_gap_ms'] = [max(s['chunk_gaps_ms'][4:], default=None) for s in replies]
+    timing['stream_ttft_ms'] = [s['ttft_ms'] for s in replies]
+    return timing
+
+
 def workload(url, before, case):
+    if case == 'stagger-3':
+        requests = workloads(before['model_id'], 3, 'blend', 96, 851)
+        # Admit a slightly longer first input, then submit both neighbours
+        # while it is still prefilling. This reproduces the observed wait
+        # without relying on simultaneous HTTP arrival ordering.
+        requests[0]['messages'][-1]['content'] = 'Context:' + ' green' * 96 + '\n' + requests[0]['messages'][-1]['content']
+        with ThreadPoolExecutor(3) as pool:
+            first = pool.submit(http_stream_chat, url, requests[0], 60)
+            deadline = time.monotonic() + 5
+            while True:
+                now = status(url)
+                if now['total_tokens_generated'] != before['total_tokens_generated'] or first.done() or time.monotonic() >= deadline:
+                    raise AssertionError('first prefill was not observed before output')
+                if now['active_sequences'] == 1:
+                    break
+                time.sleep(.002)
+            # Keep the new prompts out of the first admission pass.
+            later = stream_group(pool, url, requests[1:])
+            replies = [f.result() for f in [first, *later]]
+        return [signature(s) for s in replies], stream_gap_stats(replies)
+
     if case.startswith(('blend-', 'dense-', 'count-')):
         parts = case.split('-')
         kind, n = parts[0], int(parts[-1])
@@ -191,16 +228,7 @@ def workload(url, before, case):
         check_cache(url, before, n)
         if any(s['usage']['completion_tokens'] <= 0 for s in replies):
             raise AssertionError('empty completion')
-        timing = summarize(replies)
-        longest = []
-        for stream in replies:
-            gaps = stream['chunk_gaps_ms']
-            if gaps:
-                i = max(range(len(gaps)), key=gaps.__getitem__)
-                longest.append(dict(gap_ms=gaps[i], chunk=i+1,
-                                    offset_ms=(stream['chunk_times'][i+1] - stream['t_first'])*1000))
-        timing['longest_stream_gaps'] = longest
-        return [signature(s) for s in replies], timing
+        return [signature(s) for s in replies], stream_gap_stats(replies)
     if case == 'transition':
         requests = workloads(before['model_id'], 6, 'blend', 256, 861)
         with ThreadPoolExecutor(6) as pool:
@@ -355,7 +383,7 @@ def trial(start, advance, cards, profile, case):
 def after_count(case):
     if case.startswith(('blend-','dense-','count-')):
         return int(case.split('-')[-1])
-    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2}.get(case, 1)
+    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3}.get(case, 1)
 
 
 def arms(suite):
@@ -369,6 +397,27 @@ def arms(suite):
                 ('energy', {'cost_mtp':True, 'energy_mtp':True})]
     if suite == 'cost_tools':
         return arms('cost_mtp') + [('target', {'mtp':0})]
+    if suite == 'mtp_startup':
+        common = dict(cost_mtp=True, energy_mtp=False, first_decode_immediate=False)
+        return [('legacy', {'cost_mtp':False, 'energy_mtp':False}),
+                ('old', dict(common, cost_startup_tokens=0, cost_high_probe_period=16)),
+                ('startup', dict(common, cost_startup_tokens=8, cost_high_probe_period=16)),
+                ('protected', dict(common, cost_startup_tokens=0, cost_high_probe_period=64)),
+                ('combined', dict(common, cost_startup_tokens=8, cost_high_probe_period=64))]
+    if suite == 'mtp_first_decode':
+        common = dict(cost_mtp=True, energy_mtp=False)
+        return [('legacy', {'cost_mtp':False, 'energy_mtp':False, 'first_decode_immediate':False}),
+                ('legacy_immediate', {'cost_mtp':False, 'energy_mtp':False, 'first_decode_immediate':True}),
+                ('old', dict(common, cost_startup_tokens=0, cost_high_probe_period=16, first_decode_immediate=False)),
+                ('combined', dict(common, cost_startup_tokens=8, cost_high_probe_period=64, first_decode_immediate=False)),
+                ('immediate', dict(common, cost_startup_tokens=8, cost_high_probe_period=64, first_decode_immediate=True))]
+    if suite == 'mtp_startup_tools':
+        return [arm for arm in arms('mtp_first_decode') if arm[0] in ('legacy', 'legacy_immediate', 'old', 'combined', 'immediate')] + [
+            ('immediate_energy', {'cost_mtp':True, 'energy_mtp':True, 'cost_startup_tokens':8, 'cost_high_probe_period':64, 'first_decode_immediate':True})]
+    if suite == 'mtp_startup_energy':
+        return [('old_energy', {'cost_mtp':True, 'energy_mtp':True, 'cost_startup_tokens':0, 'cost_high_probe_period':16, 'first_decode_immediate':False}),
+                ('time', {'cost_mtp':True, 'energy_mtp':False, 'cost_startup_tokens':8, 'cost_high_probe_period':64, 'first_decode_immediate':True}),
+                ('combined_energy', {'cost_mtp':True, 'energy_mtp':True, 'cost_startup_tokens':8, 'cost_high_probe_period':64, 'first_decode_immediate':True})]
     if suite == 'cost_load':
         return [('pause4', {'cost_mtp':False, 'energy_mtp':False}),
                 ('time_no_pause', {'cost_mtp':True, 'energy_mtp':False, 'target_only_at':0}),
@@ -391,7 +440,7 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools'),required=True)
+    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')

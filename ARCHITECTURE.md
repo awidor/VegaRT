@@ -103,7 +103,20 @@ Separate estimates for the four depths use elapsed time divided by the
 number of committed outputs. Changes to group membership or competing work
 start a new comparison. Grammar jumps, capacity limits and the configured
 decoder-count pause retain their existing handling. Short probes keep the
-cost model responsive to changes in acceptance.
+cost model responsive to changes in acceptance. In the first eight output
+tokens, retain the established per-request policy while any member of a
+small decode group is still starting. Uniform completed startup windows
+seed the new estimates. When all requests retain high acceptance and the
+maximum depth has a measured advantage of at least 10% over direct
+decode, the usual 16-window probe interval extends to 64 and extra energy
+probes are skipped. Losing that advantage interrupts the protected hold.
+The first-decode counters distinguish time waiting after the initial
+prefill token from actual decode and finalization work. The separate
+optional first-decode scheduler can run a single decode turn immediately
+after standalone prefill when no prior decoder was active and a group of
+one to three text requests has just emitted its first token. It retains
+normal scheduling for waiting sequences, image work, grammar and cancelled
+requests. The existing L3-ready policy is unchanged.
 
 Optional energy feedback uses a background board-power sampler on hosts
 with exactly two compatible MI50 sensors. It runs only in eligible decode

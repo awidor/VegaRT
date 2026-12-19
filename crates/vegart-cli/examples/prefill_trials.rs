@@ -71,6 +71,9 @@ struct Profile {
     adaptive_mtp: Option<bool>,
     cost_mtp: Option<bool>,
     energy_mtp: Option<bool>,
+    cost_startup_tokens: Option<usize>,
+    first_decode_immediate: Option<bool>,
+    cost_high_probe_period: Option<usize>,
     batch_mode: Option<u8>,
     quads: Option<bool>,
     tiled_vision: Option<bool>,
@@ -221,6 +224,15 @@ impl Profile {
         }
         if let Some(enabled) = self.energy_mtp {
             cfg.speculative.nemo_mtp_energy_feedback = enabled;
+        }
+        if let Some(n) = self.cost_startup_tokens {
+            cfg.speculative.nemo_mtp_cost_startup_tokens = n;
+        }
+        if let Some(enabled) = self.first_decode_immediate {
+            cfg.scheduler.nemo_first_decode_immediate = enabled;
+        }
+        if let Some(n) = self.cost_high_probe_period {
+            cfg.speculative.nemo_mtp_high_acceptance_probe_period = n;
         }
         if let Some(enabled) = self.gpu_sampling {
             cfg.speculative.nemo_gpu_sampling = enabled;
@@ -408,6 +420,9 @@ mod tests {
             adaptive_mtp: None,
             cost_mtp: None,
             energy_mtp: None,
+            cost_startup_tokens: None,
+            first_decode_immediate: None,
+            cost_high_probe_period: None,
             batch_mode: None,
             quads: None,
             tiled_vision: None,
@@ -424,11 +439,17 @@ mod tests {
     #[test]
     fn cost_feedback_profiles_keep_the_load_cutoff() {
         let cfg = RuntimeConfig::from_toml_str("[model]\nnemo_path = 'nemo.pack'\n[speculative]\nnemo_adaptive_mtp = true\nnemo_target_only_at = 4\n").unwrap();
-        let profile = Profile { cost_mtp: Some(true), energy_mtp: Some(true), ..profile() };
-        let tuned = profile.apply(&cfg).unwrap();
+        let candidate = Profile { cost_mtp: Some(true), energy_mtp: Some(true), first_decode_immediate: Some(true), ..profile() };
+        let tuned = candidate.apply(&cfg).unwrap();
         assert!(tuned.speculative.nemo_mtp_cost_feedback && tuned.speculative.nemo_mtp_energy_feedback);
         assert_eq!(tuned.speculative.nemo_target_only_at, 4);
-        let fixed = Profile { mtp: Some(0), ..profile }.apply(&cfg).unwrap();
+        assert_eq!(tuned.speculative.nemo_mtp_cost_startup_tokens, 8);
+        assert_eq!(tuned.speculative.nemo_mtp_high_acceptance_probe_period, 64);
+        assert!(tuned.scheduler.nemo_first_decode_immediate);
+        let old = Profile { cost_startup_tokens: Some(0), cost_high_probe_period: Some(16), ..profile() }.apply(&cfg).unwrap();
+        assert_eq!(old.speculative.nemo_mtp_cost_startup_tokens, 0);
+        assert_eq!(old.speculative.nemo_mtp_high_acceptance_probe_period, 16);
+        let fixed = Profile { mtp: Some(0), ..candidate }.apply(&cfg).unwrap();
         assert!(!fixed.speculative.nemo_mtp_cost_feedback && !fixed.speculative.nemo_mtp_energy_feedback);
     }
 

@@ -551,6 +551,217 @@ large changes in depth during the first output events. Validate this
 against the same predictable, mixed and two-turn tool cases before
 choosing a new default.
 
+### Startup measurements and high-acceptance probe protection
+
+Reference `0106955` with its approved L3-ready yield for text work, two
+MI50s at 180 W each, fixed high DPM, eight slots and a private 64 GiB L3.
+The prior cost policy is compared on the same binary at zero startup
+protection and a 16-window probe period. The new startup arm uses the
+legacy per-request selection while any member of a decode group below
+four decoders is within its first eight output tokens. Completed uniform
+startup windows seed the real commit-inclusive timing estimates. The
+protected arm extends the regular 16-window exploration interval to 64
+only when all decoders have EMA acceptance of at least 0.85, the maximum
+depth has at least two measured windows and it is at least 10% faster
+per confirmed token than direct decode. The combined arm uses both.
+At high confidence a single measured direct window from startup is
+sufficient, extended energy probes are skipped, and a shrinking legal
+depth at the request tail does not start a new exploration. Falling
+acceptance or an eroding cost advantage ends the protected hold.
+
+Each profile has fresh prefix caches, with workload order reversed on
+alternate runs. Cells give mean whole-workload wall ms / board J and
+the actual number of cost policy probe windows across two 384-token
+runs. This is separate from the legacy startup windows.
+
+| Predictable streams | Legacy | Old cost | Startup | Protected | Combined |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 stream | 2,783 / 630 | 2,851 / 646 / 32 | 2,874 / 647 / 28 | 2,809 / 630 / 12 | 2,806 / 637 / 4 |
+| 2 streams | 4,249 / 994 | 4,323 / 991 / 28 | 4,347 / 1,000 / 24 | 4,279 / 996 / 16 | 4,320 / 1,002 / 6 |
+| 3 streams | 5,547 / 1,434 | 5,585 / 1,439 / 28 | 5,625 / 1,488 / 24 | 5,554 / 1,417 / 16 | 5,552 / 1,443 / 6 |
+
+Combined includes six legacy startup windows in each two-run mean.
+It spent 87.5%, 78.6% and 78.6% fewer exploratory cost windows for
+widths one, two and three. The corresponding protected windows were
+190, 188 and 188. For short 96-token counting streams the old policy
+made 12, 14 and 14 cost probes, while combined made zero and used six
+legacy startup windows. For the long single counting stream the
+combined duration dropped from 2,851 to 2,806 ms and CPU from 2,680 to
+2,610 ms. Board energy fell from 646 to 637 J. For widths two and three
+the small energy changes are near the measured spread. The predictable
+continuations are now much closer to the legacy depth distribution.
+
+For two long blended streams the combined arm took 6,168 / 1,392 J
+(ms / J) against the old cost policy's 6,425 / 1,436 and legacy
+7,436 / 1,665. Four additional paired triples of 384-token blended
+streams took 9,665 / 2,235 (legacy), 7,900 / 1,776 (old cost),
+7,958 / 1,794 (startup), 7,893 / 1,775 (protected), and
+7,981 / 1,797 (combined). All 110 output digests in this first measurement
+phase matched. Thus the savings on sustained blended text were retained
+while the high-acceptance exploration effort was substantially reduced.
+
+The initial output gap could not be explained by changing the MTP
+warmup alone. The extra first-decode counters separate the delay from
+the first emitted token to the start of proposal preparation and the
+actual work to publish the next confirmed token. In the first four
+triple-blend pairs mean engine wait/work was 39.8/18.8 ms (legacy),
+51.6/18.4 ms (old cost) and 56.8/18.5 ms (combined). Maximum external
+first gaps were 127, 130 and 137 ms. Later maximum inter-event gaps
+were near 60–63 ms. Individual cases with only one coalesced prefill
+sweep showed first gaps about 43–54 ms. Cases with two or three
+sweeps and an earlier-completed prompt showed its first gap around
+125–230 ms. The execution portion of that first decode was consistently
+about 19 ms. The gap is primarily scheduling wait while additional
+prompts prefill, so the first phase ended at its planned checkpoint
+without spending the authorized tool comparison. Production was
+restored while a separate early-decode scheduling variant was built.
+
+#### A single immediate first decode after standalone text prefill
+
+The separate scheduler candidate `scheduler.nemo_first_decode_immediate`
+allows one decode turn after a standalone prefill when there were no
+active decoders at the start of the scheduler tick and a fresh group of
+one to three text decoders now has its first output token. It checks for
+waiting sequences, image work, active images, grammar and cancellation.
+The next actor tick continues with normal admission and prefill. The
+separate option defaults to false and works with either MTP policy. The
+existing L3-ready yield and decoder-count pause retain their own rules.
+
+The controlled stagger fixture starts one slightly longer text prompt and
+submits two short neighbours while it is prefilling. Up to 96 output tokens
+per stream, fixed seeds, four trials per arm with reversed order. All 20
+output digests matched. Each immediate arm performed exactly one early decode
+per trial. Cells give mean times in ms. The first gap is for the deliberately
+earlier arrival, and later TTFT is the mean of the other two requests from
+their respective submission times.
+
+| Arm | Early first gap | Later TTFT | Group wall ms | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Legacy | 187.1 | 384.4 | 2,758 | 2,642 | 643 |
+| Legacy + immediate | 12.4 | 395.7 | 2,681 | 2,612 | 623 |
+| Old cost | 191.7 | 385.6 | 2,429 | 2,488 | 548 |
+| Refined cost | 193.0 | 384.2 | 2,374 | 2,420 | 545 |
+| Refined cost + immediate | 12.4 | 395.3 | 2,386 | 2,438 | 543 |
+
+The four early first gaps under standalone legacy scheduling were
+188.7/184.1/188.4/187.2 ms. With only the immediate scheduler option they
+became 12.4/12.5/12.3/12.3 ms. Under refined cost feedback the four gaps
+were 187.1/204.2/192.4/188.1 ms, then 12.3/12.6/12.3/12.3 ms using the
+immediate scheduler. The later requests waited approximately 11 ms
+longer for first content. The earliest request's TTFT was 242.3 / 239.4
+ms without / with the legacy immediate option, and 240.1 / 239.1 ms
+for the refined pair. The group CPU and energy remained
+near the refined policy baseline. Separating the early decode from the
+next admission/prefill addresses the scheduling part of the gap even
+with the original MTP policy. It uses no new cache reservation.
+
+#### Long-group and tool controls after the scheduler change
+
+Two fresh-cache repeats of the five arms on three long blended streams
+also matched by digest. Mean first gaps include all three streams, so the
+ordinary simultaneous-arrival timing is more variable than the controlled
+stagger fixture. Board energy and throughput include all 1,152 generated
+tokens per run.
+
+| Arm | Mean first gap / maximum ms | Later max gap ms | Wall ms / Board J |
+| --- | ---: | ---: | ---: |
+| Legacy | 69.1 / 126.4 | 59.3 | 9,712 / 2,242 |
+| Legacy + immediate | 38.4 / 49.3 | 58.9 | 9,678 / 2,234 |
+| Old cost | 63.1 / 194.3 | 59.3 | 7,852 / 1,791 |
+| Refined cost | 47.9 / 53.5 | 60.0 | 7,937 / 1,779 |
+| Refined cost + immediate | 40.3 / 51.9 | 59.5 | 7,940 / 1,778 |
+
+Across the combined pair the additional early decode reduced measured
+server waiting after the initial token from 29.5 to 21.8 ms on average;
+actual work was 18.4/17.8 ms. Throughput and energy were effectively
+unchanged. The large throughput/energy gain of the MTP cost controller
+against legacy was retained. The separate immediate control addresses the
+remaining scheduling pause, with no general speedup claim for the decode
+kernel itself.
+
+The high-acceptance control after adding the scheduler option compares
+legacy, the old cost policy, the refined cost policy, and the refined
+policy with immediate decode. Means of two repeats per arm, elapsed ms /
+board J / cost-probe windows (where applicable).
+
+| Predictable streams | Legacy | Old cost | Refined cost | Refined + immediate |
+| --- | ---: | ---: | ---: | ---: |
+| 2 × 384 tokens | 4,294 / 983 | 4,345 / 1,014 / 28 | 4,310 / 985 / 6 | 4,314 / 991 / 6 |
+| 3 × 384 tokens | 5,582 / 1,446 | 5,611 / 1,464 / 28 | 5,584 / 1,437 / 6 | 5,591 / 1,451 / 9 |
+
+All 16 outputs matched. The first-decode option can create a small
+initial group and then a new membership, which accounts for some extra
+probes on three streams. Even then the number fell from 28 to 9.
+For three streams the mean first gap decreased from 74.0 ms in the old
+cost arm to 38.1 ms in the combined arm (maximum 228.2 to 46.5 ms).
+The corresponding board energy was close to legacy and lower than the
+old cost arm in the two-run mean.
+
+One controlled six-arm tool comparison at fixed high DPM used the same
+two turns, thinking high, temperature 1, top-p 0.95 and top-k 20. The
+first turn produced 84 output tokens for 17,657 input tokens, and the
+second 290 after reusing 17,656 of 19,018 tokens. The six digests matched
+content, reasoning, tool names and argument bytes, finish reasons and
+usage. The first-gap columns are visible stream event gaps in ms.
+
+| Arm | Decode tok/s, turns 1 / 2 | First gap ms, turns 1 / 2 | Accepted/drafted, turns 1 / 2 | Whole task ms / J |
+| --- | ---: | ---: | --- | ---: |
+| Legacy | 90.12 / 88.95 | 29.4 / 30.0 | 40/61, 121/178 | 29,933 / 9,005 |
+| Legacy + immediate | 90.56 / 88.68 | 29.6 / 30.2 | 40/61, 121/178 | 29,974 / 9,145 |
+| Old cost | 84.34 / 89.42 | 13.1 / 13.7 | 34/61, 114/155 | 30,010 / 9,142 |
+| Refined cost | 86.17 / 83.69 | 29.8 / 29.9 | 35/59, 86/128 | 30,210 / 9,106 |
+| Refined cost + immediate | 86.28 / 83.47 | 29.3 / 30.0 | 35/59, 86/128 | 30,218 / 9,036 |
+| Refined energy + immediate | 84.45 / 96.63 | 29.6 / 30.0 | 34/61, 149/202 | 29,785 / 9,002 |
+
+This solitary dialogue has no later competing prefill. The immediate
+scheduler does not materially change its initial pause compared with
+the established legacy startup. The old cost path happened to emit the
+second event sooner, while its first-turn throughput was lower. The
+refined time rule does not establish a general tool-decode improvement;
+its second-turn rate is lower in this single comparison. The energy arm
+had 44 protected windows during the second turn and higher acceptance,
+but one dialog is insufficient for concluding a reproducible speed gain.
+
+#### Mixed arrival control
+
+In two paired repeats of a six-request workload with short intermediate
+questions, mean server wait/work after the first token was 30.0/20.9 ms
+with legacy, 13.7/19.6 ms with immediate decode, 38.9/20.7 ms with the
+refined cost controller, and 12.8/19.9 ms with both changes. Maximum first
+interval fell from 204.3 to 46.3 ms (legacy) and 189.1 to 44.3 ms (cost).
+Mean total wall/CPU/board energy was 7,862/5,070 ms/1,801 J, 7,842/5,070
+ms/1,774 J, 7,474/4,905 ms/1,751 J, and 7,451/4,855 ms/1,731 J,
+respectively. This reinforces the scheduling cause under mixed arrivals.
+
+| Workload | Legacy | Legacy + immediate | Refined cost | Refined + immediate |
+| --- | ---: | ---: | ---: | ---: |
+| Six-stream transition | 8,268 / 1,890 | 8,269 / 1,926 | 8,278 / 1,912 | 8,264 / 1,898 |
+| Concurrent vision + text decode | 8,592 / 1,949 | 8,643 / 1,988 | 7,524 / 1,737 | 7,561 / 1,736 |
+| Dense four-stream decode | 3,314 / 572 | 3,329 / 557 | 3,638 / 576 | 3,290 / 562 |
+
+Cells show mean whole-task wall ms / board J, two repeats. All 32 mixed,
+transition, vision and dense outputs matched. The four-stream dense fixture
+had zero drafted tokens in every arm. Vision and transition timings vary
+with arrivals, and do not establish an independent throughput improvement
+from the early decode. The complete reference comparison matched 66
+candidate cases (three arms × 22) against 22 reference cases, including
+cache, structured outputs, batch and vision. All three arms passed the
+five live parity paths, native decision tests and temperature-positive
+sampling gate. Both HIP and non-HIP Clippy, 272 Rust tests, 43 Python
+checks and the GPU parity test passed; all 876 audited kernels used zero
+spill bytes. The separately repeated energy-feedback suite was omitted
+at the maintenance deadline. The energy policy has one tool comparison
+and the parity gate, while measured board energy of the time-policy and
+scheduler arms is available throughout the paired controls above.
+
+The early decode is independently configurable and the strongest candidate
+for a deployment that prioritizes consistent streamed response. The
+startup and sustained-high-acceptance changes reduce exploration when
+measured cost already supports the maximum depth; retain them when using
+the cost controller. Its general tool workload performance and the
+incremental energy-feedback policy still warrant a separate deployment
+comparison before using either as a general default.
+
 ## Verification across two stages
 
 Mode 1 combines verification. Mode 2 overlaps two groups on separate

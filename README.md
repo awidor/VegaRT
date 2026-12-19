@@ -333,8 +333,8 @@ using the trial binary described above.
 
 ### Optional native Nano optimizations
 
-The controls below default to off (or zero). Enable the required controls
-in the corresponding TOML sections. The GPU path remains limited to native
+The feature switches below default to off (or zero). The MTP startup
+and high-acceptance parameters apply only with cost feedback enabled. The GPU path remains limited to native
 Nano. The model pack, context geometry and public sampling defaults are
 unchanged.
 
@@ -343,6 +343,9 @@ unchanged.
 | `speculative` | `nemo_adaptive_mtp` | Legacy per-request verification-time and acceptance feedback by decode group size. Select zero to three drafts and periodically probe for recovery. |
 | `speculative` | `nemo_mtp_cost_feedback` | Experimental native adaptive MTP policy that measures complete group cost per actual committed token by draft depth, including rollback and publication. Requires `nemo_adaptive_mtp`. |
 | `speculative` | `nemo_mtp_energy_feedback` | Also use pooled, sampled dual-MI50 board energy to choose lower-energy depths within 5% of the fastest observed cost. Requires cost feedback. |
+| `speculative` | `nemo_mtp_cost_startup_tokens` | Default 8. Keep the legacy startup policy while any member of a pure decode group below four decoders is within its initial output tokens. Learn from the completed startup windows. Zero restores immediate cost probes. |
+| `speculative` | `nemo_mtp_high_acceptance_probe_period` | Default 64 windows. Extend the normal 16-window probe interval only when all decoders have high acceptance and measured maximum-depth cost is at least 10% below direct decode. |
+| `scheduler` | `nemo_first_decode_immediate` | Optional single decode turn for a fresh one-to-three-decoder text group just after standalone prefill. Waiting requests, image work, grammar and cancellation keep the normal scheduling path. Off by default. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
 | `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight rows per block with 16 lanes per row. Each result scatters to the original rank. |
@@ -724,7 +727,13 @@ Both policies use actual committed output tokens. The cost telemetry
 in `spec.nano_mtp_costs.by_width` records wall time, commit and rollback
 costs, actual draft depth and pooled energy samples. It is also available
 in the legacy path with Nano timings enabled. `--only-arm` selects
-individual alternatives.
+individual alternatives. `--suite mtp_startup` independently varies the
+legacy startup reuse and high-acceptance probe interval, including the
+previous cost policy with 0 startup tokens and a 16-window period.
+`--suite mtp_first_decode --cases stagger-3` independently compares the
+first-decode scheduling option on the legacy and refined cost paths.
+The cost status also separates the wait after the first token from the
+work until the next confirmed token.
 
 ```bash
 python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \

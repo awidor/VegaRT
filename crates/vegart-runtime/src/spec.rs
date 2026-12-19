@@ -504,6 +504,7 @@ pub struct SpecController {
 impl SpecController {
     pub fn new(cfg: SpeculativeConfig) -> Self {
         let solo_window_len = cfg.solo_draft_tokens;
+        let high_probe_period = cfg.nemo_mtp_high_acceptance_probe_period;
         Self {
             cfg,
             enable_grammar_jump_forward: true,
@@ -513,7 +514,7 @@ impl SpecController {
             stats: SpecStats::default(),
             last_step_start: None,
             nano_cost_metrics: false,
-            nano_cost_policy: NanoCostPolicy::default(),
+            nano_cost_policy: NanoCostPolicy::with_high_probe_period(high_probe_period),
             nano_energy: None,
             image_work: None,
         }
@@ -553,6 +554,10 @@ impl SpecController {
 
     fn no_image_work(&self) -> bool {
         self.image_work.as_ref().is_none_or(|work| work.load(Ordering::Acquire) == 0)
+    }
+
+    pub(crate) fn note_immediate_first_decode(&mut self) {
+        self.stats.nano_mtp_costs.immediate_first_decodes += 1;
     }
 
     pub(crate) fn pause_nano_cost_energy(&mut self) {
@@ -2130,7 +2135,7 @@ impl SpecController {
 
         let cost_window = (self.nano_cost_metrics && backend.supports_nano_decode_policy()
             && !runnable_indices.is_empty()).then(|| CostWindow {
-                started: Instant::now(), width: runnable_indices.len(), choice: None,
+                started: Instant::now(), width: runnable_indices.len(), choice: None, learn_startup: false,
                 energy_start: None, vision_epoch: None,
             });
         Ok(PreparedDecodeBatch {
@@ -2174,6 +2179,8 @@ impl SpecController {
             .enumerate()
         {
             let seq = &mut active[idx];
+            let first_token = (cost_window.is_some() && seq.generated_tokens.len() == 1)
+                .then_some(seq.first_token_at).flatten();
             let res: Result<(Option<f64>, Option<f64>, bool)> = (|| {
                 let sampled = if let Some(gpu_rows) = out.gpu_sampled.as_ref() {
                     if prepared.inputs[g_i].gpu_sample_rows.as_ref().is_some_and(|r| r[0].nano_draw.is_some()) {
@@ -2196,6 +2203,11 @@ impl SpecController {
                 let finalize_start = cost_window.as_ref().map(|_| Instant::now());
                 let (ev, finish_reason) = stage_one_token(seq, sampled, false)?;
                 let lat = emit_staged_token(seq, ev);
+                if let Some(window) = cost_window.as_ref()
+                    && let (Some(first), Some(emitted)) = (first_token, seq.last_token_at)
+                {
+                    self.stats.nano_mtp_costs.record_first_decode(window.width, first, window.started, emitted);
+                }
                 let stopped = if let Some(fr) = finish_reason {
                     seq.emit_finished(fr);
                     true
@@ -2226,7 +2238,7 @@ impl SpecController {
                 width: window.width, depth: Some(0), committed: outcome.committed_tokens,
                 drafted: 0, accepted: 0, wall_us: window.started.elapsed().as_micros() as u64,
                 commit_us, rollback_us: 0,
-            }, None, None);
+            }, None, None, false);
         }
         Ok(outcome)
     }
@@ -2339,9 +2351,11 @@ impl SpecController {
                 seq.grammar.is_none() && seq.remaining_generation_budget() > cap
                     && !(self.cfg.adaptive_spec_backoff && seq.spec_backed_off)
             });
+        let startup = eligible && width < 4 && self.cfg.nemo_mtp_cost_startup_tokens > 0
+            && runnable_indices.iter().any(|&i| active[i].generated_tokens.len() <= self.cfg.nemo_mtp_cost_startup_tokens);
         let other_work = !self.no_image_work() || active.iter().any(|seq| seq.phase == SequencePhase::Prefilling);
         let vision_epoch = if eligible && self.nano_energy.is_some() { backend.nano_vision_epoch() } else { None };
-        let energy_possible = eligible && self.nano_energy.is_some() && vision_epoch.is_some() && !other_work;
+        let energy_possible = eligible && !startup && self.nano_energy.is_some() && vision_epoch.is_some() && !other_work;
         if let Some(meter) = &self.nano_energy {
             meter.set_active(energy_possible);
         }
@@ -2351,15 +2365,20 @@ impl SpecController {
         }
         let choice = if eligible {
             let group_ids: Vec<_> = runnable_indices.iter().map(|&i| active[i].seq_id).collect();
-            let high_acceptance = runnable_indices.iter().all(|&i| active[i].spec_acceptance_ema >= 0.85);
-            let remaining = runnable_indices.iter().map(|&i| active[i].remaining_generation_budget()).min().unwrap_or(0);
-            Some(self.nano_cost_policy.choose(&group_ids, cap, high_acceptance, other_work, energy_start.is_some(), remaining))
+            if startup {
+                self.nano_cost_policy.warm_start(&group_ids, cap, other_work);
+                None
+            } else {
+                let high_acceptance = runnable_indices.iter().all(|&i| active[i].spec_acceptance_ema >= 0.85);
+                let remaining = runnable_indices.iter().map(|&i| active[i].remaining_generation_budget()).min().unwrap_or(0);
+                Some(self.nano_cost_policy.choose(&group_ids, cap, high_acceptance, other_work, energy_start.is_some(), remaining))
+            }
         } else {
             self.reset_nano_cost();
             None
         };
         let cost_window = measure_cost.then(|| CostWindow {
-            started: Instant::now(), width, choice,
+            started: Instant::now(), width, choice, learn_startup: startup,
             energy_start,
             vision_epoch,
         });
@@ -2717,6 +2736,8 @@ impl SpecController {
 
         for (g_i, &idx) in prepared.runnable_indices.iter().enumerate() {
             let seq = &mut active[idx];
+            let first_token = (cost_window.is_some() && seq.generated_tokens.len() == 1)
+                .then_some(seq.first_token_at).flatten();
             let drafts = &prepared.drafted_per_seq[g_i];
             let used_ff = prepared.is_grammar_ff[g_i];
             let mask0_pre = prepared.precomputed_mask0[g_i].take();
@@ -2869,8 +2890,13 @@ impl SpecController {
 
                 // Rollback succeeded -> NOW publish staged Token and optional Finished events!
                 let mut latencies = Vec::with_capacity(staged_events.len());
-                for ev in staged_events {
+                for (i, ev) in staged_events.into_iter().enumerate() {
                     latencies.push(emit_staged_token(seq, ev));
+                    if i == 0 && let Some(window) = cost_window.as_ref()
+                        && let (Some(first), Some(emitted)) = (first_token, seq.last_token_at)
+                    {
+                        self.stats.nano_mtp_costs.record_first_decode(window.width, first, window.started, emitted);
+                    }
                 }
                 let had_finish = if let Some(fr) = terminal_finish {
                     seq.emit_finished(fr);
@@ -2963,6 +2989,11 @@ impl SpecController {
                         self.nano_energy.as_ref().and_then(BoardEnergyMeter::point).and_then(|end| start.delta(end))
                     })
                 } else { None };
+                if window.learn_startup && !outcome.deferred_due_to_oom
+                    && let Some(depth) = depth
+                {
+                    self.nano_cost_policy.observe_startup(depth, observation.committed, wall_us);
+                }
                 let block = window.choice.and_then(|choice| {
                     if depth == Some(choice.depth) && !outcome.deferred_due_to_oom {
                         self.nano_cost_policy.observe(choice, observation.committed, wall_us, energy)
@@ -2971,7 +3002,7 @@ impl SpecController {
                         None
                     }
                 });
-                self.stats.nano_mtp_costs.record(observation, window.choice, block);
+                self.stats.nano_mtp_costs.record(observation, window.choice, block, window.learn_startup);
             } else {
                 self.nano_cost_policy.reject();
             }

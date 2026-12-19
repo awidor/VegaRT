@@ -26,6 +26,6 @@ pub use scheduler::LpmScheduler;
 pub use sequence::{
     FinishReason, GeneratedTokenEvent, InferenceRequest, Sequence, SequenceEvent, SequencePhase,
 };
-pub use nano_mtp::{NanoMtpCostStats, NanoMtpDepthCosts, NanoMtpWidthCosts};
+pub use nano_mtp::{FirstDecodeCosts, NanoMtpCostStats, NanoMtpDepthCosts, NanoMtpWidthCosts};
 pub use spec::{ExecMode, SpecController, SpecStats};
 pub use vision_ctrl::ElasticVisionController;
