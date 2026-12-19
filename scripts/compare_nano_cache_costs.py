@@ -113,6 +113,7 @@ def delta(before, after):
             if isinstance(value, int) and not isinstance(value, bool) and isinstance(initial, int):
                 result[f"{section}.{key}"] = value - initial
     result["redundant_reads"] = after["cache"]["async_l3_redundant_reads"] - before["cache"]["async_l3_redundant_reads"]
+    result["l3_ready_prefill_yields"] = after["cache"].get("async_l3_ready_prefill_yields", 0) - before["cache"].get("async_l3_ready_prefill_yields", 0)
     result["restored_tokens"] = after["cache"]["restored_tokens_total"] - before["cache"]["restored_tokens_total"]
     result["l2_ram"] = after["cache"]["l2_ram"]
     result["l1_pool"] = after["cache"]["l1_pool"]
@@ -253,11 +254,11 @@ def release_private_file_pages():
     return count
 
 
-def trial(start, advance, spill, cards, profile, length, gain, slots, tier, shared, load, pressure, cold_files, restore_first):
+def trial(start, advance, spill, cards, profile, length, gain, slots, tier, shared, load, pressure, cold_files, restore_first, suffix_tokens):
     base = prefixes(length, 1 if shared else slots)
     # Identical requests across arms, with distinct first tokens per slot to
     # prevent accidental cross-slot cache sharing.
-    targets = [base[i % len(base)] + [4000 + i] * 8 for i in range(slots)]
+    targets = [base[i % len(base)] + [4000 + i] * suffix_tokens for i in range(slots)]
     cold_url = start(profile)
     if status(cold_url)["cache"]["l3_nvme"]["entries"]:
         raise AssertionError("expected a fresh private L3")
@@ -291,7 +292,7 @@ def trial(start, advance, spill, cards, profile, length, gain, slots, tier, shar
         if not spill():
             raise AssertionError("no L1 blocks spilled")
     hit = phase(url, targets, cards, load, restore_first)
-    followup = phase(url, [base[i % len(base)] + [5000 + i] * 8 for i in range(slots)], cards)
+    followup = phase(url, [base[i % len(base)] + [5000 + i] * suffix_tokens for i in range(slots)], cards)
     advance()
     if [r["digest"] for r in cold["replies"]] != [r["digest"] for r in hit["replies"]]:
         raise AssertionError("cache changed generated token or top-five logprobs")
@@ -410,14 +411,16 @@ def run(args):
                             dict(penultimate_boundary_min_tokens=1024, penultimate_boundary_persist_on_reuse=True),
                             dict(interior_boundaries=True),
                         ] if args.boundary_compare else [{}]
-                        options = [(tier, n, recheck, short, boundary) for tier in args.tiers
+                        options = [(tier, n, recheck, short, boundary, ready_yield) for tier in args.tiers
                                    for n in (args.thresholds if tier == "l3" else [64])
-                                   for recheck in ([False, True] if args.recheck and tier == "l3" else [False])
+                                   for recheck in ([False, True] if args.recheck and tier == "l3"
+                                                   else [args.profile.get("async_l3_recheck_gain", False)])
                                    for short in ([0, 8000] if args.admission_compare else [None])
-                                   for boundary in boundaries]
+                                   for boundary in boundaries
+                                   for ready_yield in ([False, True] if args.yield_l3_compare else [None])]
                         if round_idx % 2:
                             options.reverse()
-                        for tier, threshold, recheck, short, boundary in options:
+                        for tier, threshold, recheck, short, boundary, ready_yield in options:
                             if tier != "l3" and gain != length:
                                 continue
                             profile = dict(args.profile, park=tier == "parked",
@@ -426,6 +429,8 @@ def run(args):
                             if short is not None:
                                 profile.update(short_us_per_mib=short, short_max_tokens=63)
                             profile.update(boundary)
+                            if ready_yield is not None:
+                                profile.update(yield_l3_ready=ready_yield)
                             if args.shared_state:
                                 if slots != 1 or gain != length:
                                     continue
@@ -449,11 +454,20 @@ def run(args):
                                     raise AssertionError("dialogue replies changed across profiles")
                             else:
                                 result = trial(start, advance, spill, cards, profile,
-                                               length, gain, slots, tier, args.shared, args.load, args.pressure, args.cold_files, args.restore_first)
+                                               length, gain, slots, tier, args.shared, args.load, args.pressure, args.cold_files, args.restore_first, args.suffix_tokens)
+                                if args.yield_l3_compare:
+                                    key = (length, gain, slots, tier, args.suffix_tokens)
+                                    signatures = [
+                                        (tuple(reply["digest"] for reply in result[phase]["replies"]),
+                                         tuple(reply["digest"] for reply in result[phase]["background"]))
+                                        for phase in ("cold", "hit", "followup")
+                                    ]
+                                    if references.setdefault(key, signatures) != signatures:
+                                        raise AssertionError("ready-L3 yield changed foreground or background output")
                             print(json.dumps(dict(round=round_idx, length=length, gain=gain,
                                                   slots=slots, tier=tier, threshold=threshold,
                                                   shared=args.shared, recheck=recheck, load=args.load, pressure=args.pressure,
-                                                  dialogue_turn=args.dialogue_turn, same_chat=args.same_chat, shared_state=args.shared_state, cold_files=args.cold_files, restore_first=args.restore_first, profile=profile, **result)), flush=True)
+                                                  dialogue_turn=args.dialogue_turn, same_chat=args.same_chat, shared_state=args.shared_state, cold_files=args.cold_files, restore_first=args.restore_first, suffix_tokens=args.suffix_tokens, profile=profile, **result)), flush=True)
 
 
 if __name__ == "__main__":
@@ -471,6 +485,8 @@ if __name__ == "__main__":
     parser.add_argument("--thresholds", nargs="+", type=int, default=[64, 256, 1048576])
     parser.add_argument("--shared", action="store_true", help="Use shared-prefix concurrent siblings")
     parser.add_argument("--recheck", action="store_true", help="Compare the ready-read RAM recheck")
+    parser.add_argument("--yield-l3-compare", action="store_true", help="Compare yielding to verified short L3 restores")
+    parser.add_argument("--suffix-tokens", type=int, default=8, help="New raw tokens after the disk prefix")
     parser.add_argument("--restore-first", action="store_true", help="Submit the foreground before the background workload")
     parser.add_argument("--load", choices=("none", "text", "vision", "both"), default="none")
     parser.add_argument("--pressure", type=int, default=0, help="Distinct synthetic fillers before the target replay")
@@ -482,8 +498,8 @@ if __name__ == "__main__":
     parser.add_argument("--dialogue-turn", type=int, choices=(2, 3), help="Replay a changed interior dialogue turn")
     parser.add_argument("--coordinate", action="store_true", help="Synchronize profile start/stop with a separate controller")
     args = parser.parse_args()
-    if args.rounds < 1 or args.pressure < 0:
-        parser.error("rounds must be positive and pressure nonnegative")
+    if args.rounds < 1 or args.pressure < 0 or args.suffix_tokens < 1:
+        parser.error("rounds and suffix length must be positive and pressure nonnegative")
     if any(n < 1 for n in args.lengths) or any(n < 64 for n in args.gains + args.thresholds):
         parser.error("lengths must be positive; gains and thresholds must be at least one KV block")
     if any(not 1 <= n <= 8 for n in args.slots):

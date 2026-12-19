@@ -19,7 +19,7 @@ pub use hicache::{
 pub use l2_ram::{L2RamConfig, L2RamPool};
 pub use l3_nvme::{
     L3BlockHash, L3Bytes, L3EntryData, L3Key, L3KvBlockData, L3KvBlockInput, L3NvmeStore,
-    L3PartialEntryData, L3ReadCompletion, L3ReadTiming, L3RestoredBlock, L3Stats, L3WriteEntry, RecencyStats, ShadowStats,
+    L3PartialEntryData, L3ReadCompletion, L3ReadReadySignal, L3ReadTiming, L3RestoredBlock, L3Stats, L3WriteEntry, RecencyStats, ShadowStats,
 };
 pub use paged_kv_pool::{CowForkOutcome, PagedKvPool, PoolStats};
 pub use parked_slots::{ParkKind, ParkedSlot, ParkedSlotTable};

@@ -1373,6 +1373,160 @@ prompts with small uncached suffixes and image-prefill interruption
 are outside this timing claim. A waiting text request must have at
 most 64 input tokens before cache lookup to trigger a yield.
 
+### Ready L3 restores at a Nano device-batch boundary
+
+The serving reference was `91bfc3b`. The candidate used
+`2533e7d` with MTP cost and energy feedback disabled, plus the
+optional `scheduler.nemo_yield_l3_ready` control. All comparisons
+used two 32-GiB MI50s at 180 W each, eight slots, the 1,048,576-token
+shared context, 64 GiB private L3, the same Q8 and vision paths,
+2,048/128-token prefill budgets, 128-token short-yield limit,
+adaptive MTP with its four-decoder pause, and 64-row buffered
+stage links. Demand clocks retained their 30-second hold across
+consecutive profiles. Both arms used the same ready-read RAM
+recheck.
+
+The prior cost study found that a complete L3 read can sit in the
+actor's completion queue while a long GPU prefill finishes. The
+new optional per-ticket signal is published after a verified
+result reaches that queue. At the existing device-batch callback,
+an eligible solo long text prefill checks short pending text
+restores and cancellation flags. It uses the existing partial
+prefill and normal actor admission paths. The actual early
+returns appear in `cache.async_l3_ready_prefill_yields`.
+The option is disabled by default.
+
+**Primary workload.** The synthetic raw foreground request
+gained 236 tokens over RAM from a 448- or 2,048-token persisted
+prefix, with eight new tokens left. A 2,304-word text request
+arrived after the background L3 read was observed pending.
+Four paired rounds per prefix size, reversing arm order each
+round, with fresh private caches and verified foreground and
+background output digests.
+
+| L3 prefix | Foreground TTFT ms, off / on | Ready-to-poll ms | Background completion ms | Board J | CPU ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 448 | 2,599 / 311 | 2,537 / 249 | 3,112 / 3,183 | 971 / 978 | 1,280 / 1,465 |
+| 2,048 | 2,605 / 314 | 2,540 / 249 | 3,117 / 3,183 | 971 / 976 | 1,275 / 1,465 |
+
+Medians; the foreground ranges were 2,592–2,604 versus
+310–314 ms, and 2,600–2,607 versus 313–323 ms. All eight on
+cases yielded exactly once, all eight off cases zero times.
+The short response arrived about 88% earlier. The long
+request incurred roughly 66–71 ms (about 2%) additional wall
+time, and process CPU usage rose 14–15%. The board energy
+change was small. One extra prefill sweep was needed, with
+identical prefill token totals and identical logical cache
+transfers and writes. The stage event times remained close.
+Peak RSS and VRAM were comparable.
+
+**Boundary and classification checks.** With 128 new tokens the
+two-pair TTFT median was 2,769/487 ms and background completion
+3,283/3,347 ms. Exactly one ready-L3 yield occurred in both on
+trials. With 129 new tokens both arms yielded zero times
+(TTFT 3,324/3,323 ms). The actual serving reference produced
+about 2,592–2,595 ms for the primary eight-token suffix,
+consistent with the comparison build's off arm.
+
+An additional four paired synthetic serial-decision trials
+primed a shared long state using two distinct questions, reopened
+the private L3 and asked a changed question. Both arms reused
+2,164 of 2,197 tokens. The one-token response time was
+2,653/371 ms (ranges 2,649–2,664/369–373 ms), ready-to-poll
+2,516/239 ms, background completion 3,171/3,234 ms,
+CPU 1,325/1,490 ms and board energy 987/990 J. All probabilities
+and background output digests matched, the prefill token total
+was 2,364 and the published L3 volume 75.72 MiB in both arms.
+
+**Controls.** When the long text request arrived first, its preceding
+actor work delayed submission of the L3 read in both arms. Once that
+read was pending, the new option interrupted the later prefill batch
+when eligible. For the 448/2,048-token prefixes TTFT changed
+3,076/3,085 to 2,863/2,869 ms, and the long request completed at
+3,106/3,116 versus 3,187/3,191 ms. The option only addresses
+results which have already been submitted to the reader.
+
+Eight idle cases had zero ready-L3 yields in either arm, with
+TTFT medians of roughly 62–67 ms. In four cases beside only a
+synthetic 1,280-pixel vision request, both arms likewise had zero
+ready-L3 yields; foreground TTFT was 68/62 ms and the image
+request finished in 6,251/6,248 ms. The GPU vision path and
+ordinary idle admission continue to use their existing scheduling.
+
+**Slot coverage.** For one through seven simultaneous foreground L3
+requests and one long text request, two paired rounds per width gave
+the following medians. All enabled arms yielded exactly once, including
+the eight-slot total case. The ordered foreground and background
+digests matched across arms.
+
+| Total requests | Foreground TTFT ms, off / on | Maximum foreground TTFT ms | Background completion ms | Board J |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 2,595 / 315 | 2,598 / 318 | 3,107 / 3,178 | 964 / 984 |
+| 3 | 2,619 / 327 | 2,623 / 331 | 3,146 / 3,213 | 954 / 972 |
+| 4 | 2,642 / 356 | 2,647 / 365 | 3,184 / 3,260 | 972 / 1,002 |
+| 5 | 2,666 / 377 | 2,675 / 386 | 3,233 / 3,291 | 973 / 995 |
+| 6 | 2,689 / 398 | 2,703 / 408 | 3,258 / 3,324 | 986 / 993 |
+| 7 | 2,710 / 420 | 2,723 / 432 | 3,295 / 3,366 | 968 / 993 |
+| 8 | 2,731 / 444 | 2,745 / 460 | 3,336 / 3,399 | 974 / 1,016 |
+
+At eight total requests, the short one-token batch output rate rose
+from 2.55 to 15.32 token/s, while the combined rate through
+cache idle changed from 2.48 to 2.44 token/s. CPU was 1,850/2,040
+ms; 2,387 prefill tokens and an additional prefill sweep were
+measured. Prefill device event times on stages 0/1 were
+2,667/2,410 ms versus 2,672/2,419 ms. Peak RSS was about
+54,358 MiB in both arms, GPU peaks 30,595/30,797 MiB.
+The additional board energy at high concurrency and the extra
+host work are part of the latency trade-off.
+
+**Mixed image and text workload.** The initial unguarded candidate
+also interrupted solo text prefill while a vision job was active.
+That increased the long-text completion time from about 4,265 to
+6,738 ms with one foreground restore, and from 4,768 to 7,467 ms
+with six. The latter increased process CPU from 8,745 to 13,450 ms.
+This interaction is unacceptable for shared scheduling. The final
+candidate disallows this new kind of yield while an image sequence
+is active or an image lease is pending or executing. The ordinary
+command-arrival yield path remains independent.
+
+The corrected build reproduced the two-pair text result: TTFT
+2,589/308 ms (range 2,584–2,594/306–311), ready-to-poll
+2,523/247 ms, long completion 3,103/3,168 ms, CPU
+1,280/1,450 ms, board energy 963/960 J. Both enabled trials
+yielded once and both disabled trials yielded zero times.
+
+
+In two paired rounds at each width with both text and vision active,
+all eight trials recorded zero new yields. With one foreground restore,
+short TTFT was 2,661/2,660 ms, text 4,286/4,282 ms, vision
+9,044/9,045 ms, CPU 7,970/7,945 ms and board energy 2,386/2,369 J.
+With six restores and two background requests, the corresponding values
+were 3,344/3,400, 4,823/4,777, 9,084/9,092, 8,825/8,780 ms
+and 2,399/2,420 J. Foreground and background digests were exact.
+The median changes are small compared with the unguarded regression.
+
+Reproduce the paired profile on exclusive devices with the same model
+and a private L3 directory. The profile explicitly enables the L3
+RAM-gain recheck. Both arms share the same executable and differ in
+`yield_l3_ready` only. Use `--load both` for the image control,
+`--slots 1 6` for two widths, and separate runs with
+`--suffix-tokens 128` and `--suffix-tokens 129` for threshold checks.
+
+```bash
+python3 scripts/compare_nano_cache_costs.py --binary "$TRIAL" \
+  --config "$CONFIG" --hardware "$HARDWARE_PROBE" --restore-first \
+  --profile '{"idle":2048,"decoding":128,"steps":2,"grid":1024,"timings":true,"async_l3_recheck_gain":true}' \
+  --load text --yield-l3-compare --rounds 4 --lengths 448 2048 \
+  --gains 236 --slots 1 --tiers l3 --thresholds 64
+```
+
+
+The scheduler-only correction passed workspace and HIP Clippy, 259
+workspace tests and eight trial-profile tests. The unchanged HIP
+kernel inventory comprised 876 audited kernels without spills. The
+five live parity paths had zero logprob difference and the eight
+concurrent seeded sampling responses matched exactly.
+
 ### Matched inference and cache comparison
 
 [Paired replay](scripts/compare_nano_pair.py) of the combined changes.

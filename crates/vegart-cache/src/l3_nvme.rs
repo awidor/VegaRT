@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -309,6 +309,21 @@ impl ReadIo {
     }
 }
 
+/// Read-only hint that a verified background result has reached the actor's
+/// completion queue. Admission still validates the data and live resources.
+#[derive(Debug, Default)]
+pub struct L3ReadReadySignal(AtomicBool);
+
+impl L3ReadReadySignal {
+    pub fn is_ready(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn mark_ready(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// One finished background L3 read (`L3NvmeStore::submit_read`), polled with `poll_reads`.
 #[derive(Debug)]
 pub struct L3ReadCompletion {
@@ -432,6 +447,7 @@ struct ReadJob {
     key: L3Key,
     source: ReadSource,
     skip: HashSet<L3BlockHash>,
+    ready_signal: Option<Arc<L3ReadReadySignal>>,
 }
 
 struct ReadOutcome {
@@ -449,6 +465,7 @@ struct WaitingRead {
     key: L3Key,
     expected: Option<L3ExpectedShape>,
     skip: HashSet<L3BlockHash>,
+    ready_signal: Option<Arc<L3ReadReadySignal>>,
 }
 
 /// Result of reading and verifying one manifest + its blocks (pure I/O, no store state).
@@ -645,6 +662,7 @@ impl L3NvmeStore {
                             build_partial_from_pending(&reader_root, entry, &job.skip, &mut io),
                         ),
                     };
+                    let verified = matches!(&result, DiskReadResult::Ok { .. });
                     if read_res_tx
                         .send(ReadOutcome {
                             ticket: job.ticket,
@@ -662,6 +680,11 @@ impl L3NvmeStore {
                         .is_err()
                     {
                         break;
+                    }
+                    // Publish only after the verified outcome is available to
+                    // the actor. A failed read follows the normal fallback path.
+                    if verified && let Some(signal) = job.ready_signal {
+                        signal.mark_ready();
                     }
                 }
             })
@@ -1376,6 +1399,16 @@ impl L3NvmeStore {
         expected: Option<L3ExpectedShape>,
         skip: HashSet<L3BlockHash>,
     ) -> Option<u64> {
+        self.submit_read_with_signal(key, expected, skip, None)
+    }
+
+    pub(crate) fn submit_read_with_signal(
+        &mut self,
+        key: L3Key,
+        expected: Option<L3ExpectedShape>,
+        skip: HashSet<L3BlockHash>,
+        ready_signal: Option<Arc<L3ReadReadySignal>>,
+    ) -> Option<u64> {
         self.poll_async_completions();
         if !self.pending_async.contains_key(&key) && !self.index.contains_key(&key) {
             self.stats.misses += 1;
@@ -1389,6 +1422,7 @@ impl L3NvmeStore {
             key,
             expected,
             skip,
+            ready_signal,
         });
         self.dispatch_waiting_reads();
         Some(ticket)
@@ -1428,6 +1462,7 @@ impl L3NvmeStore {
                         key: w.key,
                         source: ReadSource::Pending { entry },
                         skip: w.skip,
+                        ready_signal: w.ready_signal,
                     });
                 } else {
                     self.waiting_reads.push(w);
@@ -1441,6 +1476,7 @@ impl L3NvmeStore {
                         expected: w.expected,
                     },
                     skip: w.skip,
+                    ready_signal: w.ready_signal,
                 });
             } else {
                 // The write failed or the entry was evicted while waiting.
@@ -2764,8 +2800,18 @@ mod tests {
         store.put(k1, &e1).unwrap();
         let mut skip = HashSet::new();
         skip.insert(compute_kv_block_hash(&e1.kv_blocks[0]));
-        let t = store.submit_read(k1, None, skip).unwrap();
-        let done = wait_reads(&mut store, 1);
+        store.set_read_delay_for_tests(Duration::from_millis(50));
+        let signal = Arc::new(L3ReadReadySignal::default());
+        assert!(!signal.is_ready());
+        let t = store.submit_read_with_signal(k1, None, skip, Some(Arc::clone(&signal))).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !signal.is_ready() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        let done = store.poll_reads();
+        assert_eq!(done.len(), 1);
+        store.set_read_delay_for_tests(Duration::ZERO);
         assert_eq!(done[0].ticket, t);
         let p = done[0].data.as_ref().unwrap();
         assert!(!p.from_pending_ram);
@@ -2792,8 +2838,10 @@ mod tests {
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
         fs::write(&bpath, raw).unwrap();
-        store.submit_read(k1, None, HashSet::new()).unwrap();
+        let failed_signal = Arc::new(L3ReadReadySignal::default());
+        store.submit_read_with_signal(k1, None, HashSet::new(), Some(Arc::clone(&failed_signal))).unwrap();
         let done = wait_reads(&mut store, 1);
+        assert!(!failed_signal.is_ready());
         assert!(done[0].data.is_none());
         assert_eq!(store.stats().corrupt_quarantined, 1);
         assert!(!store.contains(&k1));

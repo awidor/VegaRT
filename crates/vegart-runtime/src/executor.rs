@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -268,6 +269,7 @@ impl<B: StageBackend> StageExecutor<B> {
         hicache.limit_short_admission(cfg.cache.l3_short_max_tokens);
         hicache.configure_boundary_reuse(cfg.cache.penultimate_boundary_persist_on_reuse);
         hicache.configure_l3_recheck(cfg.cache.async_l3_recheck_gain);
+        hicache.configure_l3_ready_yield(cfg.scheduler.nemo_yield_l3_ready);
         let max_slots = cfg.pipeline.max_active_slots.min(backend.max_slots());
         let scheduler = LpmScheduler::new(cfg.scheduler.clone(), max_slots)
             .with_slot_parking(cfg.cache.park_idle_slots)
@@ -1416,16 +1418,42 @@ impl<B: StageBackend> StageExecutor<B> {
             && self.scheduler.active_len() == 1 && self.scheduler.free_slot_count() > 0
             && matches!(plan.slices.as_slice(), [s] if s.tokens.len() > 256 && s.image_spans.is_empty());
         let commands = eligible.then(|| self.commands.upgrade()).flatten();
-        if commands.is_none() && labels.is_empty() {
+        let l3_hints = if eligible && cfg.nemo_yield_l3_ready
+            && self.hicache.l3_restores_inflight() > 0
+            && !self.scheduler.has_active_images()
+        {
+            self.scheduler.short_l3_ready_hints(&self.hicache, cfg.nemo_yield_tokens)
+        } else {
+            Vec::new()
+        };
+        if commands.is_none() && l3_hints.is_empty() && labels.is_empty() {
             return self.backend.execute_prefill_batch(&plan.slices);
         }
         let slice = &plan.slices[0];
-        let waiting = || commands.as_ref().is_some_and(|queue| {
-            queue.short_waiting(cfg.nemo_yield_tokens, cfg.nemo_yield_cached.then_some(&self.hicache))
-        });
+        let l3_triggered = Cell::new(false);
+        let waiting = || {
+            // An image command can acquire its lease while this prefill is
+            // running. Let the existing vision/text overlap finish normally.
+            if !l3_hints.is_empty()
+                && self.image_work.load(std::sync::atomic::Ordering::Acquire) == 0
+                && l3_hints.iter().any(|(seq, signal)| {
+                    signal.is_ready() && !seq.is_cancelled()
+                })
+            {
+                l3_triggered.set(true);
+                return true;
+            }
+            commands.as_ref().is_some_and(|queue| {
+                queue.short_waiting(cfg.nemo_yield_tokens, cfg.nemo_yield_cached.then_some(&self.hicache))
+            })
+        };
         let (done, outputs) = self.backend.execute_prefill_until(slice, &waiting, labels)?;
+        drop(l3_hints);
         if done != slice.tokens.len() {
             self.shorten_prefill(plan, done)?;
+            if l3_triggered.get() {
+                self.hicache.record_l3_ready_prefill_yield();
+            }
         }
         Ok(outputs)
     }

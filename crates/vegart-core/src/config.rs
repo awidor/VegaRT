@@ -194,6 +194,8 @@ pub struct SchedulerConfig {
     pub nemo_yield_tokens: usize,
     /// Also consider bounded text prompts with a short in-memory suffix.
     pub nemo_yield_cached: bool,
+    /// Yield to a verified short L3 suffix during exclusive text work.
+    pub nemo_yield_l3_ready: bool,
     /// Transfer only allowlisted logits on eligible single-token Nano requests.
     pub nemo_compact_labels: bool,
     /// Opt in to a penultimate checkpoint only for explicitly related label reads.
@@ -552,6 +554,7 @@ impl Default for SchedulerConfig {
             nemo_yield_prefill: false,
             nemo_yield_tokens: 64,
             nemo_yield_cached: false,
+            nemo_yield_l3_ready: false,
             nemo_compact_labels: false,
             hinted_boundary_min_tokens: None,
             min_mixed_prefill_tokens: 16,

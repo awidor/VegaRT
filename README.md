@@ -435,14 +435,24 @@ limit and the idle per-prompt completion limit. With
 remaining work for a bounded set of longer text prompts using in-memory
 checkpoints. The default checks only the input length.
 
+Set `scheduler.nemo_yield_l3_ready = true` to extend the existing
+solo text-prefill yield to a verified background L3 result with
+at most `nemo_yield_tokens` remaining input tokens. The option
+defaults to false. It uses the same free-slot, SRPF and device
+batch boundary conditions during text-only work; pending or active
+image work keeps the existing overlap path. Normal admission still validates the
+checkpoint and available capacity. `cache.async_l3_ready_prefill_yields`
+counts actual early returns triggered by uncollected L3 results.
+
+
 `scheduler.nemo_compact_labels = true` enables a compact transfer for
 single-prompt, one-token greedy logprob reads with 1–128 allowed IDs,
 no grammar, penalties or bias. Native decision reads still need the
 unmasked distribution. The default is dense. Track compact transfers
 in `backend.nemo_label_h2d_bytes` (IDs) and `nemo_label_d2h_bytes`
 (status and logits) separately from `nemo_logits_d2h_bytes` (dense).
-The trial profile accepts `yield_tokens`, `yield_cached` and
-`compact_labels` for these settings.
+The trial profile accepts `yield_tokens`, `yield_cached`,
+`yield_l3_ready` and `compact_labels` for these settings.
 
 Use the [resource driver](scripts/compare_nano_resources.py) on an
 isolated Linux host with two GPUs, board power sensors and a private

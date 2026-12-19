@@ -15,7 +15,7 @@ use crate::checkpoint_policy::{CheckpointKind, CheckpointPolicy};
 use crate::l2_ram::{L2RamConfig, L2RamPool, L2RamStats};
 use crate::l3_nvme::{
     L3BlockHash, L3Bytes, L3ExpectedShape, L3Key, L3KvBlockData, L3KvBlockInput, L3NvmeStore,
-    L3PartialEntryData, L3ReadTiming, L3Stats, L3WriteEntry, compute_kv_block_hash_parts,
+    L3PartialEntryData, L3ReadReadySignal, L3ReadTiming, L3Stats, L3WriteEntry, compute_kv_block_hash_parts,
 };
 use crate::paged_kv_pool::{CowForkOutcome, PagedKvPool, PoolStats};
 use crate::parked_slots::{ParkKind, ParkedSlotTable};
@@ -128,6 +128,7 @@ struct PendingL3Restore {
     result: Option<Option<L3PartialEntryData>>,
     read_timing: Option<L3ReadTiming>,
     ready_observed_at: Option<Instant>,
+    ready_signal: Option<Arc<L3ReadReadySignal>>,
 }
 
 /// BLAKE3 hashes of freshly copied KV blocks, spread over a few scoped threads (a 1.5 MiB block
@@ -382,6 +383,8 @@ pub struct HiCacheStats {
     pub async_l3_restores_cancelled: u64,
     #[serde(default)]
     pub async_l3_redundant_reads: u64,
+    #[serde(default)]
+    pub async_l3_ready_prefill_yields: u64,
     /// Background restores in flight right now.
     #[serde(default)]
     pub async_l3_restores_inflight: usize,
@@ -423,6 +426,7 @@ pub struct HiCache {
     /// Background L3 restores keyed by their L3 read ticket.
     l3_restores: HashMap<u64, PendingL3Restore>,
     l3_recheck_gain: bool,
+    l3_ready_yield: bool,
     persist_boundary_on_reuse: bool,
     /// `(radix_generation, free blocks)` of the last reserve top-up that could not reach the
     /// target: skipped until either changes, so a full pool is not rescanned every tick.
@@ -456,6 +460,7 @@ impl HiCache {
             l2_kv_hashes: HashMap::new(),
             l3_restores: HashMap::new(),
             l3_recheck_gain: false,
+            l3_ready_yield: false,
             persist_boundary_on_reuse: false,
             reserve_stalled_at: None,
             preempted: HashMap::new(),
@@ -490,6 +495,14 @@ impl HiCache {
 
     pub fn configure_boundary_reuse(&mut self, enabled: bool) {
         self.persist_boundary_on_reuse = enabled;
+    }
+
+    pub fn configure_l3_ready_yield(&mut self, enabled: bool) {
+        self.l3_ready_yield = enabled;
+    }
+
+    pub fn record_l3_ready_prefill_yield(&mut self) {
+        self.stats.async_l3_ready_prefill_yields += 1;
     }
 
     pub fn record_l3_request_queue(&mut self, elapsed: std::time::Duration, engine_queue_us: u64) {
@@ -2586,10 +2599,10 @@ impl HiCache {
         }
         let skip: HashSet<L3BlockHash> = holds.keys().copied().collect();
         let started = Instant::now();
-        let ticket = self
-            .l3
-            .as_mut()
-            .and_then(|l3| l3.submit_read(key, Some(expected), skip));
+        let ready_signal = self.l3_ready_yield.then(|| Arc::new(L3ReadReadySignal::default()));
+        let ticket = self.l3.as_mut().and_then(|l3| {
+            l3.submit_read_with_signal(key, Some(expected), skip, ready_signal.clone())
+        });
         let Some(ticket) = ticket else {
             self.release_restore_holds(holds);
             return None;
@@ -2605,10 +2618,25 @@ impl HiCache {
                 result: None,
                 read_timing: None,
                 ready_observed_at: None,
+                ready_signal,
             },
         );
         self.stats.async_l3_restores_started += 1;
         Some(L3RestoreTicket(ticket))
+    }
+
+    /// One uncollected read with a short suffix. The flag is only set by the
+    /// reader after successful verification and publication of its result.
+    /// A collected result cannot cause a repeated interrupt if admission stalls.
+    pub fn l3_short_ready_signal(
+        &self, ticket: L3RestoreTicket, prompt_len: usize, limit: usize,
+    ) -> Option<&L3ReadReadySignal> {
+        let restore = self.l3_restores.get(&ticket.0)?;
+        let remaining = prompt_len.checked_sub(restore.target_len)?;
+        if restore.result.is_some() || !(1..=limit).contains(&remaining) {
+            return None;
+        }
+        restore.ready_signal.as_deref()
     }
 
     pub fn l3_restore_started_at(&self, ticket: L3RestoreTicket) -> Option<Instant> {
@@ -3861,6 +3889,7 @@ mod tests {
         assert_eq!(m.l3_gain(), 128);
 
         // (d) Cancel mid-read: holds released, nothing leaks.
+        cache.configure_l3_ready_yield(true);
         let refs_before: Vec<u32> = radix_blocks
             .iter()
             .map(|&b| cache.l1_pool().ref_count(b).unwrap())
@@ -3871,11 +3900,14 @@ mod tests {
             .set_read_delay_for_tests(std::time::Duration::from_millis(100));
         let t = cache.begin_l3_restore(&backend, &m).expect("restore started");
         assert_eq!(cache.l3_restore_state(t), L3RestoreState::Pending);
+        assert!(cache.l3_short_ready_signal(t, atoms.len(), 64).is_some());
+        assert!(cache.l3_short_ready_signal(t, atoms.len(), 63).is_none());
         for (&b, &r) in radix_blocks.iter().zip(&refs_before) {
             assert_eq!(cache.l1_pool().ref_count(b).unwrap(), r + 1, "skip block held");
         }
         cache.audit_invariants(&[]).unwrap();
         cache.cancel_l3_restore(t);
+        assert!(cache.l3_short_ready_signal(t, atoms.len(), 64).is_none());
         for (&b, &r) in radix_blocks.iter().zip(&refs_before) {
             assert_eq!(cache.l1_pool().ref_count(b).unwrap(), r, "hold released");
         }
@@ -3894,7 +3926,14 @@ mod tests {
         // (c) L1 holds: a positive RAM gain is still worth completing after recheck.
         cache.configure_l3_recheck(true);
         let t = cache.begin_l3_restore(&backend, &m).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !cache.l3_short_ready_signal(t, atoms.len(), 64).unwrap().is_ready() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(cache.l3_restore_state(t), L3RestoreState::Pending);
         assert_eq!(wait_restore(&mut cache, t), L3RestoreState::Ready);
+        assert!(cache.l3_short_ready_signal(t, atoms.len(), 64).is_none());
         let mut r = cache
             .complete_l3_restore(&backend, SlotId(1), t, &atoms)
             .unwrap()

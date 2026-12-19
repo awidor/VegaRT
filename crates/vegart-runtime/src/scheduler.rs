@@ -1,4 +1,4 @@
-use vegart_cache::{HiCache, L3_RESTORE_MIN_GAIN_TOKENS, L3RestoreState, ParkKind, PrefixMatchResult};
+use vegart_cache::{HiCache, L3_RESTORE_MIN_GAIN_TOKENS, L3ReadReadySignal, L3RestoreState, ParkKind, PrefixMatchResult};
 use vegart_core::config::SchedulerConfig;
 use vegart_core::{Result, SeqId, SlotId, VegaError};
 use vegart_hip::StageBackend;
@@ -80,6 +80,21 @@ impl LpmScheduler {
             .iter()
             .filter(|s| s.phase == SequencePhase::Restoring)
             .count()
+    }
+
+    /// Snapshot only short text restores whose results have not yet been
+    /// collected. The actor owns the queue throughout this device prefill.
+    pub(crate) fn short_l3_ready_hints<'a>(
+        &'a self, cache: &'a HiCache, limit: usize,
+    ) -> Vec<(&'a Sequence, &'a L3ReadReadySignal)> {
+        self.waiting.iter().filter_map(|seq| {
+            if seq.has_images || seq.is_cancelled() {
+                return None;
+            }
+            let wait = seq.l3_restore?;
+            let signal = cache.l3_short_ready_signal(wait.ticket, seq.prompt_len(), limit)?;
+            Some((seq, signal))
+        }).collect()
     }
 
     /// `true` when every waiting sequence is blocked on a background L3 read that has not
@@ -710,6 +725,75 @@ mod tests {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             event_tx: tx,
         }
+    }
+
+    #[test]
+    fn short_l3_hints_exclude_long_image_cancelled_and_collected_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = MockStageBackend::new(MockBackendConfig::default()).unwrap();
+        let cfg = HiCacheConfig {
+            l1_block_capacity: 64,
+            l3_dir: Some(dir.path().into()),
+            ..HiCacheConfig::default()
+        };
+        let prefix: Vec<u32> = (1..=128).collect();
+        let tokens: Vec<TokenId> = prefix.iter().copied().map(TokenId::new).collect();
+        let atoms = vegart_core::PrefixAtom::build_sequence(&tokens, &[]);
+        {
+            let mut cache = HiCache::new(cfg.clone()).unwrap();
+            let mut blocks = Vec::new();
+            cache.ensure_sequence_blocks_for_append(&backend, &mut blocks, 0, tokens.len()).unwrap();
+            cache.insert_checkpoint(
+                &backend, &atoms, &blocks,
+                vec![0; backend.gdn_snapshot_bytes()], vec![0; backend.tap_snapshot_bytes()],
+                false, true,
+            ).unwrap();
+            cache.release_sequence_blocks(&blocks).unwrap();
+            cache.flush_l3();
+        }
+
+        let mut cache = HiCache::new(cfg).unwrap();
+        cache.configure_l3_ready_yield(true);
+        cache.l3().unwrap().set_read_delay_for_tests(std::time::Duration::from_millis(50));
+        let mut scheduler = LpmScheduler::new(SchedulerConfig::default(), 4);
+        let mut short = prefix.clone();
+        short.extend(vec![3; 8]);
+        let mut long = prefix.clone();
+        long.extend(vec![4; 129]);
+        let (short_tx, _short_rx) = mpsc::unbounded_channel();
+        let (long_tx, _long_rx) = mpsc::unbounded_channel();
+        let (image_tx, _image_rx) = mpsc::unbounded_channel();
+        let mut short_req = mk_req(1, short.clone());
+        short_req.event_tx = short_tx;
+        let short_id = scheduler.enqueue(short_req).unwrap();
+        let mut long_req = mk_req(2, long);
+        long_req.event_tx = long_tx;
+        scheduler.enqueue(long_req).unwrap();
+        let mut image = mk_req(3, short);
+        image.event_tx = image_tx;
+        image.has_images = true;
+        scheduler.enqueue(image).unwrap();
+
+        assert_eq!(scheduler.admit_waiting(&backend, &mut cache).unwrap(), 0);
+        let hints = scheduler.short_l3_ready_hints(&cache, 128);
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].0.seq_id, short_id);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !hints[0].1.is_ready() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        hints[0].0.cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        assert!(hints[0].0.is_cancelled());
+        drop(hints);
+        assert!(scheduler.short_l3_ready_hints(&cache, 128).is_empty());
+        cache.poll_l3();
+        assert!(scheduler.short_l3_ready_hints(&cache, 128).is_empty());
+        for seq in &scheduler.waiting {
+            seq.cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+        scheduler.reap_finished_and_cancelled(&mut cache).unwrap();
+        cache.audit_invariants(&[]).unwrap();
     }
 
     #[test]

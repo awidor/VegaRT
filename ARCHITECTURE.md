@@ -303,6 +303,22 @@ counts the additional tokens over the RAM match at submission and
   do not measure physical storage traffic. Compare OS block I/O counters
   separately.
 
+**Ready-read admission at device boundaries.** The optional
+`scheduler.nemo_yield_l3_ready` control enables a read-only readiness
+signal per background restore. The reader publishes it after placing
+the successfully verified result in the actor's completion queue.
+Before a solo Nano text prefill, the executor snapshots the pending
+short text suffixes with a free slot available and no active or
+waiting image sequence. The device batch callback checks their
+signals, cancellation flags and the live image-work lease. With
+image work pending or running it preserves normal overlap. An early return
+drains both stages using the existing partial-prefill path. The actor
+then polls L3 and performs its normal admission and SRPF planning.
+A collected result cannot trigger another yield if capacity delays
+its admission. Failed reads use the existing fallback. The callback reads only readiness and cancellation flags. The
+actor collects the result and performs the state transfers during
+normal admission.
+
 Concurrent request timings overlap and should not be added as host or
 GPU utilization. Report independent resource counters and use repeated
 isolated trials for causal comparisons.
