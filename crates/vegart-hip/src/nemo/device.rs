@@ -1,5 +1,6 @@
 use super::timing::{Kind, Timer};
 use crate::graph::{GraphCache, GraphKey};
+use crate::nemo_graph::NanoGraphWarmup;
 use std::ffi::c_void;
 use std::mem::size_of_val;
 use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
@@ -78,7 +79,7 @@ pub(super) struct Stage {
     pub timer: Timer,
     pub graphs: GraphCache,
     pub use_graphs: bool,
-    warmup: [[u8; 4]; 3],
+    warmup: NanoGraphWarmup,
     pub stream: HipStream,
     pub quad: bool,
     weights: DeviceBuf<u8>,
@@ -334,7 +335,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             timer: Timer::new(cfg.pipeline.nemo_timings),
             graphs: GraphCache::new(),
             use_graphs: cfg.pipeline.nemo_decode_graphs,
-            warmup: [[0; 4]; 3],
+            warmup: NanoGraphWarmup::default(),
             stream,
             quad: cfg.pipeline.nemo_prefill_quads,
             weights,
@@ -477,24 +478,19 @@ impl Stage {
                 .as_mut_device_ptr()
                 .wrapping_add(draft_offset * 4),
         };
-        // Below the sparse indexer's 2048-token threshold, max_end
-        // only sets the attention grid. Unused rows exit via valid(meta).
-        // Positions, slot IDs and page tables are read from device memory.
-        let graph = if self.use_graphs {
-            graph_bucket(&params, !b.images.is_empty())
+        // Only the launch envelope is padded. Row positions and page
+        // tables are uploaded for the actual sequence on every replay.
+        let replay = if self.use_graphs {
+            self.warmup.select(
+                params.max_end, params.rows, params.outputs, params.sequences,
+                mode, !b.images.is_empty(),
+            ).map(|(bucket, limit)| {
+                params.max_end = limit;
+                GraphKey::new(self.stream.stage(), params.rows, false, bucket)
+            })
         } else {
             None
         };
-        let mut replay = None;
-        if let Some((bucket, limit)) = graph {
-            let hits = &mut self.warmup[bucket][rows - 1];
-            if *hits >= 3 {
-                params.max_end = limit;
-                replay = Some(GraphKey::new(self.stream.stage(), rows as u32, false, bucket as u8));
-            } else {
-                *hits += 1;
-            }
-        }
         let quad = self.quad;
         // SAFETY: Batch::append validates bounds before any launch. All
         // tensor addresses are fixed for the lifetime of the stage.
@@ -516,17 +512,6 @@ impl Stage {
             }
         })
     }
-}
-
-// At most 12 graphs per stage. Draft offsets, multiple slots, images,
-// partial output rows and sparse attention always use direct dispatch.
-fn graph_bucket(step: &Step, images: bool) -> Option<(usize, u32)> {
-    if images || step.mode != 0 || step.sequences != 1
-        || !(1..=4).contains(&step.rows) || step.rows != step.outputs
-    {
-        return None;
-    }
-    [256, 1024, 2048].into_iter().enumerate().find(|&(_, end)| step.max_end <= end)
 }
 
 /// One compact, stream-ordered response per greedy decode sweep. The first
@@ -765,7 +750,7 @@ mod tests {
             Ok(Stage {
                 stream: HipStream::new(id, StreamKind::Compute)?,
                 graphs: GraphCache::new(), use_graphs: false, quad: false,
-                timer: Timer::new(true), warmup: [[0; 4]; 3],
+                timer: Timer::new(true), warmup: NanoGraphWarmup::default(),
                 weights: buf(0)?, embedding: None, meta: buf(16)?,
                 draft_tokens: buf(0)?, images: buf(0)?, state: buf(0)?,
                 taps: buf(0)?, link: buf(BATCH * H * 16)?,

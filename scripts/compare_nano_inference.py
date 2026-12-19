@@ -30,10 +30,14 @@ def schedule(suite, rounds):
             for i in range(rounds):
                 for profile in (reversed(arms) if i % 2 else arms):
                     yield (n, delay), i, profile
-    elif suite == "graphs":
+    elif suite in ("graphs", "graphs_long"):
         # The backend retains graphs across profiles. First use can include
         # capture. Later profiles start cold for KV/L2/L3 only.
-        for words, tokens in ((0, 384), (1880, 256), (2060, 128)):
+        # Match output length on the two sides of the sparse threshold.
+        # The long suite is separate because its cold prefills dominate wall time.
+        cases = ((0, 384), (1880, 256), (2060, 384)) if suite == "graphs" else (
+            (4096, 384), (16384, 384), (32768, 384))
+        for words, tokens in cases:
             for i in range(rounds):
                 for graphs in ((False, True) if i % 2 == 0 else (True, False)):
                     yield (words, tokens), i, dict(BASE, graphs=graphs)
@@ -41,7 +45,7 @@ def schedule(suite, rounds):
 
 def graph_trial(url, before, words, tokens):
     task = " green" * words + "\nList the integers from 1 through 900, separated by commas. Start at 1."
-    stream = http_stream_chat(url, body(before["model_id"], task, tokens), 60)
+    stream = http_stream_chat(url, body(before["model_id"], task, tokens), 180)
     result = signature(stream)
     if result[1] != "length" or result[3] != tokens:
         raise AssertionError("incomplete graph probe")
@@ -53,10 +57,26 @@ def graph_trial(url, before, words, tokens):
                   ms_per_token=round(stream["decode_ms"] / (tokens - 1), 3),
                   wall_ms=round(stream["total_ms"], 2))
     if words and (prompt > 2048) != (words > 2048):
-        raise AssertionError("wrong side of graph cutoff")
+        raise AssertionError("wrong side of sparse attention threshold")
     if 0 < words < 2048 and prompt + tokens <= 2048:
-        raise AssertionError("no crossing of graph cutoff")
+        raise AssertionError("no crossing of sparse attention threshold")
+    if words >= 32768 and prompt <= 32768:
+        raise AssertionError("sharded selector not reached")
     return result, report
+
+
+def check_graph_path(enabled, data):
+    captures = data["nemo_graph_captures"]
+    replays = data["nemo_graph_replays"]
+    capture_us = data["nemo_graph_capture_us"]
+    if min(captures, replays, capture_us) < 0:
+        raise AssertionError("graph counters went backwards")
+    if not enabled and (captures or replays or capture_us):
+        raise AssertionError("direct control used a graph")
+    if enabled and not replays:
+        raise AssertionError("no graph reuse during sustained decode")
+    if not captures and capture_us:
+        raise AssertionError("recording time without a capture")
 
 
 def run(binary, config, suites, rounds, tokens=48, stream_tokens=64, seed=851, probe_binary=None):
@@ -95,8 +115,8 @@ def run(binary, config, suites, rounds, tokens=48, stream_tokens=64, seed=851, p
                         raise AssertionError("auto split a pair")
                     if case == (3, "count_seeded") and not data["nemo_pipelined_pairs"]:
                         raise AssertionError("auto never overlapped predictable triples")
-                if suite == "graphs" and bool(data["nemo_graph_replays"]) != (profile["graphs"] and case[0] < 2048):
-                    raise AssertionError("unexpected graph path")
+                if suite in ("graphs", "graphs_long"):
+                    check_graph_path(profile["graphs"], data)
                 key = (suite, case[0] if suite in ("scheduler", "short") else case)
                 value = digest(answer)
                 ok = expected.setdefault(key, value) == value
@@ -114,7 +134,7 @@ if __name__ == "__main__":
     parser.add_argument("--binary", type=Path, default=Path("target/release/examples/prefill_trials"))
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--probe", type=Path, help="bench_nemo_hardware binary for board energy sampling")
-    parser.add_argument("--suite", nargs="+", choices=("pipeline", "auto", "scheduler", "short", "graphs"),
+    parser.add_argument("--suite", nargs="+", choices=("pipeline", "auto", "scheduler", "short", "graphs", "graphs_long"),
                         required=True)
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--tokens", type=int, default=48)

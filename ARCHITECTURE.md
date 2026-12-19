@@ -38,10 +38,23 @@ In Nano batch mode 2, both disjoint slot groups reserve their windows
 before dispatch. Once group A's link has reached stage 1, stage 0 can launch
 group B. Group A's sampling and host transfers finish before the shared
 stage 1 metadata and logits are reused. The executor validates the entire
-result set before committing either group. For graph replay the captured
-device addresses remain fixed. Short-context grids round up to 256, 1,024
-or 2,048 positions and use per-row validity bounds. Sparse selection and
-changing draft offsets stay on direct launches.
+result set before committing either group.
+
+Nano target graphs use fixed device pointers. The cache key records the
+stage, verification width (1–4 rows) and one of 13 context buckets from
+256 through 1,048,576 positions, doubling each time. That bounds the cache
+at 52 entries per stage, created on demand after three direct warmups.
+Only the launch grid and scratch pitch round up. The slot, actual row
+positions and page table come from the current metadata upload. Admission
+still uses the actual input and output budget and the allocated KV pool.
+
+The buckets preserve the single-row logits switch at 512, the dense to
+sparse transition at 2,048 and the sharded selector above 32,768. Sparse
+index scoring skips padded positions before dereferencing a page. Selection
+uses the causal end of each row and still picks at most 2,048 keys.
+The score tile holds 16 rows even at the largest pitch. Mixed dense and
+sparse rows are valid within a single verification window. Draft passes
+with changing offsets stay on direct launches.
 [Options and comparison](README.md#optional-native-nano-optimizations)
 
 For parallel Pixtral the engine actor manages residency, then hands the

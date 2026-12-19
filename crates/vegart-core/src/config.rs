@@ -78,7 +78,7 @@ pub struct PipelineConfig {
     pub nemo_prefill_quads: bool,
     /// Double-buffered Pixtral layers and 64x64 dense tiles.
     pub nemo_tiled_vision: bool,
-    /// Capture bounded short-context Nano decode graphs after warmup.
+    /// Capture single-sequence Nano target graphs after warmup, including sparse attention.
     pub nemo_decode_graphs: bool,
     /// Collect HIP event intervals for Nano diagnostics.
     pub nemo_timings: bool,

@@ -59,6 +59,86 @@ void selection() {
         }
     }
 }
+// Compare the native sparse indexer and both selectors at the true pitch
+// against graph replay at the padded pitch. A small repeated physical page
+// set keeps this test independent of model weights and KV pool size.
+void sparse_graphs() {
+    constexpr int width = 4, physical = 68;
+    Array<Row> rows(width);
+    Array<unsigned> pages(WINDOW / 4), ids(width * TOP);
+    Array<uint8_t> cache(physical * KV_BYTES);
+    Array<float> q(width * 512), weights(width * 4), scores(width * WINDOW),
+        scratch(width * (2 + WINDOW / RADIX_CHUNK * 256));
+    for (int i = 0; i < WINDOW / 4; ++i)
+        pages.host[i] = (i * 13 + 7) % (physical / 4);
+    for (int i = 0; i < physical; ++i) {
+        auto *key = cache.host.data() + i * KV_BYTES + 528;
+        for (int j = 0; j < 128; ++j)
+            key[j] = (i * 19 + 7 * j) % 80;
+        float scale = 0.125f;
+        std::memcpy(key + 128, &scale, sizeof(scale));
+    }
+    for (int i = 0; i < width * 512; ++i)
+        q.host[i] = float((i * 17) % 71 - 23) / 128.f;
+    std::fill(weights.host.begin(), weights.host.end(), 0.25f);
+    pages.push();
+    cache.push();
+    q.push();
+    weights.push();
+    Step p{};
+    p.meta = rows.gpu;
+    p.pages = pages.gpu;
+    p.kv = cache.gpu;
+    p.stride = KV_BYTES;
+    p.sequences = 1;
+    hipStream_t stream{};
+    check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    for (int n : {1, width}) {
+        p.rows = n;
+        auto launch = [&](int pitch) {
+            if (n == 1)
+                index_scores<1><<<pitch / 4, 128, 0, stream>>>(p, 0, q.gpu, weights.gpu, 0, n, scores.gpu, pitch);
+            else
+                index_scores<4><<<pitch / 4, 128, 0, stream>>>(p, 0, q.gpu, weights.gpu, 0, n, scores.gpu, pitch);
+            select_keys(stream, rows.gpu, n, 0, scores.gpu, pitch, ids.gpu, scratch.gpu);
+        };
+        for (int limit : {4096, 32768, 65536, WINDOW}) {
+            VegaGraphExecHandle graph = nullptr;
+            require(vegart_graph_begin_capture(stream) == VEGA_OK, "begin sparse graph");
+            launch(limit);
+            require(vegart_graph_end_capture(stream, &graph) == VEGA_OK, "end sparse graph");
+            for (int end : {limit, limit / 2 + 1, limit - 3}) {
+                for (int i = 0; i < n; ++i) {
+                    rows.host[i].pos = end - n + i;
+                    rows.host[i].count = n;
+                }
+                rows.push();
+                auto reset = [&](int value) {
+                    check(hipMemsetAsync(ids.gpu, 0xff, n * TOP * sizeof(unsigned), stream));
+                    check(hipMemsetAsync(scores.gpu, value, n * limit * sizeof(float), stream));
+                };
+                reset(0);
+                launch((end + 63) & ~63);
+                check(hipStreamSynchronize(stream));
+                ids.pull();
+                std::vector<unsigned> ref(ids.host.begin(), ids.host.begin() + n * TOP);
+                reset(0x7f); // Large positive padding must never win the selection.
+                require(vegart_graph_launch(graph, stream) == VEGA_OK, "launch sparse graph");
+                check(hipStreamSynchronize(stream));
+                ids.pull();
+                require(std::equal(ref.begin(), ref.end(), ids.host.begin()), "padded graph changed sparse IDs");
+                for (int i = 0; i < n; ++i) {
+                    unsigned last = ids.host[(i + 1) * TOP - 1];
+                    require(rows.host[i].pos < TOP ? last == UINT32_MAX : last <= rows.host[i].pos,
+                            "sparse graph crossed causal boundary");
+                }
+            }
+            require(vegart_graph_destroy(graph) == VEGA_OK, "destroy sparse graph");
+        }
+    }
+    check(hipStreamDestroy(stream));
+    std::puts("PASS sparse index graph replay through 1048576 positions");
+}
 void routing() {
     Array<float> scores(512), bias(512), weights(10);
     Array<int> ids(10);
@@ -486,6 +566,7 @@ void recurrence_and_rollback() {
 int main() {
     check(hipSetDevice(0));
     selection();
+    sparse_graphs();
     routing();
     expert();
     rms_rounding();

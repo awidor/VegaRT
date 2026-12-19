@@ -15,6 +15,8 @@ pub mod mem;
 pub mod mock_backend;
 #[cfg(feature = "hip")]
 mod nemo;
+#[cfg(any(feature = "hip", test))]
+mod nemo_graph;
 #[cfg(feature = "hip")]
 pub use nemo::NemoBackend;
 pub mod pipe_plan;

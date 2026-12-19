@@ -319,7 +319,7 @@ unchanged.
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
 | `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight wave64 rows per block. Each result scatters to the original rank. |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
-| `pipeline` | `nemo_decode_graphs` | Cache up to twelve single-sequence target graphs per stage, after three warmup launches for each shape. Direct dispatch remains available for sparse attention, images, draft passes and other shapes. |
+| `pipeline` | `nemo_decode_graphs` | Capture single-sequence target passes after three warmups per shape. The [bounded graph cache](ARCHITECTURE.md#native-nano-backend) covers dense and sparse attention up to 1,048,576 positions. Images, drafts, multiple sequences and partial logits use direct launches. |
 
 Stochastic GPU sampling supports temperatures from 0.01 to 10 and
 `top_k=2..64`, or `top_k=0` with positive `min_p`. A broader surviving
@@ -365,10 +365,14 @@ has a moving acceptance rate of at least 65%. It leaves larger groups in
 mode 2 if drafting is allowed. Target-only work stays combined.
 Scheduler trials vary short request arrival time beside a long input and
 three or four running streams. Energy includes the cold and warm prompt,
-while group latency excludes the warm replay. Graph trials cover sustained
-decode below the sparse threshold, a crossing of position 2,048 and a
-prompt above it. KV caches start empty per profile. Graphs persist in the
-loaded backend, so inspect capture and reuse deltas per request.
+while group latency excludes the warm replay. Graph trials match 384
+output tokens below and above the 2,048-position sparse threshold and
+exercise a crossing during decode. Use `--suite graphs_long` separately
+for cold prompts beyond 4k, 16k and 32k. These require much longer
+prefills. KV caches start empty per profile. Graphs persist in the loaded
+backend, so inspect capture and reuse deltas per request. Compare both
+decode time and total time with direct dispatch. The first graph-enabled
+request may still need to record a new shape.
 
 With `scheduler.short_prefill_first = true` and separate SRPF sweeps, a
 batch of completed prompts totaling at most one block can return while
