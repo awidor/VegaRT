@@ -265,43 +265,17 @@ __global__ void __launch_bounds__(threads, 1)
 // Token tiles lie on the fast grid axis. Workgroups that need the same
 // weights are then dispatched together and share them in L2.
 template <int tokens, int lanes, int cols, int threads, int rows, int steps, int N>
-inline bool launch_shared(Stream s, int n, Act a, Bundle<N> b, int outputs, bool activate) {
+inline void launch_shared(Stream s, int n, Act a, Bundle<N> b, int outputs, bool activate) {
     constexpr int per_group = threads / lanes * rows * steps;
-    if (outputs % per_group)
-        return false;
     dense_shared<tokens, lanes, cols, threads, rows, steps>
         <<<dim3((n + tokens - 1) / tokens, outputs / per_group), threads, 0, s>>>(b, a, n, activate);
-    return true;
-}
-// Trial choices for 16 or more rows. Levels differ in tile shape, not in
-// arithmetic. Returns false for widths that keep the regular tiles.
-template <int cols, int N>
-inline bool dense_local(int level, Stream s, int n, Act a, Bundle<N> b, int outputs, bool activate) {
-    if constexpr (cols == H) {
-        if (level == 1)
-            return launch_shared<8, 32, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
-        if (level == 2)
-            return launch_shared<4, 32, cols, 256, 4, 8>(s, n, a, b, outputs, activate);
-        return launch_shared<4, 32, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
-    } else if constexpr (cols == 4096) {
-        if (level == 1)
-            return launch_shared<12, 64, cols, 512, 2, 16>(s, n, a, b, outputs, activate);
-        if (level == 2)
-            return launch_shared<4, 64, cols, 256, 4, 16>(s, n, a, b, outputs, activate);
-        return launch_shared<6, 64, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
-    } else if constexpr (cols == 1536) {
-        if (level == 3)
-            return launch_shared<16, 64, cols, 512, 2, 16>(s, n, a, b, outputs, activate);
-        return launch_shared<8, 64, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
-    }
-    return false;
 }
 
 // The bundled GDP and attention projections all take H inputs. Single
 // matrices select their input width in linear() below.
 template <int N, int cols = H, bool tuned = true>
 inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, bool activate = false,
-                  int lds = 0) {
+                  bool local = false) {
     int rows = 0;
     for (auto op : b.ops)
         rows += op.w.rows;
@@ -313,8 +287,11 @@ inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, boo
 #ifdef VEGART_NEMO_Q8_TRACE
     sample.packed();
 #endif
-    if (lds && n >= 16 && dense_local<cols>(lds, s, n, a, b, rows, activate))
-        return;
+    // The LDS copy only pays off when many output rows reuse it. Smaller
+    // matrices and other input widths were slower.
+    if constexpr (cols == H)
+        if (local && (rows >= 8192 ? n > 16 : rows >= 4096 && n >= 64))
+            return launch_shared<4, 32, cols, 256, 2, 16>(s, n, a, b, rows, activate);
     auto launch = [&]<int tokens, int lanes, int threads = 256, int outputs = 2, int unroll = 1>() {
         constexpr int per_cta = (threads / lanes) * outputs;
         constexpr bool stripe = tuned && tokens >= 8 && cols != 768;
@@ -462,21 +439,21 @@ inline void precise(Stream s, int n, float *out, Matrix w, const float *x) {
     }
 }
 inline void linear(Stream s, int n, float *out, Matrix w, const float *x, float *temp,
-                   bool activate = false, int lds = 0) {
+                   bool activate = false, bool local = false) {
     if (w.format == Bf16 || w.rows == VOCAB)
         precise(s, n, out, w, x);
     else if (w.cols == H)
-        dense<1, H>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, H>(s, n, x, temp, {{{out, w}}}, activate, local);
     else if (w.cols == 768)
-        dense<1, 768>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, 768>(s, n, x, temp, {{{out, w}}}, activate);
     else if (w.cols == 1536)
-        dense<1, 1536>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, 1536>(s, n, x, temp, {{{out, w}}}, activate);
     else if (w.cols == 4096)
-        dense<1, 4096>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, 4096>(s, n, x, temp, {{{out, w}}}, activate);
     else if (w.cols == 12288)
-        dense<1, 12288>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, 12288>(s, n, x, temp, {{{out, w}}}, activate);
     else
-        dense<1, 0>(s, n, x, temp, {{{out, w}}}, activate, lds);
+        dense<1, 0>(s, n, x, temp, {{{out, w}}}, activate);
 }
 
 // A draft needs a greedy proposal, never a host vocabulary row. Compare
@@ -753,7 +730,7 @@ inline int wide_jobs(int count) { return std::min(count, (count + 7 * 512) / 8);
 template<bool tuned = true>
 inline void experts(Stream s, int count, float *out, Matrix w, const float *x, float *work, const int *ids,
                     const Pair *pairs, const int *size, bool activate, bool quad = false, bool wide = false,
-                    int lds = 0) {
+                    bool local = false) {
     bool up = w.cols == 768;
 #ifdef VEGART_NEMO_MX_TRACE
     int width = wide ? 8 : 4;
@@ -768,23 +745,12 @@ inline void experts(Stream s, int count, float *out, Matrix w, const float *x, f
     if (pairs && wide) {
         auto *eight = reinterpret_cast<const Routes<8> *>(pairs);
         int jobs = wide_jobs(count);
-        auto shared = [&]<bool out_up, int threads, int lanes, int rows, int steps>() {
-            expert_shared<out_up, threads, lanes, rows, steps>
-                <<<dim3(w.rows / (threads / lanes * rows * steps), jobs), threads, 0, s>>>(
-                    out, w, a, ids, eight, size, activate);
-        };
-        if (lds == 1 && up)
-            shared.template operator()<true, 256, 8, 4, 4>();
-        else if (lds == 1)
-            shared.template operator()<false, 512, 64, 2, 8>();
-        else if (lds == 2 && up)
-            shared.template operator()<true, 128, 8, 4, 4>();
-        else if (lds == 2)
-            shared.template operator()<false, 512, 32, 1, 8>();
-        else if (lds && up)
-            shared.template operator()<true, 256, 8, 2, 8>();
-        else if (lds)
-            shared.template operator()<false, 512, 64, 1, 16>();
+        if (local && up)
+            expert_shared<true, 128, 8, 4, 4>
+                <<<dim3(w.rows / 256, jobs), 128, 0, s>>>(out, w, a, ids, eight, size, activate);
+        else if (local)
+            expert_shared<false, 512, 32, 1, 8>
+                <<<dim3(w.rows / 128, jobs), 512, 0, s>>>(out, w, a, ids, eight, size, activate);
         else if (up)
             expert_tile<true, true, 128, 8, 8, 4>
                 <<<dim3(w.rows / 64, jobs), 128, 0, s>>>(out, w, a, ids, eight, size, activate);

@@ -7,7 +7,7 @@ using vegart::subwave32_max;
 using vegart::vega_sdot4;
 using vegart::wave64_max;
 using vegart::wave64_sum;
-constexpr int H = 3072, VOCAB = 262144, BATCH = 256, TOP = 2048, WINDOW = 1048576;
+constexpr int H = 3072, VOCAB = 262144, BATCH = 128, TOP = 2048, WINDOW = 1048576;
 constexpr int GDP_STATE = 24 * 64 * 128 + 3 * (3072 + 9216 + 4608);
 constexpr int TILE = 16, KV_BYTES = 660, DRAFT_BYTES = 1156;
 constexpr size_t WORK = (size_t(BATCH) * 131072 + TILE * WINDOW) * sizeof(float);
@@ -51,17 +51,10 @@ struct Cursor {
 #undef W
 #undef GROUP
 
-// Decoded from the profile word of vegart_nemo_forward_profile.
-struct Profile {
-    bool quad = false;
-    int dense = 0, experts = 0; // LDS tile levels, zero keeps the regular tiles
-    Profile() = default;
-    explicit Profile(uint32_t v) : quad(v & 1), dense((v >> 4) & 3), experts((v >> 6) & 3) {}
-};
 struct Scratch {
     float *p;
     int n;
-    Profile profile = {};
+    bool local = false; // keep activations in LDS where that measured faster
     float *take(int cols) {
         auto *q = p;
         p += size_t(n) * cols;

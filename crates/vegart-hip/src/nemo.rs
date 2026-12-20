@@ -18,10 +18,7 @@ use vegart_core::{
     StageId, TokenId, VegaError, VitGeometry,
 };
 
-/// Largest sweep the kernels and buffers accept.
-const BATCH: usize = 256;
-/// Regular sweep. Mixed batches, yields and the end of a prompt keep it.
-const SWEEP: usize = 128;
+const BATCH: usize = 128;
 const ROW_WORDS: usize = 9;
 const H: usize = 3072;
 const VOCAB: usize = 262_144;
@@ -138,18 +135,11 @@ impl Batch {
     }
 }
 
-/// Rows for the next sweep of a lone prompt. Wide sweeps need at least one
-/// regular sweep after them.
-fn solo_rows(remaining: usize, wide: usize, regular: usize) -> usize {
-    if wide > regular && remaining >= wide + SWEEP { wide } else { regular }
-}
-
 #[derive(Debug)]
 struct Inner {
     // Drop copy streams before the stage buffers they reference.
     link: Option<link::Link>,
     link_min_rows: usize,
-    prefill_rows: usize,
     stages: [Stage; 2],
     bounce: PinnedBuf<f32>,
     greedy: device::Greedy,
@@ -409,7 +399,6 @@ impl NemoBackend {
             inner: Mutex::new(Inner {
                 link: cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?,
                 link_min_rows: cfg.pipeline.nemo_async_link_min_rows,
-                prefill_rows: cfg.pipeline.nemo_prefill_rows,
                 stages,
                 bounce,
                 greedy: device::Greedy::new()?,
@@ -425,7 +414,6 @@ impl NemoBackend {
         let mut state = self.lock();
         state.link = cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?;
         state.link_min_rows = cfg.pipeline.nemo_async_link_min_rows;
-        state.prefill_rows = cfg.pipeline.nemo_prefill_rows;
         // A fresh trial must measure the first image as a cold load.
         let mut lane = self.vision.lock().expect("vision lock");
         lane.tower.scratch = None;
@@ -483,13 +471,12 @@ impl NemoBackend {
         // A short solo prompt otherwise spends half its wall time with one
         // device idle. Give both stages work without splitting decode rows or
         // breaking coalescing for multi-prompt batches.
-        let regular = match prefill {
-            [p] if dec.is_empty() && p.tokens.len() <= 2 * SWEEP => {
+        let capacity = match prefill {
+            [p] if dec.is_empty() && p.tokens.len() <= 2 * BATCH => {
                 p.tokens.len().div_ceil(3).next_multiple_of(16).max(32)
             }
-            _ => SWEEP,
+            _ => BATCH,
         };
-        let solo = dec.is_empty() && prefill.len() == 1;
         let mut b = Batch::default();
         loop {
             b.table.clear();
@@ -503,12 +490,6 @@ impl NemoBackend {
                 self.append_decode(&mut b, dec)?;
             }
             let decode_rows = b.rows;
-            // Stage 1 finishes the last sweep alone, so keep that one short.
-            let capacity = if solo {
-                solo_rows(prefill[0].tokens.len() - done[0], state.prefill_rows, regular)
-            } else {
-                regular
-            };
             let mut members = Vec::new();
             for (j, p) in prefill.iter().enumerate() {
                 if b.rows == capacity {
@@ -694,7 +675,7 @@ impl StageBackend for NemoBackend {
     ) -> Result<(usize, Vec<PrefillStepOutput>)> {
         let mut completed = slice.tokens.len();
         let mut stop = |count: usize| {
-            if slice.tokens.len() - count < SWEEP || !waiting(count) {
+            if slice.tokens.len() - count < BATCH || !waiting(count) {
                 return false;
             }
             completed = count;
@@ -1058,31 +1039,5 @@ impl StageBackend for NemoBackend {
             stats.nemo_graph_replays += stage.graphs.hits();
         }
         stats
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nano_solo_sweeps_taper_and_cover_the_prompt() {
-        let plan = |len: usize, wide: usize, regular: usize| {
-            let (mut left, mut rows) = (len, Vec::new());
-            while left > 0 {
-                let n = solo_rows(left, wide, regular).min(left);
-                rows.push(n);
-                left -= n;
-            }
-            rows
-        };
-        assert_eq!(plan(2048, 256, SWEEP), [vec![256; 7], vec![128; 2]].concat());
-        assert_eq!(plan(384, 256, SWEEP), [256, 128]);
-        assert_eq!(plan(383, 256, SWEEP), [128, 128, 127]);
-        assert_eq!(plan(240, 256, 80), [80, 80, 80]);
-        for len in 1..3000 {
-            assert!(plan(len, 128, SWEEP).iter().all(|&n| n <= 128));
-            assert!(*plan(len, 256, SWEEP).last().unwrap() <= SWEEP);
-        }
     }
 }

@@ -74,15 +74,11 @@ pub struct PipelineConfig {
     pub enable_w16_dense_cache: bool,
     /// Enable monolithic per-stage HIP graph capture (`T=1..=max_verify_window`).
     pub enable_hip_graphs: bool,
-    /// Reuse expert weights for four ranks at 64–127 rows and eight from 128 rows.
+    /// Reuse expert weights for four ranks at 64–127 rows and eight at 128 rows.
     pub nemo_prefill_quads: bool,
-    /// Rows per sweep while a single long prompt runs alone (128 or 256).
-    pub nemo_prefill_rows: usize,
-    /// Keep dense Q8 activations in LDS from 16 rows (0 = off, 1..=3 select a tile shape).
-    pub nemo_q8_lds: u8,
-    /// Keep routed MXFP4 activations in LDS from 64 rows (0 = off, 1..=3 select a tile
-    /// shape). Requires `nemo_prefill_quads`.
-    pub nemo_mx_lds: u8,
+    /// Keep packed activations in LDS for large prefill projections. Routed
+    /// experts also need `nemo_prefill_quads`.
+    pub nemo_local_tiles: bool,
     /// Double-buffered Pixtral layers and 64x64 dense tiles.
     pub nemo_tiled_vision: bool,
     /// Capture single-sequence Nano target graphs after warmup, including sparse attention.
@@ -493,9 +489,7 @@ impl Default for PipelineConfig {
             enable_w16_dense_cache: false,
             enable_hip_graphs: true,
             nemo_prefill_quads: false,
-            nemo_prefill_rows: 128,
-            nemo_q8_lds: 0,
-            nemo_mx_lds: 0,
+            nemo_local_tiles: false,
             nemo_tiled_vision: false,
             nemo_decode_graphs: false,
             nemo_timings: false,
@@ -763,14 +757,6 @@ impl RuntimeConfig {
                 "model.model_id must not be empty".to_string(),
             ));
         }
-        if !matches!(self.pipeline.nemo_prefill_rows, 128 | 256)
-            || self.pipeline.nemo_q8_lds > 3 || self.pipeline.nemo_mx_lds > 3
-            || (self.pipeline.nemo_mx_lds != 0 && !self.pipeline.nemo_prefill_quads)
-        {
-            return Err(VegaError::InvalidConfig(
-                "nemo_prefill_rows must be 128 or 256, nemo_q8_lds and nemo_mx_lds 0..=3, and nemo_mx_lds needs nemo_prefill_quads".into(),
-            ));
-        }
         if !(1..=128).contains(&self.pipeline.nemo_async_link_min_rows) {
             return Err(VegaError::InvalidConfig("nemo_async_link_min_rows must be in 1..=128".into()));
         }
@@ -956,13 +942,8 @@ mod tests {
     fn native_hardware_options_are_opt_in_and_checked() {
         let mut cfg = RuntimeConfig::default();
         cfg.configure_nemo("nemo.pack".into());
-        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link && !cfg.pipeline.nemo_async_meta);
+        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link && !cfg.pipeline.nemo_async_meta && !cfg.pipeline.nemo_local_tiles);
         assert!(!cfg.pipeline.nemo_parallel_vision);
-        assert_eq!((cfg.pipeline.nemo_prefill_rows, cfg.pipeline.nemo_q8_lds, cfg.pipeline.nemo_mx_lds), (128, 0, 0));
-        for bad in ["nemo_prefill_rows=192", "nemo_q8_lds=4", "nemo_mx_lds=1"] {
-            assert!(RuntimeConfig::from_toml_str(&format!("[pipeline]\n{bad}")).is_err());
-        }
-        RuntimeConfig::from_toml_str("[pipeline]\nnemo_prefill_quads=true\nnemo_mx_lds=3\nnemo_q8_lds=1\nnemo_prefill_rows=256").unwrap();
         cfg.pipeline.nemo_vision_cus = 48;
         assert!(cfg.validate().is_err());
         cfg.pipeline.nemo_parallel_vision = true;

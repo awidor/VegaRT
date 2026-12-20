@@ -38,8 +38,8 @@ void sweep(const char *name, std::array<int, N> sizes, bool activate = false) {
             int count = n * K;
             Act a = count >= 131072 ? vector_pack(nullptr, work.p, x.p, count)
                                     : pack(nullptr, work.p, x.p, count, false);
-            if (!launch_shared<T, L, K, B, R, S>(nullptr, n, a, b, rows, activate))
-                std::exit(3);
+            if (rows % (B / L * R * S)) std::exit(3);
+            launch_shared<T, L, K, B, R, S>(nullptr, n, a, b, rows, activate);
         };
         constexpr int arms = K == H ? 7 : K == 4096 ? 5 : 3;
         compare(name, n, K, arms, out.p, n * rows, [&](int arm) {

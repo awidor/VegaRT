@@ -12,6 +12,7 @@ AMD Instinct MI50s. Start with the workload closest to yours. See the
 | Reduce decode transfers | The 72-token sampling trial transferred 1 MiB of dense logits instead of 140 MiB. | [GPU sampling and adaptive drafts](#sampling-and-draft-depth) |
 | Balance throughput and energy | Automatic verification reduced total time by 1.8% and estimated board energy per token by 6.4% across five cases. | [Batch mode 3](#verification-across-two-stages) |
 | Speed up long prompts | The revised kernels reduced time for a 2,341-token input and 72-token output by 16.4%. Q8 contributed the largest saving. | [Individual contributions](#one-change-at-a-time-in-the-full-model) |
+| Speed up prefill further | Activations in LDS reduced cold prefill time by 12% and board energy by 12%. | [Local tiles](#activations-in-local-memory) |
 | Reduce model startup time | Overlapping weight uploads saved 0.74 s per warm start at higher board energy. | [Weight upload](#weight-upload) |
 | Reduce launch and copy overhead | Graph replay, extra copy streams and cooperative launches had no consistent end-to-end advantage. | [Direct launches](#hip-graphs) and the [standard stage link](#stage-transfers-and-launches) |
 
@@ -3866,22 +3867,27 @@ The synchronous upload also protected the stage 1 handoff buffer. With the
 option enabled, the [buffered link](crates/vegart-hip/src/nemo/link.rs)
 therefore makes its upload stream wait for the previous stage 1 pass.
 
-**Status: opt-in, off by default, not measured on a GPU.** Linting with and
-without HIP, the CPU tests and the zero-spill audit pass. Two HIP tests in
-[device.rs](crates/vegart-hip/src/nemo/device.rs) queue slow readers and check
-that neither a table nor a handoff is replaced early. They still need a run
-on two free GPUs, followed by output parity and the paired comparison:
+**Status: not recommended, off by default.** Revision `179cd3f` passed two HIP
+tests in [device.rs](crates/vegart-hip/src/nemo/device.rs) that queue slow
+readers and check that neither a table nor a handoff is replaced early. Output
+was identical in 24 trials. Four runs per arm at 160 W per board showed no gain:
+
+| Workload | Synchronous | Queued | Boards | CPU |
+| --- | --- | --- | --- | --- |
+| 2,332-token prompt, cold | 3,133 ms | 3,127 ms | +0.8% | 1.31 to 3.36 s |
+| One stream | 82.6 tok/s | 82.1 tok/s | +1.3% | +1.9% |
+| Eight streams | 191.4 tok/s | 190.9 tok/s | -0.3% | +0.3% |
+
+Time and energy differences are within the spread between runs. The extra CPU time during
+prefill is not. A likely cause is that the host now waits on events where the
+synchronous copy used to block, but this was not traced.
 
 ```bash
 python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
   --binary target/release/examples/prefill_trials \
   --probe kernels/build/bench_nemo_hardware \
-  --suite meta --cases warm mixed blend-long-1 blend-long-8 --rounds 4
+  --suite meta --cases warm blend-long-1 blend-long-8 --rounds 4
 ```
-
-The [160 W baseline](#nano-baseline-at-160-w-per-board) suggests a small
-effect. For one target-only stream everything outside the kernels took 0.43
-of 12.1 ms per step, and this change can remove only part of that.
 
 ### Activations in local memory
 
@@ -3890,50 +3896,84 @@ every block of output rows. The local variants copy the activations of one
 token tile, or of the eight ranks sharing an expert, into LDS once per
 workgroup. The workgroup then walks several output rows and only streams
 weights. Block scaling, accumulator count and reduction order are those of the
-[regular kernels](kernels/include/nemo_projection.cuh), so results must match
-bit for bit.
-
-`pipeline.nemo_q8_lds` selects the dense Q8 shape from 16 rows,
-`pipeline.nemo_mx_lds` the routed MXFP4 shape from 64 rows:
-
-| Level | Q8, 3,072 columns | Q8, 4,096 | Q8, 1,536 | MXFP4 up | MXFP4 down |
-| --- | --- | --- | --- | --- | --- |
-| 1 | 8 tokens, 2 outputs | 12, 2 | 8, 2 | 256 threads, 4 outputs | 64 lanes, 2 outputs |
-| 2 | 4, 4 | 4, 4 | 8, 2 | 128 threads, 4 outputs | 32 lanes, 1 output |
-| 3 | 4, 2 | 6, 2 | 16, 2 | 256 threads, 2 outputs | 64 lanes, 1 output |
+[regular kernels](kernels/include/nemo_projection.cuh).
 
 **Compiler results (Clang 17, gfx906, wave64).** The first version kept all
 LDS operands live and spilled in every shape. Three changes fixed that: a real
 loop over 64-block steps, an opaque LDS index per token and a scheduling
-barrier after a few tokens. All selectable shapes use 0 B scratch and 71 to
-129 VGPRs. Only level 1 at 3,072 columns exceeds 128, which leaves one wave
-per SIMD. Tiles of 12 or 16 tokens at 3,072 columns, 16 lanes at 1,536 columns
-and 16 lanes for the down projection still spilled and were dropped.
+barrier after a few tokens. The selected shapes use 0 B scratch and 80 to 100
+VGPRs. Tiles of 12 or 16 tokens at 3,072 columns, 16 lanes at 1,536 columns and
+16 lanes for the down projection still spilled and were dropped.
 
-### Wide prefill sweeps
+**Kernel time.** The [local tile benchmark](kernels/tests/bench_nemo_lds.cu)
+compared every shape with the regular kernel bit for bit on both boards, then
+ran four alternating rounds of ten launches (four for the experts). Boards at
+160 W, high clocks. Change of the selected shape against the regular kernel on
+GPU 0. GPU 1 agreed within six points:
 
-`pipeline.nemo_prefill_rows = 256` runs a lone prompt in sweeps of 256 rows and
-returns to 128 once fewer than 384 rows remain, because stage 1 processes the
-last sweep alone. Mixed sweeps, joint prefill and short prompts keep 128. The
-eight-rank expert groups now cover every batch from 128 rows instead of
-exactly 128. Stage buffers are sized for 256 rows even when the option is off.
-A short request can wait for one wide sweep longer before the prefill yields.
+| Projection | 128 rows | 64 rows | 32 rows | 16 rows |
+| --- | --- | --- | --- | --- |
+| Q8, GDP bundle, 18,432 outputs | -17% | -15% | -9% | -4% |
+| Q8, FFN up, 12,288 outputs | -22% | -22% | -15% | +3% |
+| Q8, query bundle, 4,608 outputs | -6% | -6% | -6% | +28% |
+| Q8, shared up, 4,096 outputs | -20% | -11% | 0% | +39% |
+| Q8, reduction, 768 outputs | +2% | +36% | +107% | +210% |
+| Q8, key and value, 512 outputs | +35% | +82% | +156% | +274% |
+| MXFP4 up, 512 experts | -8% | +9% | | |
+| MXFP4 down, 512 experts | -10% | -2% | | |
 
-**Status of both: opt-in, off by default, not measured on a GPU.** The
-[local tile benchmark](kernels/tests/bench_nemo_lds.cu) compares every shape
-with the regular kernel bit for bit before timing it and ends with `LDS PASS`.
-[bench_nemo_mx](kernels/tests/bench_nemo_mx.cu) covers 256 rows and the bound on
-group count. Run both on each board, then compare full requests:
+The copy only pays off when many output rows reuse it. At 128 rows the
+best shape gained at most 4% at 4,096 columns and was 29% slower at 1,536
+columns. An eight-token Q8 tile gained as much on the single FFN
+matrix but lost 19% on the GDP bundle.
+
+**Complete requests.** Revision `179cd3f`, two boards at 160 W each, every
+trial with the digest of the [160 W baseline](#nano-baseline-at-160-w-per-board).
+Medians of four runs per arm, two for the tool dialogue, mixed load, decision
+and image. This revision used the local tiles for every Q8 shape from 16 rows:
+
+| Workload | Regular (ms) | Local (ms) | Time | Both boards | CPU |
+| --- | --- | --- | --- | --- | --- |
+| 2,332-token prompt, cold | 3,131 | 2,751 | -12.1% | -12.3% | -14% |
+| Short request during that prefill | 323 | 236 | -27.0% | -10.4% | -12% |
+| Tool dialogue, 17.7k tokens, first token | 24,117 | 21,365 | -11.4% | -11.7% | |
+| Tool dialogue, second turn, first token | 2,142 | 1,964 | -8.3% | | |
+| Label decision, cold | 3,209 | 2,836 | -11.6% | -13.6% | -11% |
+| Label decision, cached prefix | 60.4 | 65.5 | +8.4% | | |
+| 1,280 x 720 image, full answer | 6,595 | 6,470 | -1.9% | -2.0% | +3% |
+| Short request beside streams and a prefill | 376 | 378 | +0.5% | +0.8% | 0% |
+
+Board energy and CPU time cover the whole trial, except for the tool dialogue,
+where board energy covers the first prefill. The slower cached decision comes
+from the small matrices in the table above.
+
+**Selection.** `pipeline.nemo_local_tiles` therefore covers only
+3,072-column Q8 projections, from 17 rows with at least 8,192 outputs and from
+64 rows with at least 4,096 outputs, and routed experts from 96 rows with
+groups of eight. The expert tiles need `nemo_prefill_quads`.
+
+**Status: opt-in, off by default.** The narrowed selection passed the CPU
+checks and the spill audit. Its own run on complete requests is still missing:
 
 ```bash
 python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
   --binary target/release/examples/prefill_trials \
   --probe kernels/build/bench_nemo_hardware \
-  --suite prefill --cases warm --rounds 2
+  --suite prefill --cases warm arrival mixed decision --rounds 4
 ```
 
-Combine selected levels with `--arm NAME '{"q8_lds": 1, "mx_lds": 1}'` and
-include `arrival` and `mixed` to see the effect on short requests.
+### Wide prefill sweeps
+
+**Rejected.** `179cd3f` could run a lone prompt in sweeps of 256 rows and
+returned to 128 near the end. Output stayed identical. Stage time fell, but
+each stage waits for one whole sweep of the other at the start and end of a
+prefill slice, so doubling the sweep doubles that gap. Without local tiles the
+2,332-token prompt took 4.5% longer. With them it took 2,869 instead of
+2,751 ms, the short request during a prefill 315 instead of 236 ms and the
+first token of the tool dialogue 22.5 instead of 21.4 s. Board energy of the
+tool dialogue fell by another 2.5%, while CPU time rose by 25%. The larger
+stage buffers would also cost about 71 MiB per board. The option and the
+buffers were removed. Longer prefill slices were not tested.
 
 ## Native Nano vision kernels
 

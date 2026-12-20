@@ -50,7 +50,7 @@ template<bool up> void sweep() {
     int elements = (up ? BATCH : BATCH * 10) * cols;
     Buffer<float> x(elements), work(elements), out(BATCH * 10 * rows);
     x.put(signal(elements));
-    for (int n : {256, 128, 127, 96, 65, 64, 63, 37, 32, 17, 16, 15, 8, 5, 4, 3, 2, 1}) {
+    for (int n : {128, 127, 96, 65, 64, 63, 37, 32, 17, 16, 15, 8, 5, 4, 3, 2, 1}) {
         int count = n * 10;
         // The scale plane starts immediately after this shape's packed bytes.
         auto a = pack(nullptr, work.p, x.p, (up ? n : count) * cols, true);
@@ -137,7 +137,7 @@ template<bool up> void sweep() {
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "0") && std::strcmp(argv[1], "1"))) return 2;
     check(hipSetDevice(std::atoi(argv[1])));
-    for (int n : {1, 2, 3, 4, 8, 16, 32, 64, 127, 128, 256}) {
+    for (int n : {1, 2, 3, 4, 8, 16, 32, 64, 127, 128}) {
         packing(n, 768);
         packing(n, 40960);
     }

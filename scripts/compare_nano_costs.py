@@ -571,11 +571,7 @@ def arms(suite):
     if suite == 'meta':
         return [('sync',{'async_meta':False}), ('ring',{'async_meta':True})]
     if suite == 'prefill':
-        # One change at a time. Combine the selected levels with --arm.
-        off = dict(prefill_rows=128, q8_lds=0, mx_lds=0)
-        return [('reference', off), ('rows256', dict(off, prefill_rows=256)),
-                *((f'q8-{i}', dict(off, q8_lds=i)) for i in (1, 2, 3)),
-                *((f'mx-{i}', dict(off, mx_lds=i)) for i in (1, 2, 3))]
+        return [('reference', {'local_tiles': False}), ('local', {'local_tiles': True})]
     if suite == 'graphs':
         return [('direct',{'graphs':False}), ('graphs',{'graphs':True})]
     raise ValueError(suite)
