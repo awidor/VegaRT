@@ -337,7 +337,7 @@ Set `speculative.nemo_target_only_at = 4` to skip drafts during Nano sweeps
 with at least four active decoders, including combined prefill/decode
 sweeps. Only decoders count. Verified grammar jumps remain available.
 Smaller batches immediately resume the usual draft policy. Zero disables this switch. The spec counter
-`nano_target_only_steps` tracks these sweeps. Both options default to off.
+`nano_target_only_steps` tracks these sweeps. Both options default to off. `speculative.nemo_target_only_pipeline` overlaps two halves of such a batch across the stages; it is faster but uses more energy ([measurements](OPTIMIZATIONS.md#target-only-halves)).
 Compare alternating profiles and check identical outputs on an isolated
 host with `python3 scripts/compare_nano_policy.py --config /path/to/nano.toml`
 using the trial binary described above.
@@ -363,6 +363,7 @@ unchanged.
 | `pipeline` | `nemo_prefill_quads` | Share MXFP4 weights across four assignments at 64–127 rows and eight at 128 rows. The down projection uses 16 lanes per output. Each result scatters to the original rank. |
 | `pipeline` | `nemo_local_tiles` | Keep packed activations in LDS for large Q8 projections and, with `nemo_prefill_quads`, for routed experts from 96 rows. Off by default. [Measurements](OPTIMIZATIONS.md#activations-in-local-memory). |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
+| `pipeline` | `nemo_decode_tiles` | One-wave Q8 rows and four-row vocabulary head tiles in decode. Bit-identical. Off by default. [Measurements](OPTIMIZATIONS.md#decode-tiles). |
 | `pipeline` | `nemo_decode_graphs` | Capture single-sequence target passes after three warmups per shape. The [bounded graph cache](ARCHITECTURE.md#native-nano-backend) covers dense and sparse attention up to 1,048,576 positions. Images, drafts, multiple sequences and partial logits use direct launches. |
 
 Stochastic GPU sampling supports temperatures from 0.01 to 10 and

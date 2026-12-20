@@ -4059,6 +4059,61 @@ python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
   --suite prefill --cases warm arrival mixed decision --rounds 4
 ```
 
+### Decode tiles
+
+`pipeline.nemo_decode_tiles` changes two decode kernel choices without
+changing any output bit. One-row Q8 projections with 3,072 columns launch one
+wave per CTA instead of four. The vocabulary head uses four rows per lane
+group from four tokens and eight-token passes from five, so five to eight
+tokens read the 855 MB head once instead of twice. When the last eight-token
+pass would hold at most four tokens, four-token passes are used instead.
+[`bench_nemo_decode`](kernels/tests/bench_nemo_decode.cu) compares both
+choices bit for bit before timing. Medians at 160 W, both boards agreeing
+within 1 %:
+
+| Projection | Default (µs) | Decode tiles |
+| --- | ---: | ---: |
+| Head, 1–3 tokens | 1,655–2,323 | −1.2 to +0.3 % |
+| Head, 4 tokens | 2,872–2,941 | −5.6 % |
+| Head, 5–8 tokens | 5,564–5,874 | −12.4 to −13.7 % |
+| Head, 9–12 tokens | 8,445–8,820 | −5.1 to −6.5 % |
+| Head, 13–16 tokens | 11,316–11,744 | −13.3 to −14.5 % |
+| 768 × 3,072 Q8 row | 8.0 | −5.8 to −7.3 % |
+| 4,096 and 12,288 × 3,072 Q8 rows | 21.8–54.8 | −0.4 to −1.1 % |
+
+The one-row matvec already streams 64–75 % of the HBM peak. Two or four rows
+per wave were 1–46 % slower. Eight-token head tiles with two rows per lane
+group were 17–39 % slower, since every lane reloads the inputs of all tokens.
+
+In target-only decode with a fixed number of rows, stage 1 fell from 16.15 to
+15.78 ms at five rows and from 19.02 to 18.59 ms at eight. Sweeps took 1.2 and
+1.6 % less time and 0.6 and 2 % less energy. One and four rows, decisions,
+mixed load and three blended streams stayed within their spread. The step
+from four to five rows still adds 4.5 ms to stage 1, so the head explains
+only a tenth of it. All digests matched.
+
+### Fused norm and pack
+
+`pipeline.nemo_fused_pack` lets the mixing RMS norm before each mixer and
+dense FFN also write the unpaired Q8 activations of its output for up to
+16 rows. The next dense projection then skips its own pack kernel. Group
+maxima are exact and the divisor and rounding match `quantize`, so outputs
+are bit-identical. At `1eedfb8` with decode tiles enabled in both arms, stage
+times at one, four and eight rows moved by at most 0.05 ms. Decisions, mixed
+load, three blended streams and the HD image stayed within −1 to +1 % energy.
+**Off by default**: removing one short launch per layer is not measurable.
+
+### Target-only halves
+
+`speculative.nemo_target_only_pipeline` splits target-only decode batches
+into two halves that overlap across the stages within one step, as MTP
+batches already do. In the six-stream transition it raised batch throughput
+from 178 to 189 tokens per second and cut the group time from 8.28 to 7.79 s.
+The two boards then drew 1,995 instead of 1,811 J. The mixed case was
+unchanged. Overlap across consecutive steps would need each half to carry
+its own position through sampling, grammar and cache bookkeeping and was not
+built. **Off by default**, since the faster group costs 10 % more energy.
+
 ### Wide prefill sweeps
 
 **Rejected.** `179cd3f` could run a lone prompt in sweeps of 256 rows and
@@ -4232,6 +4287,16 @@ model precision or consumer policy changed. The synthetic checks
 establish numerical parity and service performance on the stated
 fixtures. Field image recognition accuracy was not evaluated.
 
+### Staged slices
+
+Interruptible encodes run in slices of three layers. Each slice creates its
+copy stream and events and starts without a staged layer. Keeping both across
+slices and staging the first layer of the next slice cut HD encoding from
+5,039 to 4,770 ms at `4d2e298`, compared with `a1497c0`. The three concurrent
+text questions then waited 412–449, 780–1,153 and 740–782 ms instead of
+112–122, 380–407 and 614–620 ms, since the gap between slices no longer left
+room for text. Slices stay unstaged.
+
 ## Vision and text concurrency
 
 The tiled Pixtral path at `4bb64ca` reduced mean response time for
@@ -4262,6 +4327,10 @@ A separate four-image residency probe at `06204fa` found an average
 Choose the idle timeout using available memory and expected reuse.
 
 ## HIP graphs
+
+At `4d2e298` with 160 W per board, graphs replayed 1,350–1,376 times in two
+warm decodes and not at all in cached decisions. Energy changed by +0.4 and
+−0.3 % and CPU time rose by 2 %.
 
 **Keep `pipeline.nemo_decode_graphs = false` as the default.** A long input alone says little
 about the number of repeated decode shapes. Graphs must save enough per
