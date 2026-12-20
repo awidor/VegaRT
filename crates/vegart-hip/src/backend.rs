@@ -752,6 +752,9 @@ pub struct BackendStats {
     pub nemo_sample_d2h_bytes: u64,
     #[serde(default)]
     pub nemo_pipelined_pairs: u64,
+    /// Decode groups collected through the cross-step Stage 0/Stage 1 overlap.
+    #[serde(default)]
+    pub nemo_cross_step_groups: u64,
     #[serde(default)]
     pub nemo_graph_captures: u64,
     /// Cumulative host recording and instantiation time across both stages.
@@ -1001,6 +1004,13 @@ pub trait StageBackend: Send + Sync {
     /// so Stage 0 (GPU 0) on Group B overlaps with Stage 1 (GPU 1) on Group A.
     fn supports_pipelined_decode(&self) -> bool {
         false
+    }
+
+    /// Returns `true` if `BatchPiped` may overlap two disjoint decode groups across steps through
+    /// the staged methods below. Unlike `supports_pipelined_decode` this does not enable
+    /// interleaved prefill or `SoloPw2`. Default: `supports_pipelined_decode`.
+    fn supports_pipelined_batch_decode(&self) -> bool {
+        self.supports_pipelined_decode()
     }
 
     /// Launch Stage 0 asynchronously for a pure-decode/verify group into `replay_bank` (`0` or `1`).

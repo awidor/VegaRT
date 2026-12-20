@@ -295,6 +295,7 @@ struct MockInner {
 pub struct MockStageBackend {
     cfg: MockBackendConfig,
     nano_decode: bool,
+    nano_cross_step: bool,
     inner: Mutex<MockInner>,
 }
 
@@ -349,10 +350,18 @@ impl MockStageBackend {
             }),
             cfg,
             nano_decode: false,
+            nano_cross_step: false,
         })
     }
 
     /// Drive the synchronous Nano policy with the deterministic CPU backend.
+    /// Native Nano decode policy plus the cross-step `BatchPiped` overlap,
+    /// still without interleaved prefill or `SoloPw2`.
+    pub fn with_nano_cross_step(mut self) -> Self {
+        self.nano_cross_step = true;
+        self.with_nano_decode()
+    }
+
     pub fn with_nano_decode(mut self) -> Self {
         self.nano_decode = true;
         self
@@ -962,6 +971,10 @@ impl StageBackend for MockStageBackend {
         !self.nano_decode
     }
 
+    fn supports_pipelined_batch_decode(&self) -> bool {
+        !self.nano_decode || self.nano_cross_step
+    }
+
     fn supports_nano_decode_policy(&self) -> bool {
         self.nano_decode
     }
@@ -1273,12 +1286,16 @@ impl StageBackend for MockStageBackend {
         if inner.prefill_lane.is_some() {
             inner.lane_op_log.push(MockLaneOp::DecodeCollect);
         }
-        inner.stage1_pending.remove(&handle.batch_id).ok_or_else(|| {
+        let outputs = inner.stage1_pending.remove(&handle.batch_id).ok_or_else(|| {
             VegaError::Internal(format!(
                 "mock collect_decode_stage1: unknown batch_id {}",
                 handle.batch_id
             ))
-        })
+        })?;
+        if self.nano_cross_step {
+            inner.stats.nemo_cross_step_groups += 1;
+        }
+        Ok(outputs)
     }
 
     fn finalize_decode_group_verify(

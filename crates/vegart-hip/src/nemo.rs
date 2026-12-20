@@ -10,7 +10,7 @@ use crate::backend::*;
 use crate::{PinnedBuf, ffi};
 use device::{Stage, Tower, Transfer};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use vegart_core::sampling::guard_no_nan_inf;
 use vegart_core::{
@@ -27,7 +27,7 @@ const GDP: usize = (24 * 128 * 64 + 3 * (3072 + 9216 + 4608)) * 4;
 const STATE: [usize; 2] = [17 * GDP, 15 * GDP];
 const STRIDE: [usize; 2] = [4 * 660, 4 * 660 + 1156];
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Batch {
     // Fixed row header followed by consecutive per-sequence page tables.
     // Page offsets are word offsets in this same upload.
@@ -135,6 +135,17 @@ impl Batch {
     }
 }
 
+/// One decode group of the cross-step pipeline. Stage 0 holds at most one
+/// group. Stage 1 rows, work and logits belong to one group from its launch
+/// until collection. Each group owns the verify banks of its own slots.
+#[derive(Debug)]
+struct Staged {
+    id: u64,
+    batch: Batch,
+    inputs: Vec<DecodeSeqInput>,
+    stage1: bool,
+}
+
 #[derive(Debug)]
 struct Inner {
     // Drop copy streams before the stage buffers they reference.
@@ -145,8 +156,41 @@ struct Inner {
     greedy: device::Greedy,
     last_vision: crate::NanoTimings,
     stats: BackendStats,
+    staged: Vec<Staged>,
+    next_group: u64,
+    // A Stage 0 rollback copy may still be queued behind another group.
+    queued_rollback: bool,
 }
 impl Inner {
+    fn idle(&self) -> Result<()> {
+        if self.staged.is_empty() {
+            Ok(())
+        } else {
+            Err(VegaError::Internal("Nano decode group still in flight".into()))
+        }
+    }
+
+    /// Restore the live state of `slot` from verify bank `bank`. Stage 1 is
+    /// idle after collection. On Stage 0 the copy is ordered behind a running
+    /// group of other slots and before the next Stage 0 launch.
+    fn queue_rollback(&mut self, slot: SlotId, bank: usize) -> Result<()> {
+        let [a, z] = &mut self.stages;
+        let base = slot.as_usize() * 4;
+        self.queued_rollback = true;
+        a.state.copy_async(&a.stream, (base + bank) * STATE[0], base * STATE[0], STATE[0])?;
+        z.state.copy(&z.stream, (base + bank) * STATE[1], base * STATE[1], STATE[1])?;
+        z.taps.copy(&z.stream, (slot.as_usize() * 5 + bank) * TAP, slot.as_usize() * 5 * TAP, TAP)
+    }
+
+    fn fence_rollbacks(&mut self) -> Result<()> {
+        if self.queued_rollback {
+            device::select(StageId::Stage0)?;
+            self.stages[0].stream.sync()?;
+            self.queued_rollback = false;
+        }
+        Ok(())
+    }
+
     fn forward(&mut self, b: &Batch) -> Result<()> {
         self.stages[0].upload(b)?;
         self.stages[0].target(b)?;
@@ -382,6 +426,7 @@ pub struct NemoBackend {
     slots: u16,
     blocks: u32,
     inner: Mutex<Inner>,
+    cross_step: AtomicBool,
 }
 impl NemoBackend {
     pub fn new(cfg: &RuntimeConfig) -> Result<Self> {
@@ -404,13 +449,18 @@ impl NemoBackend {
                 greedy: device::Greedy::new()?,
                 last_vision: crate::NanoTimings::default(),
                 stats: BackendStats::default(),
+                staged: Vec::new(),
+                next_group: 0,
+                queued_rollback: false,
             }),
+            cross_step: AtomicBool::new(cfg.speculative.nemo_cross_step_pipeline),
         })
     }
     /// Switch kernel profiles between quiescent loopback trials without
     /// reloading weights. The serving API exposes no reconfiguration route.
     pub fn set_trial_profile(&self, cfg: &RuntimeConfig) -> Result<()> {
         self.quiesce()?;
+        self.cross_step.store(cfg.speculative.nemo_cross_step_pipeline, Ordering::Release);
         let mut state = self.lock();
         state.link = cfg.pipeline.nemo_async_link.then(link::Link::new).transpose()?;
         state.link_min_rows = cfg.pipeline.nemo_async_link_min_rows;
@@ -456,6 +506,7 @@ impl NemoBackend {
         labels: &[u32],
     ) -> Result<MixedBatchOutput> {
         let mut state = self.lock();
+        state.idle()?;
         let mut decoded = Vec::with_capacity(dec.len());
         let mut prompts: Vec<_> = prefill
             .iter()
@@ -651,6 +702,9 @@ impl StageBackend for NemoBackend {
                 ffi::vegart_stage_quiesce(s.device_ordinal())
             })
         });
+        // The runtime abandons every staged group after a quiesce.
+        state.staged.clear();
+        state.queued_rollback = false;
         a.and(b)
     }
     fn execute_prefill_batch(
@@ -699,6 +753,7 @@ impl StageBackend for NemoBackend {
             return Err(VegaError::InvalidLayout("overlapping Nano pipeline slots".into()));
         }
         let mut state = self.lock();
+        state.idle()?;
         let mut outputs = Vec::with_capacity(inputs.len());
         state.forward(&a)?;
         // The link upload has completed. S0 buffers can now be reused,
@@ -712,11 +767,116 @@ impl StageBackend for NemoBackend {
         Ok(outputs)
     }
 
+    fn supports_pipelined_batch_decode(&self) -> bool {
+        self.cross_step.load(Ordering::Acquire)
+    }
+    fn submit_decode_stage0(
+        &self,
+        inputs: &[DecodeSeqInput],
+        replay_bank: u8,
+        _preserve_existing_stage0_backup: bool,
+    ) -> Result<DecodeStage0Handle> {
+        let mut batch = Batch::default();
+        self.append_decode(&mut batch, inputs)?;
+        let mut state = self.lock();
+        if state.staged.iter().any(|g| !g.stage1 || g.batch.slots & batch.slots != 0) {
+            return Err(VegaError::InvalidLayout("overlapping Nano cross-step groups".into()));
+        }
+        // Queued rollbacks of the previous group precede this launch on the
+        // Stage 0 stream.
+        state.stages[0].upload(&batch)?;
+        state.stages[0].target(&batch)?;
+        let id = state.next_group;
+        state.next_group += 1;
+        let handle = DecodeStage0Handle {
+            batch_id: id,
+            replay_bank,
+            total_tokens: batch.rows,
+            num_seqs: inputs.len(),
+            any_multi_decode: inputs.iter().any(|d| d.tokens.len() > 1),
+            all_decode_gpu: inputs.iter().all(|d| d.gpu_sample_rows.is_some()),
+        };
+        state.staged.push(Staged { id, batch, inputs: inputs.to_vec(), stage1: false });
+        Ok(handle)
+    }
+    fn bounce_and_launch_decode_stage1(
+        &self,
+        handle: DecodeStage0Handle,
+    ) -> Result<DecodeStage1Handle> {
+        let mut state = self.lock();
+        let i = state.staged.iter().position(|g| g.id == handle.batch_id && !g.stage1)
+            .ok_or_else(|| VegaError::Internal("unknown Nano Stage 0 group".into()))?;
+        if state.staged.iter().any(|g| g.stage1) {
+            return Err(VegaError::Internal("Nano Stage 1 still owns a group".into()));
+        }
+        let batch = std::mem::take(&mut state.staged[i].batch);
+        if let Err(e) = state.handoff(&batch) {
+            state.staged.remove(i);
+            return Err(e);
+        }
+        let group = &mut state.staged[i];
+        group.batch = batch;
+        group.stage1 = true;
+        Ok(DecodeStage1Handle {
+            batch_id: handle.batch_id,
+            replay_bank: handle.replay_bank,
+            total_tokens: handle.total_tokens,
+            num_seqs: handle.num_seqs,
+            any_multi_decode: handle.any_multi_decode,
+            all_decode_gpu: handle.all_decode_gpu,
+        })
+    }
+    fn collect_decode_stage1(&self, handle: DecodeStage1Handle) -> Result<Vec<DecodeSeqOutput>> {
+        let mut state = self.lock();
+        let i = state.staged.iter().position(|g| g.id == handle.batch_id && g.stage1)
+            .ok_or_else(|| VegaError::Internal("unknown Nano Stage 1 group".into()))?;
+        let Staged { batch, inputs, .. } = state.staged.remove(i);
+        let mut outputs = Vec::with_capacity(inputs.len());
+        drop(state.collect_rows(&batch, &inputs, batch.rows, true, &mut outputs)?);
+        state.stats.nemo_cross_step_groups += 1;
+        Ok(outputs)
+    }
+    fn finalize_decode_group_verify(
+        &self,
+        _replay_bank: u8,
+        decisions: &[SlotVerifyDecision],
+        _defer_stage0_rollback: bool,
+    ) -> Result<()> {
+        let mut rollbacks = Vec::with_capacity(decisions.len());
+        for d in decisions {
+            if let SlotVerifyDecision::Rollback { slot_id, last_kept_idx, .. } = d {
+                if *last_kept_idx >= 3 || slot_id.as_u16() >= self.slots {
+                    return Err(VegaError::InvalidLayout("MTP rollback outside verify banks".into()));
+                }
+                rollbacks.push((*slot_id, last_kept_idx + 1));
+            }
+        }
+        if rollbacks.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.lock();
+        let staged = state.staged.iter().fold(0, |m, g| m | g.batch.slots);
+        if rollbacks.iter().any(|(slot, _)| staged & (1 << slot.as_usize()) != 0) {
+            return Err(VegaError::Internal("Nano rollback for a group in flight".into()));
+        }
+        for (slot, bank) in rollbacks {
+            state.queue_rollback(slot, bank)?;
+        }
+        Ok(())
+    }
+    fn flush_deferred_stage0_rollbacks(&self) -> Result<()> {
+        self.lock().fence_rollbacks()
+    }
+
     fn execute_mixed_batch(&self, batch: &MixedBatchInput) -> Result<MixedBatchOutput> {
         self.execute(&batch.decode_slices, &batch.prefill_slices, None, &[])
     }
     fn draft_dflash2_batch(&self, req: &DraftBatchInput) -> Result<DraftBatchOutput> {
         let mut state = self.lock();
+        // Drafts may overlap a Stage 0 group, never a group owning Stage 1.
+        if state.staged.iter().any(|g| g.stage1) {
+            return Err(VegaError::Internal("Nano draft while Stage 1 is in flight".into()));
+        }
         let mut results: Vec<_> = req
             .slots
             .iter()
@@ -772,6 +932,8 @@ impl StageBackend for NemoBackend {
     }
     fn reset_slot(&self, slot: SlotId) -> Result<()> {
         let mut state = self.lock();
+        // The memset is not ordered on the stage stream.
+        state.fence_rollbacks()?;
         for (s, n) in state.stages.iter_mut().zip(STATE) {
             s.state.clear(slot.as_usize() * 4 * n, n)?;
         }

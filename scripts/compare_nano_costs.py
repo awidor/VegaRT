@@ -474,7 +474,7 @@ def trial(start, advance, cards, profile, case, power_limit=160):
               'cold_tap_drafts', 'nemo_label_h2d_bytes', 'nemo_label_d2h_bytes', 'stage_link_transfers'):
         counts[k] = after['backend'][k] - before['backend'][k]
     for k in ('nemo_logits_wait_us', 'nemo_logits_host_us', 'nemo_greedy_d2h_bytes',
-              'nemo_sample_h2d_bytes', 'nemo_sample_d2h_bytes'):
+              'nemo_sample_h2d_bytes', 'nemo_sample_d2h_bytes', 'nemo_cross_step_groups'):
         if k in after['backend']:
             counts[k] = after['backend'][k] - before['backend'][k]
     for k in ('rollbacks','backoff_skips','mode_transitions','grammar_ff_tokens_accepted'):
@@ -490,7 +490,9 @@ def trial(start, advance, cards, profile, case, power_limit=160):
         if profile.get('energy_mtp') and not counts['mtp_costs']['energy_meter_available']:
             raise AssertionError('dual-MI50 energy meter unavailable on this trial host')
     if 'stable_group_time' in profile:
-        check_stable_trial(profile['stable_group_time'], case, counts['mtp_costs'], details)
+        # Cross-step groups have no synchronous group time to select from.
+        enabled = profile['stable_group_time'] and not profile.get('cross_step')
+        check_stable_trial(enabled, case, counts['mtp_costs'], details)
     advance()
     return digest(answer), dict(details=details, **counts, **costs)
 

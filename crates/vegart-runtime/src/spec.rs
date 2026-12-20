@@ -908,9 +908,11 @@ impl SpecController {
         // If an overlapped Stage 0 group is already running on GPU 0, continue the zero-bubble
         // steady-state pipeline when another runnable group exists, or drain cleanly otherwise!
         if self.in_flight_decode.is_some() {
+            // Native Nano target-only batches must not stay in the MTP pipeline.
             if !self.cfg.enabled
-                || !backend.supports_pipelined_decode()
+                || !backend.supports_pipelined_batch_decode()
                 || decoding_indices.len() < 2
+                || self.pause_nano_mtp(backend, decoding_indices.len())
             {
                 return self.drain_in_flight_decode(backend, hicache, active);
             }
@@ -1028,7 +1030,7 @@ impl SpecController {
                 draft_per_slot,
                 ..
             } => {
-                if backend.supports_pipelined_decode() && group_a_slots > 0 && group_a_slots < decoding_indices.len() {
+                if backend.supports_pipelined_batch_decode() && group_a_slots > 0 && group_a_slots < decoding_indices.len() {
                     self.note_step_start(StepPeriodKind::BatchPiped);
                     return self.step_batch_piped_cold_start(
                         backend,
@@ -2345,8 +2347,10 @@ impl SpecController {
         // synchronous decode. Grammar and allocator limits keep their previous policy.
         let width = runnable_indices.len();
         let cap = max_draft_per_slot.min(3);
+        let piped = backend.supports_pipelined_decode()
+            || (backend.supports_pipelined_batch_decode() && matches!(self.mode, ExecMode::BatchPiped { .. }));
         let measure_cost = self.nano_cost_metrics && backend.supports_nano_decode_policy()
-            && !backend.supports_pipelined_decode() && !matches!(self.mode, ExecMode::MixedBatch { .. });
+            && !piped && !matches!(self.mode, ExecMode::MixedBatch { .. });
         let stable_only = self.cfg.nemo_mtp_stable_group_time;
         let policy_enabled = self.cfg.nemo_mtp_cost_feedback || (stable_only && stable_time_group(self.mode, width));
         let eligible = measure_cost && policy_enabled && cap > 0

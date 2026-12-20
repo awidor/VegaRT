@@ -510,6 +510,55 @@ fn cancelled_member_does_not_disturb_its_batch() {
 }
 
 #[test]
+fn nano_cross_step_groups_keep_parity_and_still_pause_at_four() {
+    let mut cfg = burst_cfg();
+    cfg.configure_nemo("nemo.pack".into());
+    cfg.speculative.nemo_adaptive_mtp = true;
+    cfg.speculative.nemo_target_only_at = 4;
+    cfg.speculative.nemo_batch_mode = 3;
+    cfg.speculative.nemo_mtp_stable_group_time = true;
+    cfg.speculative.nemo_cross_step_pipeline = true;
+    cfg.scheduler.nemo_first_decode_immediate = true;
+    cfg.scheduler.decode_steps_per_prefill_chunk = 1;
+    let backend = MockStageBackend::new(backend_cfg()).unwrap().with_nano_cross_step();
+    let mut exec = StageExecutor::new(cfg, Arc::new(backend)).unwrap();
+    let mut streams = Vec::new();
+    let mut submit = |exec: &mut StageExecutor<MockStageBackend>, count, budget| {
+        for _ in 0..count {
+            let id = streams.len() + 1;
+            let r = text(prompt(12, 40 + id), vec![], budget);
+            let (req, rx) = request(id as u64, &r);
+            exec.submit(req).unwrap();
+            streams.push((r, rx));
+        }
+    };
+    submit(&mut exec, 3, 96);
+    for _ in 0..12 {
+        exec.step().unwrap();
+    }
+    let status = exec.status();
+    assert!(status.backend.nemo_cross_step_groups > 0);
+    // Overlapped groups have no synchronous group time to select from.
+    assert_eq!(status.spec.nano_mtp_costs.policy_windows, 0);
+
+    // A fourth decoder still pauses MTP, then the triple resumes overlapping.
+    submit(&mut exec, 1, 3);
+    let mut paused = false;
+    for _ in 0..8 {
+        exec.step().unwrap();
+        paused |= exec.status().spec.nano_target_only_steps > 0;
+    }
+    assert!(paused);
+    let resumed = exec.status().backend.nemo_cross_step_groups;
+    exec.run_until_idle(512).unwrap();
+    exec.audit_invariants().unwrap();
+    assert!(exec.status().backend.nemo_cross_step_groups > resumed);
+    for (r, mut rx) in streams {
+        assert_parity(&collect(&mut rx), &cold(&r), "Nano cross-step groups");
+    }
+}
+
+#[test]
 fn nano_pair_requalifies_after_a_four_decoder_pause() {
     let mut cfg = burst_cfg();
     cfg.configure_nemo("nemo.pack".into());

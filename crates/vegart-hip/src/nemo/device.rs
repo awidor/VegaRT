@@ -176,6 +176,8 @@ pub(super) trait Transfer {
     fn put<T: PodZeroable>(&mut self, stream: &HipStream, off: usize, src: &[T]) -> Result<()>;
     fn get<T: PodZeroable>(&self, stream: &HipStream, off: usize, dst: &mut [T]) -> Result<()>;
     fn copy(&mut self, stream: &HipStream, src: usize, dst: usize, len: usize) -> Result<()>;
+    /// Device-local copy ordered on `stream`, without a host wait.
+    fn copy_async(&mut self, stream: &HipStream, src: usize, dst: usize, len: usize) -> Result<()>;
     fn clear(&mut self, off: usize, len: usize) -> Result<()>;
 }
 pub(super) fn select(stage: StageId) -> Result<()> {
@@ -244,6 +246,21 @@ impl Transfer for DeviceBuf<u8> {
                 ffi::VEGA_MEMCPY_D2D,
             )
         }
+    }
+    fn copy_async(&mut self, s: &HipStream, src: usize, dst: usize, n: usize) -> Result<()> {
+        region(self, src, n)?;
+        region(self, dst, n)?;
+        // SAFETY: both ranges lie in this device buffer. Device memory is
+        // released only after the stage streams have completed.
+        check_status("nemo_copy", unsafe {
+            ffi::vegart_memcpy_async(
+                self.as_mut_device_ptr().add(dst).cast(),
+                self.as_device_ptr().add(src).cast(),
+                n,
+                ffi::VEGA_MEMCPY_D2D,
+                s.raw(),
+            )
+        })
     }
     fn clear(&mut self, off: usize, len: usize) -> Result<()> {
         region(self, off, len)?;

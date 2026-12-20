@@ -72,6 +72,7 @@ struct Profile {
     gpu_grammar: Option<bool>,
     target_only_at: Option<usize>,
     target_pipeline: Option<bool>,
+    cross_step: Option<bool>,
     adaptive_mtp: Option<bool>,
     cost_mtp: Option<bool>,
     stable_group_time: Option<bool>,
@@ -209,6 +210,9 @@ impl Profile {
         }
         if let Some(enabled) = self.target_pipeline {
             cfg.speculative.nemo_target_only_pipeline = enabled;
+        }
+        if let Some(enabled) = self.cross_step {
+            cfg.speculative.nemo_cross_step_pipeline = enabled;
         }
         if let Some(enabled) = self.timings {
             cfg.pipeline.nemo_timings = enabled;
@@ -458,6 +462,7 @@ mod tests {
             gpu_grammar: None,
             target_only_at: None,
             target_pipeline: None,
+            cross_step: None,
             adaptive_mtp: None,
             cost_mtp: None,
             stable_group_time: None,
