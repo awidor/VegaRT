@@ -99,6 +99,29 @@ not interleaved, so small differences can include drift.
 These cases mostly decode. They say nothing about the cost of the lower
 limit for long prefills or images.
 
+**Power limit series.** At `6433a9a` with the production profile, both
+boards ran at 180, 170, 160, 150, 140 and 125 W, twice per limit in the
+order 160 to 125 W and back, fixed high DPM. All 96 runs matched the
+reference digests. Energy is the integral of both board sensors during each
+workload; idle and tail power do not depend on the limit and are excluded.
+
+| Limit per board | Energy, mean of 8 workloads | Range | Time, mean of 7 | Range | Peak junction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 180 W | +5.4 % | 0 to +7.4 % | −2.2 % | −3.5 to +0.4 % | 87 °C |
+| 170 W | +3.5 % | −0.1 to +7.3 % | −0.7 % | −1.9 to +0.6 % | 83 °C |
+| **160 W** | reference | | reference | | 80 °C |
+| 150 W | −3.1 % | −6.3 to −1.0 % | +1.9 % | −0.3 to +3.5 % | 78 °C |
+| 140 W | −5.5 % | −7.7 to −3.6 % | +3.8 % | +0.9 to +5.9 % | 75 °C |
+| 125 W | −10.8 % | −13.5 to −8.7 % | +8.3 % | +2.6 to +11.7 % | 71 °C |
+
+The workloads are those of the table above except eight streams. The cold
+prompt's elapsed time was bimodal and is left out of the time mean. A single
+384-token stream stayed within 1 % of its 160 W time down to 140 W and lost
+2.6 % at 125 W, for 4.9 and 9.0 % less energy. The tool dialogue (+10.2 %)
+and the HD image (+11.7 %) slowed most at 125 W. The second board averaged
+1–14 W above each limit under load, and single one-second samples of
+`power1_input` exceeded every limit.
+
 **Stage time by decode width.** Target-only decode with a constant number of
 rows, two runs per width, 120 or more launches per run. The final column is
 the ideal throughput ratio of two half groups that alternate between the
