@@ -2016,6 +2016,144 @@ for throughput-oriented service until tested with sustained
 arrivals. The bounded probe can miss candidates beyond the scanning
 budget and cannot guarantee successful disk validation.
 
+### Sustained mixed arrivals and activity polling
+
+The reference was `40ce6d1` on two gfx906 32 GiB cards at 180 W each.
+The candidate skips repeated copies and RAM-prefix construction for requests
+already checked against the L3 index in the current solo prefill slice.
+It also exposes the compact activity snapshot. The comparisons used eight
+shared slots, a 1,048,576-token context limit, parallel vision, GPU timings,
+a private reopened L3, and greedy inference with thinking off. Clocks were
+in automatic mode. Each comparison used a private loopback server and
+exclusive device memory.
+
+The [arrival driver](scripts/compare_nano_sustained.py) submits by wall-clock
+schedule even when all client workers are occupied. Its latency includes
+time waiting for a worker. For the width sweep, 32 requests arrived 120 ms
+apart. Each block of eight contained one long text, one distinct image,
+four one-token queries with a preseeded prefix, and two one-token queries
+with a new first token. Eight distinct disk prefixes were used twice.
+For the longer workload, 80 requests arrived 500 ms apart with up to 24
+client workers. Its 40 preseeded prefixes were each used once. Queries
+with a new first token have no matching published key. They do not
+increment the failed disk-read counter.
+
+```sh
+python3 scripts/compare_nano_sustained.py --config "$NANO_CONFIG" \
+  --binary "$TRIAL" --hardware "$HARDWARE_PROBE" --rounds 2
+python3 scripts/compare_nano_sustained.py --config "$NANO_CONFIG" \
+  --binary "$TRIAL" --hardware "$HARDWARE_PROBE" --width 24 --count 80 \
+  --interval .5 --idle 2048 --rounds 1 --activity-path /v1/status/activity
+python3 scripts/compare_nano_activity.py --config "$NANO_CONFIG" \
+  --binary "$TRIAL" --hardware "$HARDWARE_PROBE"
+```
+
+For the 80-request workload, run the reference and candidate binaries in
+ABBA order. Select `/v1/status` on the reference. The width sweep uses the
+reference binary with idle budgets of 2,048 and 1,024 tokens in ABBA order.
+Both keep the decoding prefill budget at 128 and perform two decode steps.
+Measure elapsed time through queue drain, server CPU time, and integrated
+combined board power. Board energy excludes host power. Power was sampled
+every 100 ms, or 50 ms for the complete eight-client run. An earlier
+partial single-client run stopped on a device telemetry read error and
+was excluded from the width comparison.
+
+**Activity polling.** Four alternating pairs on the same candidate server
+returned identical idle counters. With 32 reads at 250 ms intervals the
+full response carried 489,344 bytes and the compact response carried
+1,312 bytes, excluding HTTP headers. Median server CPU time was 20 vs
+15 ms with 10 ms accounting resolution. Board energy was 271.8 vs
+271.5 J over 7.75 seconds, with overlapping ranges. For 400 consecutive
+reads, median server CPU was 180 vs 40 ms, wall time 434 vs 184 ms and
+payload 6,116,800 vs 16,400 bytes. The continuously polling consumer thus
+avoids serializing and parsing unrelated diagnostic fields. The fixed-rate
+experiment did not resolve an idle board-energy saving.
+
+**Sustained arrivals.** Each run finished all 80 requests, restored the
+40 disk prefixes, processed 35,699 prefill tokens, generated 110 output
+tokens, and published 2,694 MiB. KV and recurrent-state D2H traffic
+was 248 and 3,290 MiB. Stage 0 spent 45.50–45.53 s on prefill plus
+13.35–13.62 s on vision, stage 1 spent 35.57–35.60 s on prefill.
+The per-stage intervals can overlap. The observer saw up to 24
+outstanding sequences. All four runs had identical per-request signatures.
+
+| Metric | Reference range | Candidate range |
+| --- | ---: | ---: |
+| Elapsed | 60.69–60.81 s | 60.76–60.98 s |
+| Tasks/s | 1.316–1.318 | 1.312–1.317 |
+| p95 scheduled arrival to finish | 29.15–29.90 s | 29.83–30.05 s |
+| Server CPU | 54.60–55.09 s | 54.70–54.71 s |
+| Board J/task | 202.15–202.76 | 202.49–202.80 |
+| Board J/output token | 147.02–147.46 | 147.26–147.49 |
+| Cumulative activity payload | 4.046–4.047 MB | 10.30–10.34 kB |
+
+One read-only external hardware monitor remained active at about 1 Hz.
+Busy and clock samples from three complete eight-client trials in automatic
+mode put mean device utilization at 78–81% and 56–66%. Observed core
+states ranged from 925 to 1,725 MHz. Idle readings after GPU release
+were around 18–21 W per board at 925 MHz core / 350 MHz memory.
+Whole-host energy and CPU package energy were unavailable.
+
+
+**Client width sweep.** Each cell lists the 2,048 / 1,024 idle budget.
+Class latencies are medians within a run, then medians across the two
+runs per arm. “Warm prefix” includes eight initial disk hits and their
+later in-memory reuses. The 32 request signatures agreed across all 32
+runs. Each run processed 13,934 prefill tokens, generated 44 output tokens,
+transferred 97.0 MiB of KV D2H and published 1,093.6 MiB to L3.
+
+| Clients | Warm prefix s | Cold s | Image s | Long text s | Drain s | CPU s | Board J/task |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 11.40 / 11.23 | 11.69 / 11.51 | 12.07 / 11.85 | 10.47 / 10.33 | 24.01 / 23.67 | 13.68 / 13.32 | 198.23 / 199.65 |
+| 2 | 9.51 / 10.02 | 10.22 / 10.48 | 13.40 / 14.00 | 10.96 / 11.29 | 22.86 / 23.09 | 18.00 / 21.39 | 194.15 / 195.28 |
+| 3 | 11.68 / 9.26 | 10.95 / 10.12 | 14.57 / 13.55 | 11.00 / 12.50 | 23.11 / 22.90 | 19.02 / 22.88 | 193.00 / 195.21 |
+| 4 | 10.75 / 9.07 | 11.68 / 9.44 | 15.12 / 13.53 | 11.61 / 14.94 | 23.02 / 23.07 | 18.86 / 24.04 | 191.16 / 193.29 |
+| 5 | 10.94 / 8.80 | 12.39 / 10.17 | 14.22 / 11.29 | 13.09 / 16.83 | 23.08 / 23.49 | 19.41 / 24.39 | 191.25 / 196.11 |
+| 6 | 8.71 / 6.07 | 10.21 / 8.16 | 11.89 / 9.22 | 16.60 / 19.59 | 23.53 / 23.13 | 19.87 / 23.51 | 193.31 / 195.24 |
+| 7 | 8.39 / 5.09 | 11.42 / 8.12 | 13.83 / 7.32 | 14.87 / 19.87 | 23.09 / 23.31 | 19.57 / 23.19 | 192.35 / 196.81 |
+| 8 | 9.26 / 4.29 | 9.70 / 6.89 | 13.09 / 8.53 | 17.65 / 20.07 | 22.97 / 23.18 | 18.82 / 22.98 | 192.11 / 195.40 |
+
+At widths 3–8 the smaller idle budget consistently improved median latency
+for primed inputs while delaying long text. At seven clients the long
+text median increased by 5.00 s. At widths 2–8 server CPU work rose
+18–28% and median board energy rose 0.6–2.5%. Individual energy windows
+overlap. The maximum scheduled-arrival latency across these finite runs
+was 21.4 s. The operating profile retains the 2,048 idle budget.
+
+**Repeated miss cost.** A CPU-only release microbenchmark filled the
+command queue with synthetic misses against an empty RAM radix. After
+the initial indexed check, six alternating pairs of 2,000 later-boundary
+calls compared repeating RAM work with retaining the slice mask.
+Median ns/call fell from 508 to 26 (one 449-token request), 11,710 to 43
+(four × 2,049), and 70,506 to 43 (four × 8,192). The largest control
+ranged from 68,457 to 72,044 ns. This isolates the callback, including
+the queue lock. The mixed end-to-end trials above did not resolve a
+server CPU or board-energy gain from that change.
+
+Run the fixture in a disposable checkout to access the private queue:
+
+```sh
+trial_dir=$(mktemp -d)
+git archive HEAD | tar -xf - -C "$trial_dir"
+cat scripts/bench_short_arrival_misses.rs >> "$trial_dir/crates/vegart-runtime/src/engine.rs"
+cargo test --release --manifest-path "$trial_dir/Cargo.toml" -p vegart-runtime \
+  --lib time_repeated_short_arrival_misses -- --ignored --nocapture
+```
+
+**Parity and selection.** Workspace Clippy with and without HIP, workspace
+and profile tests, the 876-kernel zero-spill audit and 13 GPU tests passed.
+Five end-to-end paths had zero logprob difference. Sampling, concurrent
+seeded requests, structured decisions in both label orders, vision and
+parked/radix/L2/reopened L3 paths passed. One synthetic two-turn
+thinking/tools pair per binary matched exactly. The second turn reused
+17,656 tokens, generated 290 tokens, and measured 83.7/83.9 decode tok/s
+and 11.95/11.92 ms ITL. Overall speculative acceptance was 69.2/69.0%.
+The binaries transferred the same 117.45 MiB KV and 633.94 MiB state
+D2H in that dialogue. The within-slice skip applies to the existing
+early L3 admission policy. No scheduler setting change is required.
+The compact activity endpoint is available to polling clients. The
+full diagnostic endpoint remains available for clients requiring it.
+
 ### Matched inference and cache comparison
 
 [Paired replay](scripts/compare_nano_pair.py) of the combined changes.

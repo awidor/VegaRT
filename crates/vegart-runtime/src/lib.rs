@@ -18,7 +18,7 @@ pub mod spec;
 pub mod vision_ctrl;
 
 pub use dpm::{DpmController, DpmDriver, DpmLevel, MockDpmDriver};
-pub use engine::{EngineHandle, EngineStatus, SequenceStream, VegaEngine};
+pub use engine::{EngineActivity, EngineHandle, EngineStatus, SequenceStream, VegaEngine};
 pub use executor::{ExecutorStatus, StageExecutor};
 pub use grammar_trait::{GrammarConstraint, GrammarStatus};
 pub use prefill::{CoalescedPrefillPlanner, PrefillBatchPlan};

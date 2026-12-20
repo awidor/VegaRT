@@ -63,8 +63,8 @@ def process_usage():
     return cpu_ms, rss
 
 
-def window(cards, fn):
-    with power(cards) as samples:
+def window(cards, fn, power_interval=.05):
+    with power(cards, power_interval) as samples:
         cpu, rss = process_usage()
         start = time.time()
         result = fn()

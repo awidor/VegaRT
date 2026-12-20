@@ -97,6 +97,14 @@ fn effective_dpm_level(engine_level: DpmLevel) -> DpmLevel {
     }
 }
 
+/// Demand counters without serializing the full diagnostic snapshot.
+pub async fn activity_handler(State(state): State<AppState>) -> impl IntoResponse {
+    match state.engine.activity() {
+        Ok(activity) => Json(activity).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
 /// `GET /v1/status`
 pub async fn status_handler(State(state): State<AppState>) -> impl IntoResponse {
     match state.engine.status().await {

@@ -251,8 +251,11 @@ include checkpoints normally written only at eviction. Compare actual
 **Queued text before a read.** With `scheduler.nemo_yield_l3_arrival`,
 the bounded short-arrival scan can also consult published L3 keys
 after releasing the command lock. The actor is the only consumer.
-A local bitset avoids repeating a request's L3 probe in one prefill
-slice. For input length N and usable RAM prefix R, probe indexed
+A slice-local bitset records requests already checked in the published
+index. Their RAM prefix and queue position stay fixed while the actor
+executes that slice. Later device boundaries skip the token copy, prefix
+construction and RAM lookup for those requests. They still consume their
+place in the four-prompt and 32,768-token search budgets. For input length N and usable RAM prefix R, probe indexed
 lengths from max(N minus the short limit, R plus the configured
 minimum gain) through N minus one. The gain floor is one block.
 An incremental hash includes the model, layout and KV format.

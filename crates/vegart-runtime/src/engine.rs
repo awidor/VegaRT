@@ -14,6 +14,13 @@ use vegart_hip::StageBackend;
 use crate::executor::{ExecutorStatus, StageExecutor};
 use crate::sequence::{InferenceRequest, SequenceEvent};
 
+#[derive(Debug, serde::Serialize)]
+pub struct EngineActivity {
+    pub in_flight: usize,
+    pub requests: u64,
+    pub encoding: usize,
+}
+
 pub type EngineStatus = ExecutorStatus;
 
 // The command owns the lease: a disconnected HTTP client must not
@@ -131,6 +138,7 @@ impl CommandQueue {
         let q = self.queue.try_lock().ok()?;
         let mut probes = Vec::new();
         let mut budget = 32_768;
+        let mut candidates = 0;
         let mut images = false;
         for (i, cmd) in q.iter().take(64).enumerate() {
             let EngineCommand::Submit { req, reply, .. } = cmd else { continue };
@@ -145,9 +153,15 @@ impl CommandQueue {
             if (1..=limit).contains(&n) {
                 return Some(ShortArrival::Text);
             }
-            if cache.is_some() && n > limit && n <= budget && probes.len() < 4 {
-                probes.push((1u64 << i, req.prompt_tokens.clone(), req.cancel_flag.clone()));
+            if cache.is_some() && n > limit && n <= budget && candidates < 4 {
+                candidates += 1;
                 budget -= n;
+                let bit = 1u64 << i;
+                // The actor cannot change RAM prefixes or pop commands inside this slice.
+                // Keep the search bounds identical even when an old miss needs no copy.
+                if checked.get() & bit == 0 {
+                    probes.push((bit, req.prompt_tokens.clone(), req.cancel_flag.clone()));
+                }
             }
         }
         drop(q);
@@ -159,7 +173,7 @@ impl CommandQueue {
             if tokens.len().saturating_sub(ram) <= limit {
                 return Some(ShortArrival::Text);
             }
-            if let Some(gain) = l3_gain.filter(|_| !images && indexed.is_none() && checked.get() & bit == 0) {
+            if let Some(gain) = l3_gain.filter(|_| !images && indexed.is_none()) {
                 checked.set(checked.get() | bit);
                 if cache.peek_short_l3(&atoms, ram, limit, gain) && !cancel.load(Ordering::Acquire) {
                     indexed = Some(ShortArrival::Indexed);
@@ -429,6 +443,20 @@ impl EngineHandle {
             observation,
             rx: event_rx,
             cancel_flag,
+        })
+    }
+
+    /// Small demand snapshot for external clock controllers.
+    pub fn activity(&self) -> Result<EngineActivity> {
+        if !self.engine_alive.load(Ordering::Acquire) {
+            return Err(VegaError::Internal("engine loop stopped".into()));
+        }
+        let st = self.latest_status.read()
+            .map_err(|_| VegaError::Internal("status lock poisoned".into()))?;
+        Ok(EngineActivity {
+            in_flight: st.active_sequences + st.waiting_sequences,
+            requests: st.total_requests_submitted,
+            encoding: self.encoding.load(Ordering::Acquire),
         })
     }
 

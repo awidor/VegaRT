@@ -78,6 +78,7 @@ pub fn build_router_with_groups(
             post(anthropic::count_tokens_handler),
         )
         .route("/v1/status", get(status::status_handler))
+        .route("/v1/status/activity", get(status::activity_handler))
         .route("/v1/status/history", get(status::history_handler))
         .route("/props", get(status::props_handler))
         .route("/slots", get(status::slots_handler))

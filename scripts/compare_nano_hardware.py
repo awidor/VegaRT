@@ -27,7 +27,7 @@ def integrate(samples):
 
 
 @contextlib.contextmanager
-def power(cards):
+def power(cards, interval=.05):
     files = []
     for c in cards:
         path = Path("/sys/bus/pci/devices") / c["pci"].lower()
@@ -46,7 +46,7 @@ def power(cards):
             samples.append((time.monotonic(), watts))
             if stop.is_set():
                 break
-            stop.wait(.05)
+            stop.wait(interval)
 
     with concurrent.futures.ThreadPoolExecutor(1) as pool:
         future = pool.submit(sample)

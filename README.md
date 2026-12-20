@@ -132,7 +132,10 @@ Measured on 2× AMD MI50 32GB (`180 W`, `IQ3_S` + `k8v4`, `T = 1.0`, `top_p = 0.
 ## Endpoints
 
 - **Inference:** `/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/models`
-- **Status & UI:** `/` (monitor UI), `/health`, `/props`, `/slots`, `/v1/status`, `/v1/status/history`, `/metrics`
+- **Status & UI:** `/` (monitor UI), `/health`, `/props`, `/slots`, `/v1/status`, `/v1/status/activity`, `/v1/status/history`, `/metrics`
+  Clock controllers can poll `GET /v1/status/activity` for `in_flight` (active plus waiting sequences),
+  `encoding` (outstanding image work) and `requests` (submitted requests since startup).
+  The endpoint uses the same access policy as `/v1/status`.
 
 ### Chat options
 
