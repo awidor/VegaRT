@@ -18,9 +18,9 @@ from compare_nano_hardware import concurrent_image, jpeg
 from compare_nano_inference import graph_trial
 from compare_nano_load import digest, overlap_trial, stream_group, workloads
 from compare_nano_q8 import tools
-from compare_nano_resources import process_usage
+from compare_nano_resources import arrival, process_usage
 from compare_prefill import body, check_cache, complete, profiles, status
-from nano_hardware import probe
+from nano_hardware import check_power, probe
 from verify_and_bench import http_json, http_stream_chat
 
 PROFILE = dict(
@@ -33,15 +33,16 @@ PROFILE = dict(
     short_us_per_mib=8000, short_max_tokens=63,
 )
 
+# Single-token labels in the native Nano vocabulary; responses verify both.
+LABELS = {'Yes': 26875, 'No': 4513}
 
-def paths(cards):
+
+def paths(cards, power_limit):
+    check_power(cards, power_limit)
     devices = [Path('/sys/bus/pci/devices') / c['pci'].lower() for c in cards]
     result = []
     for device in devices:
         hwmon, = device.glob('hwmon/hwmon*/power1_input')
-        cap = int(hwmon.with_name('power1_cap').read_text())
-        if cap != 180_000_000:
-            raise AssertionError(f'expected 180 W, got {cap}')
         result.append((hwmon, device / 'gpu_busy_percent', device / 'mem_info_vram_used'))
     return result
 
@@ -61,8 +62,8 @@ def integral(times, values, start, end):
 
 
 @contextmanager
-def sample(cards, capture_clocks=False):
-    files = paths(cards)
+def sample(cards, capture_clocks=False, power_limit=160):
+    files = paths(cards, power_limit)
     pid, = Path("/proc/thread-self/children").read_text().split()
     proc = Path("/proc") / pid
     page = os.sysconf("SC_PAGE_SIZE")
@@ -71,6 +72,7 @@ def sample(cards, capture_clocks=False):
         return {k.rstrip(":"): int(v) for k, v in (line.split() for line in (proc / "io").read_text().splitlines())}
 
     samples = []
+    read_errors = 0
     stop, ready = threading.Event(), threading.Event()
     result = {}
 
@@ -82,8 +84,18 @@ def sample(cards, capture_clocks=False):
             return None
 
     def loop():
+        nonlocal read_errors
         while True:
-            vals = [[int(f.read_text()) if f.exists() else None for f in card] for card in files]
+            try:
+                vals = [[int(f.read_text()) if f.exists() else None for f in card] for card in files]
+            except OSError:
+                # The SMU can reject an isolated read. Retry promptly, report
+                # the count, and stop if the sensors remain unavailable.
+                read_errors += 1
+                if read_errors > 20:
+                    raise
+                time.sleep(.01)
+                continue
             rss = int((proc / "statm").read_text().split()[1]) * page
             clocks = [[active_clock(card[1].parent / name) for name in ('pp_dpm_sclk', 'pp_dpm_mclk')]
                       for card in files] if capture_clocks else None
@@ -113,7 +125,8 @@ def sample(cards, capture_clocks=False):
             wall_ms=(end - start) * 1000, cpu_ms=cpu_end - cpu,
             rss_start=rss, rss_end=rss_end,
             rss_peak_bytes=max(rss, rss_end, *(value for _, _, value, _ in samples)),
-            samples=len(times), read_bytes=io_end['read_bytes'] - io_start['read_bytes'],
+            samples=len(times), sensor_read_errors=read_errors, power_limit_w=power_limit,
+            read_bytes=io_end['read_bytes'] - io_start['read_bytes'],
             write_bytes=io_end['write_bytes'] - io_start['write_bytes'],
         )
         for i in range(len(files)):
@@ -139,7 +152,7 @@ def sample(cards, capture_clocks=False):
                     phases[name] = phase
                 turns.append(phases)
             result['turn_board_energy_and_clocks'] = turns
-    paths(cards)
+    check_power(cards, power_limit)
 
 
 def wait_for_load(url, before, active, generated, pending):
@@ -172,7 +185,82 @@ def stream_gap_stats(replies):
     return timing
 
 
+def stage_window(first, last, rows):
+    """GPU time per target launch while the number of decode rows is constant."""
+    a, b = first['backend'], last['backend']
+    sweeps = b['decode_sweeps'] - a['decode_sweeps']
+    tokens = b['decode_tokens_total'] - a['decode_tokens_total']
+    if sweeps < 32 or tokens != sweeps * rows or b['draft_passes'] != a['draft_passes']:
+        raise AssertionError(f'expected {rows} target rows per sweep, got {tokens}/{sweeps}')
+    if b['prefill_sweeps'] != a['prefill_sweeps']:
+        raise AssertionError('prefill inside the decode window')
+    result = dict(rows=rows, sweeps=sweeps)
+    for i, (old, new) in enumerate(zip(a['nemo_timings'], b['nemo_timings'])):
+        count = new['decode']['count'] - old['decode']['count']
+        if count < 32 or new['skipped'] != old['skipped']:
+            raise AssertionError('incomplete stage timing')
+        result[f's{i}_ms'] = (new['decode']['sum_ms'] - old['decode']['sum_ms']) / count
+    return result
+
+
+def alternating_bound(stage_ms):
+    """Ideal throughput ratio of two alternating half groups to serial stages.
+
+    Transfer, readback and host time are excluded, so a measured engine gain
+    must be smaller. Values near one rule the scheduler change out.
+    """
+    result = {}
+    for n, (s0, s1) in sorted(stage_ms.items()):
+        a, b = (n + 1) // 2, n // 2
+        if not b or a not in stage_ms or b not in stage_ms:
+            continue
+        (a0, a1), (b0, b1) = stage_ms[a], stage_ms[b]
+        result[n] = (s0 + s1) / max(a0 + b0, a1 + b1, a0 + a1, b0 + b1)
+    return result
+
+
 def workload(url, before, case):
+    if case.startswith('stages-'):
+        n = int(case.split('-')[1])
+        requests = workloads(before['model_id'], n, 'greedy', 192, 851)
+        with ThreadPoolExecutor(n) as pool:
+            pending = stream_group(pool, url, requests)
+            wait_for_load(url, before, n, 24 * n, pending)
+            first, begin = status(url), time.monotonic()
+            wait_for_load(url, before, n, 144 * n, pending)
+            last, end = status(url), time.monotonic()
+            replies = [f.result() for f in pending]
+        details = summarize(replies)
+        details['stage_window'] = stage_window(first, last, n)
+        details['stage_window']['sweep_wall_ms'] = (end - begin) * 1000 / details['stage_window']['sweeps']
+        return [signature(r) for r in replies], details
+    if case == 'arrival':
+        answer, details, _ = arrival(url, before, 'late-450')
+        return answer, details
+    if case == 'decision':
+        # Label queries as sent by a local decision gateway: one output token,
+        # fixed IDs and a loopback hint to checkpoint the shared long state.
+        state = [dict(role='system', content='Read the state and choose the best option.'),
+                 dict(role='user', content='Context:' + ' green' * 2304 + '\nCustomer message: I was charged twice for my order.')]
+        answers, times, cached = [], [], []
+        for question in ('Does the customer report a billing issue?', 'Is this about a broken screen?'):
+            result, ms = http_json(url, '/v1/chat/completions', dict(
+                model=before['model_id'], max_tokens=1, temperature=0, logprobs=True, top_logprobs=1,
+                allowed_token_ids=list(LABELS.values()),
+                messages=state + [dict(role='user', content=question + ' Answer Yes or No.')],
+                chat_template_kwargs=dict(enable_thinking=False, shared_prefix=True)), timeout=60)
+            entry, = result['choices'][0]['logprobs']['content']
+            if {t['token']: t['token_id'] for t in entry['top_logprobs']} != LABELS:
+                raise AssertionError('unexpected label tokens')
+            answers.append([entry['token'], sorted((t['token'], t['logprob']) for t in entry['top_logprobs'])])
+            times.append(ms)
+            cached.append(result['usage']['prompt_tokens_details']['cached_tokens'])
+            check_cache(url, before, len(answers))
+        if [a[0] for a in answers] != ['Yes', 'No']:
+            raise AssertionError('incorrect decision')
+        if cached[0] or cached[1] < 2304:
+            raise AssertionError(f'missing decision prefix reuse: {cached}')
+        return answers, dict(cold_ms=times[0], warm_ms=times[1], cached=cached[1])
     if case == 'stagger-3':
         requests = workloads(before['model_id'], 3, 'blend', 96, 851)
         # Admit a slightly longer first input, then submit both neighbours
@@ -308,6 +396,8 @@ def workload(url, before, case):
         return overlap_trial(url, before, PROFILE, 2304, 96, 851, decoders=3, delay_ms=80)
     if case == 'vision':
         return concurrent_image(url, before['model_id'], 640, 1.12)[:2]
+    if case == 'vision-hd':
+        return concurrent_image(url, before['model_id'], 1280, 4.6)[:2]
     if case == 'tools':
         with patch.dict(verify.AGENT_SAMPLING, {'reasoning_effort':'high'}):
             return tools(url, before, detailed=True)
@@ -351,10 +441,10 @@ def workload(url, before, case):
     raise ValueError(case)
 
 
-def trial(start, advance, cards, profile, case):
+def trial(start, advance, cards, profile, case, power_limit=160):
     url = start(profile)
     before = check_server(url)
-    with sample(cards, capture_clocks=case == 'tools') as costs:
+    with sample(cards, capture_clocks=case == 'tools', power_limit=power_limit) as costs:
         answer, details = workload(url, before, case)
         if case == 'tools':
             costs['turn_intervals'] = [turn.pop('interval') for turn in details['turns']]
@@ -422,14 +512,16 @@ def check_stable_trial(enabled, case, costs, details):
 
 
 def after_count(case):
-    if case.startswith(('blend-','dense-','count-')):
+    if case.startswith(('blend-','dense-','count-','stages-')):
         return int(case.split('-')[-1])
-    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3,'replace-2':3}.get(case, 1)
+    return {'mixed':6,'vision':4,'vision-hd':4,'arrival':2,'decision':2,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3,'replace-2':3}.get(case, 1)
 
 
 def arms(suite):
     if suite == 'engine':
         return [('baseline', {})]
+    if suite == 'stages':
+        return [('target', {'mtp':0})]
     if suite == 'mtp':
         return [('adaptive', {}), ('cap1', {'cap':1}), ('cap2', {'cap':2}), ('target', {'mtp':0})]
     if suite == 'cost_mtp':
@@ -486,10 +578,12 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
+    cli.add_argument('--suite',choices=('engine','stages','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')
+    cli.add_argument('--power-limit', type=float, default=160,
+                     help='required limit per board in watts; checked, never changed')
     cli.add_argument('--reverse', action='store_true')
     cli.add_argument('--only-arm', nargs='+', help='restrict a suite to named arms')
     cli.add_argument('--tool-control', action='append', nargs=3, metavar=('LABEL','BINARY','CONFIG'),
@@ -498,8 +592,14 @@ def main():
     args = cli.parse_args()
     if args.rounds < 1:
         cli.error('at least one round required')
+    if args.power_limit <= 0:
+        cli.error('power limit must be positive')
+    if (args.suite == 'stages') != any(c.startswith('stages-') for c in args.cases) or (
+            args.suite == 'stages' and not all(c in {f'stages-{n}' for n in range(1, 9)} for c in args.cases)):
+        cli.error('the stages suite requires only stages-1 through stages-8')
     cards = probe(args.probe)
     expected = {}
+    stages = {}
     if args.reference:
         for line in args.reference.read_text().splitlines():
             row = json.loads(line)
@@ -510,7 +610,7 @@ def main():
             cli.error('tool controls require one cost_tools comparison')
         for name, binary, config in args.tool_control:
             with profiles(Path(binary), Path(config)) as (start, _, advance):
-                output, data = trial(start, advance, cards, PROFILE, 'tools')
+                output, data = trial(start, advance, cards, PROFILE, 'tools', args.power_limit)
                 parity = expected.setdefault('tools', output) == output
                 print(json.dumps(dict(case='tools', arm=name, label=args.label, iteration=0,
                                       parity=parity, digest=output, **data)), flush=True)
@@ -529,12 +629,18 @@ def main():
                 if bool(iteration % 2) != args.reverse:
                     options.reverse()
                 for name, flags in options:
-                    output, data = trial(start,advance,cards,dict(PROFILE,**flags),case)
+                    output, data = trial(start,advance,cards,dict(PROFILE,**flags),case,args.power_limit)
                     parity = expected.setdefault(case,output) == output
                     print(json.dumps(dict(case=case, arm=name, label=args.label, iteration=iteration,
                                           parity=parity, digest=output, **data)),flush=True)
                     if not parity:
                         raise AssertionError('output changed between profiles')
+                    if args.suite == 'stages':
+                        window = data['details']['stage_window']
+                        stages.setdefault(window['rows'], []).append((window['s0_ms'], window['s1_ms']))
+    if stages:
+        means = {n: tuple(sum(v) / len(v) for v in zip(*runs)) for n, runs in stages.items()}
+        print(json.dumps(dict(summary='stages', stage_ms=means, alternating_bound=alternating_bound(means))), flush=True)
 
 if __name__ == '__main__':
     main()

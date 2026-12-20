@@ -1,6 +1,14 @@
+import contextlib
+import io
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from compare_nano_costs import PROFILE, after_count, arms, check_stable_trial, integral, stream_gap_stats
+import compare_nano_costs
+from compare_nano_costs import (PROFILE, after_count, alternating_bound, arms, check_stable_trial, integral,
+                                stage_window, stream_gap_stats)
+from nano_hardware import check_power
 
 
 class NanoCostTrials(unittest.TestCase):
@@ -21,6 +29,60 @@ class NanoCostTrials(unittest.TestCase):
         self.assertEqual(after_count('stagger-3'), 3)
         self.assertEqual(after_count('vision-decode'), 4)
         self.assertEqual(after_count('warm-decode'), 2)
+        self.assertEqual(after_count('stages-8'), 8)
+        self.assertEqual(after_count('vision-hd'), 4)
+        self.assertEqual(after_count('arrival'), 2)
+        self.assertEqual(after_count('decision'), 2)
+
+    def test_power_limit_is_checked_for_each_board(self):
+        cards = [dict(gpu=0, pci='0000:01:00.0'), dict(gpu=1, pci='0000:02:00.0')]
+        with tempfile.TemporaryDirectory() as name:
+            files = []
+            for card in cards:
+                path = Path(name) / card['pci'] / 'hwmon/hwmon0/power1_cap'
+                path.parent.mkdir(parents=True)
+                path.write_text('160000000\n')
+                files.append(path)
+            check_power(cards, 160, Path(name))
+            with self.assertRaisesRegex(AssertionError, 'expected 180 W on GPU 0, got 160 W'):
+                check_power(cards, 180, Path(name))
+            files[1].write_text('180000000\n')
+            with self.assertRaisesRegex(AssertionError, 'on GPU 1, got 180 W'):
+                check_power(cards, 160, Path(name))
+            self.assertEqual([p.read_text() for p in files], ['160000000\n', '180000000\n'])
+
+    def test_stage_window_requires_constant_target_rows(self):
+        def snapshot(sweeps, tokens, count, total, **changes):
+            return dict(backend=dict(dict(
+                decode_sweeps=sweeps, decode_tokens_total=tokens, draft_passes=0, prefill_sweeps=3,
+                nemo_timings=[dict(decode=dict(count=count, sum_ms=total * k), skipped=0) for k in (1, 2)],
+            ), **changes))
+        first = snapshot(10, 30, 10, 50)
+        window = stage_window(first, snapshot(110, 330, 110, 550), 3)
+        self.assertEqual((window['sweeps'], window['s0_ms'], window['s1_ms']), (100, 5, 10))
+        for last in (snapshot(110, 329, 110, 550), snapshot(20, 60, 20, 100),
+                     snapshot(110, 330, 110, 550, prefill_sweeps=4),
+                     snapshot(110, 330, 110, 550, draft_passes=1)):
+            with self.assertRaises(AssertionError):
+                stage_window(first, last, 3)
+
+    def test_alternating_bound_spans_flat_and_linear_stage_costs(self):
+        # Cost independent of rows gains nothing; linear cost doubles throughput.
+        flat = alternating_bound({1: (5, 5), 2: (5, 5), 4: (5, 5)})
+        self.assertEqual(flat, {2: 1, 4: 1})
+        self.assertEqual(alternating_bound({2: (10, 10), 4: (20, 20)}), {4: 2})
+        self.assertEqual(alternating_bound({4: (20, 20)}), {})
+        self.assertAlmostEqual(alternating_bound({1: (9, 1), 2: (10, 2)})[2], 12 / 18)
+
+    def test_stage_cases_and_suite_cannot_be_mixed(self):
+        common = ['x', '--binary', 'b', '--config', 'c', '--probe', 'p']
+        for options in (['--suite', 'stages', '--cases', 'warm'], ['--suite', 'engine', '--cases', 'stages-2'],
+                        ['--suite', 'stages', '--cases', 'stages-9'],
+                        ['--suite', 'engine', '--cases', 'warm', '--power-limit', '0']):
+            with patch('sys.argv', common + options), patch.object(compare_nano_costs, 'probe') as probe, \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                compare_nano_costs.main()
+            probe.assert_not_called()
 
     def test_sampling_control_disables_grammar_with_greedy(self):
         active, dense = (dict(PROFILE, **flags) for _, flags in arms('sampling'))

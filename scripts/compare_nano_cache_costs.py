@@ -16,7 +16,7 @@ from compare_nano_hardware import jpeg
 from compare_nano_resources import window
 from compare_prefill import body, profiles, status, wait_idle
 from verify_and_bench import http_stream_chat
-from nano_hardware import probe
+from nano_hardware import check_power, probe
 
 
 def raw(url, model, tokens):
@@ -439,6 +439,7 @@ def run(args):
                     raise RuntimeError("external trial controller failed")
 
         def start(profile):
+            check_power(cards, args.power_limit)
             url = start_engine(profile)
             control(f"CONTROL start {url}")
             return url
@@ -446,6 +447,7 @@ def run(args):
         def advance():
             control("CONTROL stop")
             advance_engine()
+            check_power(cards, args.power_limit)
 
         for round_idx in range(args.rounds):
             lengths = args.lengths if round_idx % 2 == 0 else reversed(args.lengths)
@@ -525,7 +527,7 @@ def run(args):
                                                   suffix_tokens=args.suffix_tokens, vision_first=args.vision_first,
                                                   vision_delay_ms=args.vision_delay_ms, image_size=args.image_size,
                                                   warm_vision=args.warm_vision, text_words=args.text_words,
-                                                  text_output=args.text_output, profile=profile, **result)), flush=True)
+                                                  text_output=args.text_output, power_limit_w=args.power_limit, profile=profile, **result)), flush=True)
 
 
 if __name__ == "__main__":
@@ -535,6 +537,8 @@ if __name__ == "__main__":
     parser.add_argument("--hardware", type=Path, required=True)
     parser.add_argument("--profile", type=json.loads, required=True)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--power-limit", type=float, default=160,
+                        help="required limit per board in watts; checked, never changed")
     parser.add_argument("--lengths", nargs="+", type=int, default=[128, 256, 448, 2048])
     parser.add_argument("--gains", nargs="+", type=int, default=[64, 236, 2048])
     parser.add_argument("--slots", nargs="+", type=int, default=[1])
@@ -564,6 +568,8 @@ if __name__ == "__main__":
     parser.add_argument("--dialogue-turn", type=int, choices=(2, 3), help="Replay a changed interior dialogue turn")
     parser.add_argument("--coordinate", action="store_true", help="Synchronize profile start/stop with a separate controller")
     args = parser.parse_args()
+    if args.power_limit <= 0:
+        parser.error("power limit must be positive")
     if args.rounds < 1 or args.pressure < 0 or args.suffix_tokens < 1:
         parser.error("rounds and suffix length must be positive and pressure nonnegative")
     if any(n < 1 for n in args.lengths) or any(n < 64 for n in args.gains + args.thresholds):

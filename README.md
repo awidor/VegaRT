@@ -765,8 +765,12 @@ at the same output lengths and seeds. It covers mixed greedy and dense
 logprob windows, draft-depth and decoder-count policies, verification
 modes, stage copies and long-context graph reuse. It records process CPU
 and I/O, sampled peak RSS and per-board power, utilization and VRAM.
-Use a private `TMPDIR` on a Linux host with two 180 W MI50s and the full
-native eight-slot configuration. The `tools` case explicitly requests
+Use a private `TMPDIR` on a Linux host with two MI50s and the full
+native eight-slot configuration. `--power-limit` names the required limit
+per board and defaults to 160 W. The driver checks both boards before and
+after each trial, never changes the limit, and records it in every row.
+The [cache driver](scripts/compare_nano_cache_costs.py) has the same
+option. The `tools` case explicitly requests
 thinking high, and other cases leave thinking off.
 
 ```bash
@@ -779,6 +783,23 @@ python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
 
 Use `--reference` with the JSONL from a known-good build for exact output
 digest comparison and `--reverse` to reverse the first profile order.
+
+The `arrival` case sends a short question during a solo prefill, `vision-hd`
+runs text beside a 1280-pixel image, and `decision` asks two questions about
+one long state. `--suite stages` measures GPU time per target launch on each
+stage while one to eight rows decode without drafts:
+
+```bash
+python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --probe kernels/build/bench_nemo_hardware \
+  --suite stages --cases stages-{1..8} --rounds 2
+```
+
+Its closing row lists an ideal throughput ratio for two half groups that
+alternate between the stages. The bound excludes transfers, readback and
+host work. Isolated power sensor read failures are retried and counted in
+`sensor_read_errors`.
 
 For adaptive MTP cost feedback, `--suite cost_mtp` compares legacy, time
 and energy policies with the same four-decoder pause. `--suite cost_load`

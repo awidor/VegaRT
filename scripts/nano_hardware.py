@@ -43,6 +43,15 @@ def probe(binary, mask=False):
     return cards
 
 
+def check_power(cards, watts, root=Path("/sys/bus/pci/devices")):
+    """Require the configured board limit. This never changes it."""
+    for card in cards:
+        path, = (root / card["pci"].lower()).glob("hwmon/hwmon*/power1_cap")
+        cap = int(path.read_text())
+        if cap != round(watts * 1_000_000):
+            raise AssertionError(f"expected {watts} W on GPU {card['gpu']}, got {cap / 1e6:g} W")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="kernels/build/bench_nemo_hardware")

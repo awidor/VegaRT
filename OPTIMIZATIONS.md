@@ -1752,6 +1752,22 @@ about 0.74 s to readiness while consuming more estimated GPU energy.
 Only two starts per path were measured. CPU energy and cold storage reads
 are outside this comparison.
 
+Service logs from 69 production starts across several Nano builds give the
+time after process creation. The pack was normally resident in the host page
+cache, so these are warm starts rather than NVMe reads.
+
+| Milestone | Minimum (s) | Median (s) | Maximum (s) |
+| --- | ---: | ---: | ---: |
+| Stage 0 weights uploaded | 7.20 | 8.30 | 12.20 |
+| Stage 1 weights uploaded | 7.08 | 7.92 | 11.74 |
+| Shared KV pool allocated | 7.47 | 8.32 | 12.22 |
+| Server listening | 9.66 | 10.73 | 14.57 |
+
+All starts planned 16,384 KV blocks. The two stages load in parallel, so a
+faster upload can save at most the roughly eight seconds before the pool.
+These figures mix builds and are not a paired comparison. A cold pack read
+remains unmeasured.
+
 ### Individual kernels
 
 The kernel comparison uses the dispatch rules of `df23fe9` and `e13e801`.
