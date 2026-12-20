@@ -875,11 +875,9 @@ target-only steps on the transition and 95 at eight streams. Small
 differences there give no reason to change the four-decoder pause.
 
 Keep A as default. The added energy feedback improves the second tool
-turn relative to B, with no repeatable general advantage over A. The
-more promising follow-up is time feedback limited to sustained small
-decode groups, with an explicit return to per-request selection during
-group changes. Recheck mixed arrivals, isolated tools and stream tails
-before considering deployment.
+turn relative to B, with no repeatable general advantage over A. The [stable-group comparison](#stable-group-time-feedback) tests time
+feedback on sustained pairs and triples, including a return to per-request
+selection during group changes.
 
 #### Measurement limits and checks
 
@@ -903,9 +901,11 @@ checks and eight-seed sampling checks, with zero measured logprob
 difference in the long/cached probe. The nine approved two-turn trials
 were run once, before the fixture retry.
 
-### Stable-group time feedback (offline prototype)
+### Stable-group time feedback
 
-Baseline `72729fa`, native Nano. A uses the per-request depth selection.
+The prototype at `e4f57e8` was based on `72729fa`. The GPU comparison at
+`373c2d8` includes the `673fc24` MXFP4 changes. The kernel archive matched
+the baseline byte for byte. A uses the per-request depth selection.
 B changes only `[speculative].nemo_mtp_stable_group_time` to true.
 The switch defaults to false. Both arms use immediate first decode, a
 cutoff of four, startup protection through eight generated tokens for
@@ -947,12 +947,12 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 python3 -m unittest discover -s scripts
 ```
 
-#### Planned isolated comparison
+#### Isolated GPU comparison
 
-Use the same candidate binary and native eight-slot, full-context profile
-for A and B on two MI50 boards at 180 W each. Check both caps before and
-after load. Use one private empty cache per arm and round, fixed clocks,
-identical seeds, no thinking and no other work. Build `prefill_trials`
+One native Nano binary served both arms on two MI50 boards at 180 W
+each, high DPM, eight shared slots and 1,048,576 tokens of context.
+Each profile had fresh caches including private 64 GiB L3. Weights stayed
+resident. Thinking and energy feedback were off. Build `prefill_trials`
 and the hardware probe as in the [trial guide](README.md#nano-inference-trials).
 
 ```bash
@@ -962,26 +962,130 @@ python3 scripts/compare_nano_costs.py --suite mtp_stable_group \
   --cases blend-long-2 blend-long-3 count-long-2 count-long-3 replace-2 transition blend-long-1
 ```
 
-Four pairs per case, alternating AB/BA. The long cases reuse the
-384-token fixtures and seed 851. `replace-2` keeps an anchor streaming
-across a partner's departure and a new arrival. The driver requires
-overlap and policy windows in both pairs in B. A solo step may occur
-between pairs. The CPU test also replaces an ID directly without a width
-change. `transition` exercises the four-decoder cutoff on the way to six.
-Require matching ordered output signatures, completed request counts,
-positive policy windows at the intended width, none outside widths two
-and three, and a positive pause count on transition. Use a known-good
-output digest for the release parity gate.
+Each case ran AB, BA, AB, BA. The [fixtures](scripts/compare_nano_load.py)
+use seed 851 plus the stream index, 861 for the load transition. Free
+answers alternate seeded and greedy decoding starting with seeded.
+Counting is seeded throughout. Seeded settings were temperature 1,
+top-k 20, top-p 0.95 and min-p 0.005. Each long stream emitted 384 tokens.
+The replacement fixture submits 384 and 96 together and adds 160 after
+the second stream finishes. A brief solo interval is possible. The
+transition adds three neighbours and then two more to one live stream,
+with a cap of 256 per request.
 
-For each pair report wall ms, process CPU ms, board J per card and sum,
-and the maximum interval between successive visible events **per stream**
-with its chunk index. Record TTFT separately. Report individual paired
-differences (B minus A), median and min–max by case and stream, including
-the worst repeat. A gap can span multiple tokens. Record missing power
-intervals as missing. Revisit the isolated 222.5 ms counting-stream gap
-with extra paired repeats if it recurs. Weigh duration and energy gains
-against stream tails, the isolated request and CPU cost. Hardware parity,
-tail behavior, time and energy for this gated policy are unmeasured.
+A single sampler used a 100 ms period. Set `stop.wait(0.1)` in
+[sample](scripts/compare_nano_costs.py) to reproduce the interval. The
+maximum observed interval was 103.7 ms. Board joules integrate both power traces over the workload,
+including prefill, local HTTP and the cache completion check. CPU time is
+for the server process. Host energy was unavailable. All 56 ordered
+signatures matched within case, including text, finish reason and token
+counts. Both arms generated 25,360 tokens. On the combined build 279 Rust
+tests including the trial profiles, 48 Python tests, CPU and HIP Clippy
+and the 880-kernel zero-spill audit passed.
+
+Mean per run, A / B. Gap is the largest interval between consecutive
+stream events in each run, averaged across the four runs.
+
+| Case | Wall ms | CPU ms | Board 0 J | Board 1 J | Total J | Gap ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Free × 2 | 7365 / 6392 | 7280.0 / 6572.5 | 631.1 / 604.7 | 1016.1 / 826.2 | 1647.2 / 1430.9 | 42.4 / 42.0 |
+| Free × 3 | 9511 / 7852 | 9310.0 / 8225.0 | 931.0 / 780.8 | 1277.9 / 1017.5 | 2208.9 / 1798.3 | 101.2 / 96.2 |
+| Count × 2 | 4256 / 4273 | 3877.5 / 3915.0 | 381.0 / 396.9 | 601.8 / 588.8 | 982.8 / 985.7 | 68.0 / 47.9 |
+| Count × 3 | 5519 / 5522 | 5215.0 / 5227.5 | 603.4 / 560.2 | 857.9 / 862.5 | 1461.3 / 1422.7 | 73.2 / 54.1 |
+| Replacement | 6180 / 6016 | 6370.0 / 6282.5 | 574.0 / 518.6 | 811.3 / 805.9 | 1385.3 / 1324.5 | 104.1 / 103.6 |
+| 1 → 4 → 6 | 8232 / 8232 | 8747.5 / 8747.5 | 852.5 / 827.7 | 1053.6 / 1055.3 | 1906.1 / 1883.1 | 244.2 / 248.1 |
+| Single | 4748 / 4717 | 5057.5 / 5007.5 | 418.5 / 406.4 | 597.0 / 614.3 | 1015.5 / 1020.6 | 27.5 / 27.5 |
+
+Paired B minus A in run order. Negative values indicate savings.
+
+| Case | Wall ms | CPU ms | Total board J |
+| --- | ---: | ---: | ---: |
+| Free × 2 | -994.7, -971.9, -971.7, -955.2 | -740.0, -710.0, -710.0, -670.0 | -198.6, -231.2, -224.5, -210.9 |
+| Free × 3 | -1751.7, -1643.9, -1539.3, -1700.5 | -1130.0, -1040.0, -950.0, -1220.0 | -451.3, -377.3, -420.6, -393.5 |
+| Count × 2 | 15.3, -16.2, 26.4, 43.8 | 10.0, 50.0, 30.0, 60.0 | 38.5, -35.2, 0.4, 8.2 |
+| Count × 3 | 10.4, -1.1, -13.7, 18.2 | 0.0, -10.0, 30.0, 30.0 | -69.3, -22.6, -0.2, -62.4 |
+| Replacement | -180.2, -172.9, -145.8, -159.9 | -150.0, -90.0, -40.0, -70.0 | -63.1, -79.4, -37.5, -63.2 |
+| 1 → 4 → 6 | 15.8, -15.4, 2.1, -2.3 | 40.0, -30.0, 30.0, -40.0 | -58.0, -74.3, 18.5, 21.7 |
+| Single | 9.0, -50.5, -81.8, 0.8 | -20.0, -20.0, -130.0, -30.0 | 16.6, -43.3, 14.9, 32.3 |
+
+Paired medians with minimum and maximum. Each gap difference compares
+the largest gap across all streams in the corresponding run.
+
+| Case | Δ Wall ms | Δ CPU ms | Δ J | Δ Gap ms |
+| --- | ---: | ---: | ---: | ---: |
+| Free × 2 | -971.8 (-994.7 … -955.2) | -710.0 (-740.0 … -670.0) | -217.7 (-231.2 … -198.6) | -0.2 (-1.6 … 0.2) |
+| Free × 3 | -1672.2 (-1751.7 … -1539.3) | -1085.0 (-1220.0 … -950.0) | -407.0 (-451.3 … -377.3) | 1.4 (-75.4 … 52.8) |
+| Count × 2 | 20.8 (-16.2 … 43.8) | 40.0 (10.0 … 60.0) | 4.3 (-35.2 … 38.5) | -0.1 (-80.0 … -0.1) |
+| Count × 3 | 4.7 (-13.7 … 18.2) | 15.0 (-10.0 … 30.0) | -42.5 (-69.3 … -0.2) | -2.0 (-72.3 … 0.2) |
+| Replacement | -166.4 (-180.2 … -145.8) | -80.0 (-150.0 … -40.0) | -63.1 (-79.4 … -37.5) | -1.2 (-2.1 … 2.2) |
+| 1 → 4 → 6 | -0.1 (-15.4 … 15.8) | 0.0 (-40.0 … 40.0) | -19.7 (-74.3 … 21.7) | 8.4 (-11.3 … 10.0) |
+| Single | -24.9 (-81.8 … 9.0) | -25.0 (-130.0 … -20.0) | 15.8 (-43.3 … 32.3) | 0.0 (-0.2 … 0.0) |
+
+#### Largest event gaps by stream
+
+Streams are numbered in request order. Each cell gives the median of
+four maxima (minimum … maximum), or the corresponding paired difference.
+One event can contain multiple tokens. Time to first content is separate.
+
+| Case · stream | A ms | B ms | B − A ms |
+| --- | ---: | ---: | ---: |
+| Free × 2 · 1 | 42.0 (41.9 … 43.9) | 41.9 (41.7 … 42.3) | -0.2 (-1.6 … 0.0) |
+| Free × 2 · 2 | 41.9 (41.8 … 43.8) | 42.0 (41.7 … 42.3) | -0.2 (-1.5 … 0.4) |
+| Free × 3 · 1 | 58.9 (58.7 … 108.1) | 107.0 (58.9 … 111.7) | 48.2 (-49.2 … 52.8) |
+| Free × 3 · 2 | 58.7 (58.4 … 178.8) | 107.1 (58.9 … 111.5) | 26.3 (-75.4 … 52.7) |
+| Free × 3 · 3 | 58.8 (58.6 … 108.2) | 59.0 (58.9 … 59.1) | 0.1 (-49.2 … 0.5) |
+| Count × 2 · 1 | 47.9 (47.7 … 48.0) | 47.8 (47.7 … 48.0) | -0.1 (-0.2 … 0.3) |
+| Count × 2 · 2 | 48.0 (47.7 … 128.0) | 47.8 (47.5 … 47.9) | -0.1 (-80.2 … -0.1) |
+| Count × 3 · 1 | 56.0 (54.0 … 126.6) | 54.1 (53.8 … 54.3) | -2.0 (-72.3 … 0.3) |
+| Count × 3 · 2 | 55.3 (53.9 … 126.6) | 53.9 (53.7 … 54.1) | -1.5 (-72.5 … 0.0) |
+| Count × 3 · 3 | 54.4 (53.9 … 57.2) | 53.9 (53.8 … 54.0) | -0.5 (-3.4 … 0.0) |
+| Replacement · 1 | 104.1 (101.8 … 106.7) | 103.1 (101.5 … 106.7) | -1.2 (-2.1 … 2.2) |
+| Replacement · 2 | 41.7 (41.6 … 41.9) | 41.9 (41.7 … 43.8) | 0.2 (-0.3 … 2.1) |
+| Replacement · 3 | 41.9 (41.7 … 41.9) | 42.0 (41.7 … 43.1) | 0.1 (-0.1 … 1.2) |
+| 1 → 4 → 6 · 1 | 243.1 (239.0 … 251.6) | 250.1 (240.3 … 252.0) | 8.4 (-11.3 … 10.0) |
+| 1 → 4 → 6 · 2 | 192.0 (188.7 … 192.9) | 190.0 (188.7 … 191.7) | -1.4 (-4.2 … 1.8) |
+| 1 → 4 → 6 · 3 | 191.9 (188.7 … 192.9) | 190.2 (188.7 … 192.1) | -1.0 (-4.2 … 2.0) |
+| 1 → 4 → 6 · 4 | 192.0 (188.7 … 192.9) | 190.0 (188.9 … 192.0) | -1.4 (-4.0 … 1.9) |
+| 1 → 4 → 6 · 5 | 51.0 (48.6 … 51.3) | 49.5 (48.2 … 51.4) | -1.1 (-2.9 … 1.9) |
+| 1 → 4 → 6 · 6 | 53.5 (51.3 … 54.3) | 52.0 (50.6 … 54.2) | -1.0 (-3.3 … 1.6) |
+| Single · 1 | 27.5 (27.4 … 27.7) | 27.5 (27.4 … 27.6) | 0.0 (-0.2 … 0.0) |
+
+The median maximum gap grew from 58.9 to 107.0 ms and from 58.7 to
+107.1 ms on the first two free streams in triples.
+Three B runs had a 103–112 ms second gap. A reached 179 ms once.
+Excluding the first four gaps, the worst triple gap was 58.9 / 59.2 ms.
+The mean of within-run median times to first content for free pairs and
+triples was 147 / 145 and 199 / 162 ms. Arrivals varied before the
+eight-window threshold. These runs cannot attribute early pauses to a
+later depth choice. The prior 222.5 ms counting outlier did not recur.
+Four repeats cannot exclude rare stalls.
+
+In B, free pairs recorded 226 time selections per run, triples 311–316,
+and counting groups 91. Replacement recorded 41 before and 132 after the
+change in each run. Both arms paused drafting for 255 steps per load
+transition. Neither single requests nor transitions used the group policy.
+The largest transition gaps reached 251.6 / 252.0 ms.
+
+#### Work and decision
+
+All eight free-answer pairs saved time, CPU and board energy. Mean
+throughput increased from 104.3 to 120.2 tokens/s for two streams and
+121.1 to 146.7 for three. Mean rollbacks fell from 116 to 102 and 195
+to 81.25 respectively. Replacement also saved all three resources in
+every pair. Counting pairs used 10–60 ms more CPU each with mixed energy
+results. Counting triples saved 0.2–69.3 J at similar duration.
+
+Summed across the fixed suite, A / B took 183.24 / 172.01 s wall,
+183.43 / 175.91 s CPU and 42.43 / 39.46 kJ. Sampled busy seconds fell
+from 74.64 to 71.70 and 107.28 to 98.66 on the two devices. Stage-link
+traffic per device fell from 1,461.09 to 1,405.69 MiB. GDN and dense
+logit downloads remained 4,467.75 and 80 MiB per arm. KV downloads,
+published L3 bytes and process disk writes were zero. Sampled VRAM peaks
+were about 30,595 and 30,797 MiB and RSS peaked at 52.75 GiB in both arms.
+
+Keep the feature opt-in. The free-answer savings justify a separate
+release evaluation, including startup gaps under controlled arrivals
+and full backend parity. The seven cases do not establish the frequency
+of stable groups in service or an optimal threshold.
 
 ## Verification across two stages
 

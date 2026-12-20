@@ -794,8 +794,8 @@ previous cost policy with 0 startup tokens and a 16-window period.
 first-decode scheduling option on the legacy and refined cost paths.
 The independent `--suite mtp_stable_group` compares per-request selection with
 `speculative.nemo_mtp_stable_group_time = true` on sustained pairs and triples.
-The [trial plan](OPTIMIZATIONS.md#stable-group-time-feedback-offline-prototype)
-describes the eight-window qualification, replacement fixture and controls.
+The [paired trials](OPTIMIZATIONS.md#stable-group-time-feedback) cover
+the eight-window qualification, replacement fixture and gaps by stream.
 The cost status also separates the wait after the first token from the
 work until the next confirmed token.
 
