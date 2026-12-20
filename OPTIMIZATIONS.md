@@ -46,6 +46,84 @@ See [how to reproduce the trials](#reproducing-the-trials) and
   Thinking is disabled for these microbenchmarks. The long tool workload
   uses thinking and tools.
 
+## Nano baseline at 160 W per board
+
+Reference for later changes, measured on two MI50s at 160 W per board. The
+trial binary came from the same build as the engine in production use
+(`f46d47f`, unchanged engine code since). Eight slots, the full one-million
+context, private L3, clocks held high and thinking off except for the tool
+dialogue. Each trial used a fresh engine on one model load. All repeats of a
+case gave one output digest. Boards were checked before and after each trial,
+and no power sensor read had to be retried. Energy is the integral of both
+board sensors. Whole-system energy was not measured.
+
+| Workload | Runs | Median result | Both boards (J) | CPU (s) |
+| --- | ---: | --- | ---: | ---: |
+| Cold 2.3k prompt, eight output tokens | 4 | 3,128 ms; repeat from cache 60 ms | 900 | 1.30 |
+| Short question 450 ms into a solo prefill | 4 | 322 ms; long request 3,221 ms | 888 | 1.27 |
+| Three streams, long prefill and short question | 4 | short 379 ms; longest stream gap 278 ms | 1,608 | 4.97 |
+| Decision on a 2.3k state | 4 | cold 3,210 ms; second question 58 ms | 917 | 1.40 |
+| 1280-pixel image beside three questions | 4 | encoding 4,990 ms; image answer 6,622 ms | 1,383 | 7.25 |
+| One stream, 384 tokens | 4 | 82.8 tokens/s | 1,003 | 5.03 |
+| Three streams, 384 tokens each | 4 | 144.5 tokens/s | 1,760 | 8.36 |
+| Eight streams, 384 tokens each | 4 | 191.1 tokens/s | 2,880 | 13.69 |
+| Tool dialogue, 17.7k prompt, two turns | 3 | first token 24,154 ms, then 2,148 ms | 8,413 | 12.97 |
+
+Except for the warm request and questions beside an image, elapsed times
+repeated within 2.1% of their mean. The energy row includes every request
+of a case, including its cached repeat.
+
+Raw restores ran three times per length and tier. Times are medians to the
+first token.
+
+| Prefix | Cold (ms) | RAM hit (ms) | L3 hit (ms) |
+| --- | ---: | ---: | ---: |
+| 448 tokens | 626 | 40 | 64 |
+| 2,048 tokens | 2,619 | 44 | 73 |
+
+The private L3 files were still in the host page cache, so the last column
+is not a cold NVMe read.
+
+**Against 180 W.** The same binary and profile had run four sustained cases
+at 180 W earlier that day, twice each. Outputs were identical. The order was
+not interleaved, so small differences can include drift.
+
+| Case | Time at 180 / 160 W (ms) | Energy at 180 / 160 W (J) |
+| --- | ---: | ---: |
+| Three mixed streams | 7,828 / 7,991 (+2.1%) | 1,752 / 1,737 (−0.9%) |
+| Three number sequences | 5,532 / 5,649 (+2.1%) | 1,408 / 1,367 (−2.9%) |
+| Two mixed streams | 6,273 / 6,338 (+1.0%) | 1,415 / 1,382 (−2.3%) |
+| Replaced second stream | 6,006 / 6,052 (+0.8%) | 1,317 / 1,309 (−0.6%) |
+
+These cases mostly decode. They say nothing about the cost of the lower
+limit for long prefills or images.
+
+**Stage time by decode width.** Target-only decode with a constant number of
+rows, two runs per width, 120 or more launches per run. The final column is
+the ideal throughput ratio of two half groups that alternate between the
+stages. It excludes transfers, readback and host work.
+
+| Rows | Stage 0 (ms) | Stage 1 (ms) | Sweep, host view (ms) | Alternating bound |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.46 | 6.25 | 12.11 | – |
+| 2 | 6.84 | 7.97 | 15.18 | 1.18 |
+| 3 | 8.42 | 9.39 | 18.21 | 1.20 |
+| 4 | 9.88 | 11.32 | 21.70 | 1.33 |
+| 5 | 12.43 | 16.20 | 29.13 | 1.61 |
+| 6 | 13.36 | 17.04 | 30.89 | 1.62 |
+| 7 | 14.39 | 18.01 | 32.95 | 1.53 |
+| 8 | 15.41 | 19.01 | 34.93 | 1.52 |
+
+Stage time is far from proportional to rows, yet alternation across steps
+remains worth a trial from four rows. The fifth row adds 4.9 ms on stage 1
+and 2.6 ms on stage 0. A second pass over the weights of the vocabulary head
+and other four-row kernels is a plausible cause and was not isolated here.
+Removing that step would also lower the bound for five to eight rows.
+
+A direct 8 GiB read of the model pack reached 585 MB/s. At that rate the two
+weight sections take about 93 s from storage, against roughly eight seconds
+for the upload of a resident pack.
+
 ## Sampling and draft depth
 
 [Greedy trials](scripts/compare_nano_decode.py) at `6373ee9` fixed the draft
@@ -1765,8 +1843,9 @@ cache, so these are warm starts rather than NVMe reads.
 
 All starts planned 16,384 KV blocks. The two stages load in parallel, so a
 faster upload can save at most the roughly eight seconds before the pool.
-These figures mix builds and are not a paired comparison. A cold pack read
-remains unmeasured.
+These figures mix builds and are not a paired comparison. The
+[storage read](#nano-baseline-at-160-w-per-board) bounds a start without a
+resident pack.
 
 ### Individual kernels
 
