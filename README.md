@@ -337,7 +337,7 @@ using the trial binary described above.
 ### Optional native Nano optimizations
 
 The feature switches below default to off (or zero). The MTP startup
-and high-acceptance parameters apply only with cost feedback enabled. The GPU path remains limited to native
+and high-acceptance parameters apply to both cost policies. The GPU path remains limited to native
 Nano. The model pack, context geometry and public sampling defaults are
 unchanged.
 
@@ -345,8 +345,9 @@ unchanged.
 | --- | --- | --- |
 | `speculative` | `nemo_adaptive_mtp` | Legacy per-request verification-time and acceptance feedback by decode group size. Select zero to three drafts and periodically probe for recovery. |
 | `speculative` | `nemo_mtp_cost_feedback` | Experimental native adaptive MTP policy that measures complete group cost per actual committed token by draft depth, including rollback and publication. Requires `nemo_adaptive_mtp`. |
+| `speculative` | `nemo_mtp_stable_group_time` | Use group time feedback only after eight completed eligible rounds with the same pair or triple. Requires native adaptive MTP. Mutually exclusive with unrestricted cost and energy feedback. |
 | `speculative` | `nemo_mtp_energy_feedback` | Also use pooled, sampled dual-MI50 board energy to choose lower-energy depths within 5% of the fastest observed cost. Requires cost feedback. |
-| `speculative` | `nemo_mtp_cost_startup_tokens` | Default 8. Keep the legacy startup policy while any member of a pure decode group below four decoders is within its initial output tokens. Learn from the completed startup windows. Zero restores immediate cost probes. |
+| `speculative` | `nemo_mtp_cost_startup_tokens` | Default 8. Keep the legacy startup policy while any member of a pure decode group below four decoders is within its initial output tokens. Learn from the completed startup windows. Zero removes the token guard. Stable groups still require eight rounds. |
 | `speculative` | `nemo_mtp_high_acceptance_probe_period` | Default 64 windows. Extend the normal 16-window probe interval only when all decoders have high acceptance and measured maximum-depth cost is at least 10% below direct decode. |
 | `scheduler` | `nemo_first_decode_immediate` | Optional single decode turn for a fresh one-to-three-decoder text group just after standalone prefill. Waiting requests, image work, grammar and cancellation keep the normal scheduling path. Off by default. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
@@ -753,6 +754,10 @@ legacy startup reuse and high-acceptance probe interval, including the
 previous cost policy with 0 startup tokens and a 16-window period.
 `--suite mtp_first_decode --cases stagger-3` independently compares the
 first-decode scheduling option on the legacy and refined cost paths.
+The independent `--suite mtp_stable_group` compares per-request selection with
+`speculative.nemo_mtp_stable_group_time = true` on sustained pairs and triples.
+The [trial plan](OPTIMIZATIONS.md#stable-group-time-feedback-offline-prototype)
+describes the eight-window qualification, replacement fixture and controls.
 The cost status also separates the wait after the first token from the
 work until the next confirmed token.
 

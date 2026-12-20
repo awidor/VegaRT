@@ -294,6 +294,7 @@ struct MockInner {
 ///   numerical logit mismatch!
 pub struct MockStageBackend {
     cfg: MockBackendConfig,
+    nano_decode: bool,
     inner: Mutex<MockInner>,
 }
 
@@ -347,7 +348,14 @@ impl MockStageBackend {
                 prefill_batch_log: Vec::new(),
             }),
             cfg,
+            nano_decode: false,
         })
+    }
+
+    /// Drive the synchronous Nano policy with the deterministic CPU backend.
+    pub fn with_nano_decode(mut self) -> Self {
+        self.nano_decode = true;
+        self
     }
 
     /// Report the HIP backend's coalescing policy: shared sweeps of at most `shared_cap` tokens
@@ -951,7 +959,11 @@ impl StageBackend for MockStageBackend {
     }
 
     fn supports_pipelined_decode(&self) -> bool {
-        true
+        !self.nano_decode
+    }
+
+    fn supports_nano_decode_policy(&self) -> bool {
+        self.nano_decode
     }
 
     fn submit_decode_stage0(

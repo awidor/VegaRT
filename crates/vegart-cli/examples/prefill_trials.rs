@@ -72,6 +72,7 @@ struct Profile {
     target_only_at: Option<usize>,
     adaptive_mtp: Option<bool>,
     cost_mtp: Option<bool>,
+    stable_group_time: Option<bool>,
     energy_mtp: Option<bool>,
     cost_startup_tokens: Option<usize>,
     first_decode_immediate: Option<bool>,
@@ -230,6 +231,9 @@ impl Profile {
         if let Some(enabled) = self.cost_mtp {
             cfg.speculative.nemo_mtp_cost_feedback = enabled;
         }
+        if let Some(enabled) = self.stable_group_time {
+            cfg.speculative.nemo_mtp_stable_group_time = enabled;
+        }
         if let Some(enabled) = self.energy_mtp {
             cfg.speculative.nemo_mtp_energy_feedback = enabled;
         }
@@ -267,6 +271,7 @@ impl Profile {
             cfg.speculative.adaptive_spec_backoff = false;
             cfg.speculative.nemo_adaptive_mtp = false;
             cfg.speculative.nemo_mtp_cost_feedback = false;
+            cfg.speculative.nemo_mtp_stable_group_time = false;
             cfg.speculative.nemo_mtp_energy_feedback = false;
             cfg.scheduler.enable_grammar_jump_forward = false;
             if k > 0 {
@@ -429,6 +434,7 @@ mod tests {
             target_only_at: None,
             adaptive_mtp: None,
             cost_mtp: None,
+            stable_group_time: None,
             energy_mtp: None,
             cost_startup_tokens: None,
             first_decode_immediate: None,
@@ -456,6 +462,13 @@ mod tests {
         assert_eq!(tuned.speculative.nemo_mtp_cost_startup_tokens, 8);
         assert_eq!(tuned.speculative.nemo_mtp_high_acceptance_probe_period, 64);
         assert!(tuned.scheduler.nemo_first_decode_immediate);
+        let stable = Profile { stable_group_time: Some(true), ..profile() };
+        let group = stable.apply(&cfg).unwrap();
+        assert!(group.speculative.nemo_mtp_stable_group_time);
+        assert!(!group.speculative.nemo_mtp_cost_feedback && !group.speculative.nemo_mtp_energy_feedback);
+        assert_eq!(group.speculative.nemo_target_only_at, 4);
+        let fixed_group = Profile { mtp: Some(0), ..stable }.apply(&cfg).unwrap();
+        assert!(!fixed_group.speculative.nemo_mtp_stable_group_time);
         let old = Profile { cost_startup_tokens: Some(0), cost_high_probe_period: Some(16), ..profile() }.apply(&cfg).unwrap();
         assert_eq!(old.speculative.nemo_mtp_cost_startup_tokens, 0);
         assert_eq!(old.speculative.nemo_mtp_high_acceptance_probe_period, 16);

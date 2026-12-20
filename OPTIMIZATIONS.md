@@ -903,6 +903,86 @@ checks and eight-seed sampling checks, with zero measured logprob
 difference in the long/cached probe. The nine approved two-turn trials
 were run once, before the fixture retry.
 
+### Stable-group time feedback (offline prototype)
+
+Baseline `72729fa`, native Nano. A uses the per-request depth selection.
+B changes only `[speculative].nemo_mtp_stable_group_time` to true.
+The switch defaults to false. Both arms use immediate first decode, a
+cutoff of four, startup protection through eight generated tokens for
+every participant and a 64-window high-acceptance probe period. Keep
+unrestricted cost and energy feedback off. Disable the new switch to
+restore A.
+
+B qualifies a full pair or triple after eight completed eligible decode
+windows with the same sequence IDs, depth cap and competing-work flag.
+The eight-window threshold is provisional. With zero to three proposals
+a member normally commits 8–32 tokens during that time. This leaves long 384-token
+answers room for exploration and amortization while a short-lived pair
+can finish entirely on A. It is independent of request age. Membership
+changes, even at constant width, restart the count and discard the old
+group estimates before the next depth choice. Different scheduler order
+preserves the set. Each homogeneous legacy window can seed the measured
+depth. Mixed legacy depths count toward dwell only. Solo decode, partial
+batches, grammar, backoff and the four-decoder pause follow their existing
+paths.
+
+#### CPU checks
+
+On Apple silicon with Rust 1.100.1, 271 workspace tests, eight trial
+profile tests and 46 Python tests passed. Clippy passed for all CPU
+targets. The [executor test](crates/vegart-runtime/tests/coalesced_prefill.rs)
+exercises immediate first decode, eight per-request windows, time
+selection, two target-only rounds at width four, and eight fresh windows
+before the original pair resumes time selection. All four mock outputs
+matched isolated autoregressive references in token IDs and logprobs,
+including the top three. The [policy tests](crates/vegart-runtime/src/nano_mtp.rs)
+cover same-width replacement, reordering and startup. The
+[driver tests](scripts/test_nano_costs.py) include a synthetic 222.5 ms
+stream gap and a neighbour with a single event.
+
+```bash
+cargo test --locked --workspace
+cargo test --locked -p vegart-cli --example prefill_trials
+cargo clippy --locked --workspace --all-targets -- -D warnings
+python3 -m unittest discover -s scripts
+```
+
+#### Planned isolated comparison
+
+Use the same candidate binary and native eight-slot, full-context profile
+for A and B on two MI50 boards at 180 W each. Check both caps before and
+after load. Use one private empty cache per arm and round, fixed clocks,
+identical seeds, no thinking and no other work. Build `prefill_trials`
+and the hardware probe as in the [trial guide](README.md#nano-inference-trials).
+
+```bash
+python3 scripts/compare_nano_costs.py --suite mtp_stable_group \
+  --binary target/release/examples/prefill_trials --config "$NANO_CONFIG" \
+  --probe kernels/build/bench_nemo_hardware --rounds 4 \
+  --cases blend-long-2 blend-long-3 count-long-2 count-long-3 replace-2 transition blend-long-1
+```
+
+Four pairs per case, alternating AB/BA. The long cases reuse the
+384-token fixtures and seed 851. `replace-2` keeps an anchor streaming
+across a partner's departure and a new arrival. The driver requires
+overlap and policy windows in both pairs in B. A solo step may occur
+between pairs. The CPU test also replaces an ID directly without a width
+change. `transition` exercises the four-decoder cutoff on the way to six.
+Require matching ordered output signatures, completed request counts,
+positive policy windows at the intended width, none outside widths two
+and three, and a positive pause count on transition. Use a known-good
+output digest for the release parity gate.
+
+For each pair report wall ms, process CPU ms, board J per card and sum,
+and the maximum interval between successive visible events **per stream**
+with its chunk index. Record TTFT separately. Report individual paired
+differences (B minus A), median and min–max by case and stream, including
+the worst repeat. A gap can span multiple tokens. Record missing power
+intervals as missing. Revisit the isolated 222.5 ms counting-stream gap
+with extra paired repeats if it recurs. Weigh duration and energy gains
+against stream tails, the isolated request and CPU cost. Hardware parity,
+tail behavior, time and energy for this gated policy are unmeasured.
+
 ## Verification across two stages
 
 Mode 1 combines verification. Mode 2 overlaps two groups on separate

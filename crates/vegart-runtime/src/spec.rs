@@ -568,7 +568,7 @@ impl SpecController {
     }
 
     fn reset_nano_cost(&mut self) {
-        if self.cfg.nemo_mtp_cost_feedback {
+        if self.cfg.uses_nemo_mtp_costs() {
             self.nano_cost_policy.reset();
             self.pause_nano_cost_energy();
         }
@@ -2344,14 +2344,16 @@ impl SpecController {
         let cap = max_draft_per_slot.min(3);
         let measure_cost = self.nano_cost_metrics && backend.supports_nano_decode_policy()
             && !backend.supports_pipelined_decode() && !matches!(self.mode, ExecMode::MixedBatch { .. });
-        let eligible = self.cfg.nemo_mtp_cost_feedback && measure_cost && cap > 0
+        let stable_only = self.cfg.nemo_mtp_stable_group_time;
+        let policy_enabled = self.cfg.nemo_mtp_cost_feedback || (stable_only && stable_time_group(self.mode, width));
+        let eligible = measure_cost && policy_enabled && cap > 0
             && width == group.len() && max_total_tokens >= width * (cap + 1)
             && runnable_indices.iter().all(|&i| {
                 let seq = &active[i];
                 seq.grammar.is_none() && seq.remaining_generation_budget() > cap
                     && !(self.cfg.adaptive_spec_backoff && seq.spec_backed_off)
             });
-        let startup = eligible && width < 4 && self.cfg.nemo_mtp_cost_startup_tokens > 0
+        let mut startup = eligible && width < 4 && self.cfg.nemo_mtp_cost_startup_tokens > 0
             && runnable_indices.iter().any(|&i| active[i].generated_tokens.len() <= self.cfg.nemo_mtp_cost_startup_tokens);
         let other_work = !self.no_image_work() || active.iter().any(|seq| seq.phase == SequencePhase::Prefilling);
         let vision_epoch = if eligible && self.nano_energy.is_some() { backend.nano_vision_epoch() } else { None };
@@ -2364,7 +2366,10 @@ impl SpecController {
             self.nano_cost_policy.reset_energy();
         }
         let choice = if eligible {
-            let group_ids: Vec<_> = runnable_indices.iter().map(|&i| active[i].seq_id).collect();
+            let mut group_ids: Vec<_> = runnable_indices.iter().map(|&i| active[i].seq_id).collect();
+            if stable_only {
+                startup = !self.nano_cost_policy.stable_group_ready(&mut group_ids, cap, other_work, startup);
+            }
             if startup {
                 self.nano_cost_policy.warm_start(&group_ids, cap, other_work);
                 None
@@ -2989,10 +2994,14 @@ impl SpecController {
                         self.nano_energy.as_ref().and_then(BoardEnergyMeter::point).and_then(|end| start.delta(end))
                     })
                 } else { None };
-                if window.learn_startup && !outcome.deferred_due_to_oom
-                    && let Some(depth) = depth
-                {
-                    self.nano_cost_policy.observe_startup(depth, observation.committed, wall_us);
+                if window.learn_startup && !outcome.deferred_due_to_oom {
+                    if self.cfg.nemo_mtp_stable_group_time {
+                        // Different per-request depths still represent one completed group round.
+                        self.nano_cost_policy.completed_legacy_window();
+                    }
+                    if let Some(depth) = depth {
+                        self.nano_cost_policy.observe_startup(depth, observation.committed, wall_us);
+                    }
                 }
                 let block = window.choice.and_then(|choice| {
                     if depth == Some(choice.depth) && !outcome.deferred_due_to_oom {
@@ -3003,6 +3012,8 @@ impl SpecController {
                     }
                 });
                 self.stats.nano_mtp_costs.record(observation, window.choice, block, window.learn_startup);
+            } else if self.cfg.nemo_mtp_stable_group_time {
+                self.reset_nano_cost();
             } else {
                 self.nano_cost_policy.reject();
             }
@@ -3271,6 +3282,12 @@ fn preview_nano_draws(seq: &Sequence, rows: &mut [GpuRowSampleRequest]) {
     for row in rows {
         row.nano_draw = Some((rng.next_uniform_f64(), seq.sampling.min_p));
     }
+}
+
+/// A serial sub-batch is not the full set of decoding requests.
+fn stable_time_group(mode: ExecMode, width: usize) -> bool {
+    (2..=3).contains(&width) && matches!(mode, ExecMode::BatchPiped { group_a_slots, group_b_slots, .. }
+        if group_a_slots + group_b_slots == width)
 }
 
 fn target_only_batch(threshold: usize, active_decoders: usize) -> bool {
@@ -3606,6 +3623,17 @@ mod tests {
         assert_eq!(flags, [false, false, true, true, false, false]);
         assert!(!target_only_batch(0, 8));
         assert!(!target_only_batch(1, 1));
+    }
+
+    #[test]
+    fn stable_time_requires_a_whole_pair_or_triple() {
+        for n in 2..=8 {
+            let mode = ExecMode::BatchPiped { group_a_slots: n / 2, group_b_slots: n - n / 2, draft_per_slot: 3 };
+            assert_eq!(stable_time_group(mode, n), n <= 3);
+            assert!(!stable_time_group(mode, n - 1));
+        }
+        assert!(!stable_time_group(ExecMode::SoloStandard { window_len: 3 }, 1));
+        assert!(!stable_time_group(ExecMode::MixedBatch { decode_slots: 2, draft_per_slot: 3 }, 2));
     }
 
     #[test]

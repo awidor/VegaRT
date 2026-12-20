@@ -1,6 +1,6 @@
 import unittest
 
-from compare_nano_costs import PROFILE, after_count, arms, integral
+from compare_nano_costs import PROFILE, after_count, arms, check_stable_trial, integral, stream_gap_stats
 
 
 class NanoCostTrials(unittest.TestCase):
@@ -44,6 +44,41 @@ class NanoCostTrials(unittest.TestCase):
         self.assertFalse(immediate['legacy_immediate']['cost_mtp'])
         self.assertFalse(immediate['combined']['first_decode_immediate'])
         self.assertTrue(immediate['immediate']['first_decode_immediate'])
+
+    def test_longest_gap_preserves_stream_position_and_outlier(self):
+        single = dict(t_start=0, t_first=.1, ttft_ms=100, total_ms=100, decode_ms=0,
+                      chunk_times=[.1], chunk_gaps_ms=[], usage={'completion_tokens': 1}, tool_calls=[])
+        longer = dict(single, chunk_times=[.1, .12, .3425], chunk_gaps_ms=[20, 222.5],
+                      chunk_kinds=['c'] * 3, total_ms=342.5, decode_ms=242.5,
+                      usage={'completion_tokens': 3})
+        gaps = stream_gap_stats([single, longer])['longest_stream_gaps']
+        self.assertIsNone(gaps[0])
+        self.assertEqual((gaps[1]['gap_ms'], gaps[1]['chunk']), (222.5, 2))
+        self.assertAlmostEqual(gaps[1]['offset_ms'], 242.5)
+
+    def test_stable_trial_arms_only_toggle_group_time(self):
+        a, b = [dict(PROFILE, **flags) for _, flags in arms('mtp_stable_group')]
+        self.assertFalse(a.pop('stable_group_time'))
+        self.assertTrue(b.pop('stable_group_time'))
+        self.assertEqual(a, b)
+        self.assertFalse(a['cost_mtp'] or a['energy_mtp'])
+        self.assertTrue(a['first_decode_immediate'])
+        self.assertEqual(a['target_only_at'], 4)
+        self.assertEqual(after_count('replace-2'), 3)
+
+    def test_stable_trial_requires_each_workload_to_exercise_its_policy(self):
+        costs = dict(policy_windows=10, by_width={'2': {'policy_windows': 10}})
+        check_stable_trial(True, 'blend-long-2', costs, {})
+        check_stable_trial(True, 'replace-2', costs, {'policy_windows_at_replacement': 4})
+        with self.assertRaises(AssertionError):
+            check_stable_trial(True, 'count-long-3', costs, {})
+        with self.assertRaises(AssertionError):
+            check_stable_trial(True, 'replace-2', costs, {'policy_windows_at_replacement': 10})
+        with self.assertRaises(AssertionError):
+            check_stable_trial(False, 'blend-long-2', costs, {})
+        for width in ('1', '4'):
+            with self.assertRaises(AssertionError):
+                check_stable_trial(True, 'transition', {'by_width': {width: {'policy_windows': 1}}}, {})
 
     def test_mtp_and_graph_arms_preserve_capacity_controls(self):
         for suite in ('mtp', 'load_mtp', 'graphs', 'balance', 'link', 'cost_mtp', 'cost_load', 'mtp_startup', 'mtp_startup_energy', 'mtp_first_decode'):

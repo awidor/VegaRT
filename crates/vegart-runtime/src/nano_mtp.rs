@@ -10,6 +10,7 @@ use crate::board_energy::{EnergyDelta, EnergyPoint};
 
 const MAX_DEPTH: usize = 3;
 const WARMUP_WINDOWS: usize = 2;
+const STABLE_GROUP_WINDOWS: u8 = 8;
 const PROBE_PERIOD: usize = 16;
 const MIN_ENERGY_SAMPLES: u64 = 3;
 const MIN_ENERGY_US: u64 = 100_000;
@@ -48,6 +49,8 @@ pub struct FirstDecodeCosts {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NanoMtpWidthCosts {
+    /// Completed windows with a cost-policy choice at this decoder count.
+    pub policy_windows: u64,
     pub depths: [NanoMtpDepthCosts; MAX_DEPTH + 1],
     /// A mixture of actual draft depths or verified grammar jumps.
     pub mixed: NanoMtpDepthCosts,
@@ -175,6 +178,7 @@ impl NanoMtpCostStats {
             self.startup_tokens += o.committed as u64;
         }
         if let Some(choice) = choice {
+            width.policy_windows += 1;
             self.policy_windows += 1;
             self.protected_windows += u64::from(choice.protected);
             self.probe_windows += u64::from(choice.probe);
@@ -198,6 +202,7 @@ impl NanoMtpCostStats {
 #[derive(Debug, Default)]
 pub(crate) struct NanoCostPolicy {
     group: Vec<SeqId>,
+    completed_legacy_windows: u8,
     cap: usize,
     other_work: bool,
     estimates: [Estimate; MAX_DEPTH + 1],
@@ -236,6 +241,17 @@ impl NanoCostPolicy {
             self.hold = 0;
             self.reset_energy();
         }
+    }
+
+    /// Only metadata is sorted. Verification and sampling keep scheduler order.
+    pub(crate) fn stable_group_ready(&mut self, group: &mut [SeqId], cap: usize, other_work: bool, startup: bool) -> bool {
+        group.sort_unstable();
+        self.sync_group(group, cap, other_work, false);
+        !startup && self.completed_legacy_windows >= STABLE_GROUP_WINDOWS
+    }
+
+    pub(crate) fn completed_legacy_window(&mut self) {
+        self.completed_legacy_windows = self.completed_legacy_windows.saturating_add(1);
     }
 
     /// Keep the legacy startup behavior and learn from its finalized windows.
@@ -549,6 +565,51 @@ mod tests {
         stats.record_first_decode(3, first, start, start + std::time::Duration::from_millis(12));
         let first = &stats.by_width[&3].first_decode;
         assert_eq!((first.samples, first.wait_us, first.work_us, first.max_gap_us), (1, 30_000, 12_000, 42_000));
+    }
+
+    #[test]
+    fn stable_group_waits_for_completed_windows_and_every_members_startup() {
+        for mut group in [vec![SeqId(1), SeqId(2)], vec![SeqId(1), SeqId(2), SeqId(3)]] {
+            let mut p = NanoCostPolicy::with_high_probe_period(64);
+            for _ in 0..STABLE_GROUP_WINDOWS {
+                // Repeated prepares without a commit cannot age the group.
+                assert!(!p.stable_group_ready(&mut group, 3, false, false));
+                group.reverse();
+                assert!(!p.stable_group_ready(&mut group, 3, false, false));
+                p.warm_start(&group, 3, false);
+                p.completed_legacy_window();
+            }
+            assert!(!p.stable_group_ready(&mut group, 3, false, true));
+            group.reverse();
+            assert!(p.stable_group_ready(&mut group, 3, false, false));
+        }
+    }
+
+    #[test]
+    fn stable_group_restarts_on_replacement_competing_work_and_pause() {
+        let mut p = NanoCostPolicy::with_high_probe_period(64);
+        let mut group = [SeqId(12), SeqId(13), SeqId(14)];
+        let qualify = |p: &mut NanoCostPolicy, group: &mut [SeqId]| {
+            for _ in 0..STABLE_GROUP_WINDOWS {
+                assert!(!p.stable_group_ready(group, 3, false, false));
+                p.completed_legacy_window();
+                p.observe_startup(3, 12, 24_000);
+            }
+            assert!(p.stable_group_ready(group, 3, false, false));
+        };
+        qualify(&mut p, &mut group);
+        group[0] = SeqId(15);
+        assert!(!p.stable_group_ready(&mut group, 3, false, false));
+        assert_eq!(p.estimates[3].windows, 0);
+        qualify(&mut p, &mut group);
+        assert!(!p.stable_group_ready(&mut group, 3, true, false));
+        qualify(&mut p, &mut group);
+        assert!(!p.stable_group_ready(&mut group, 2, false, false));
+        qualify(&mut p, &mut group);
+        // Same IDs after an ineligible or target-only step must requalify.
+        p.reset();
+        assert!(!p.stable_group_ready(&mut group, 3, false, false));
+        assert_eq!(p.completed_legacy_windows, 0);
     }
 
     #[test]

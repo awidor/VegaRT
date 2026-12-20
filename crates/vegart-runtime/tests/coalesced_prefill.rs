@@ -508,3 +508,57 @@ fn cancelled_member_does_not_disturb_its_batch() {
         }
     }
 }
+
+#[test]
+fn nano_pair_requalifies_after_a_four_decoder_pause() {
+    let mut cfg = burst_cfg();
+    cfg.configure_nemo("nemo.pack".into());
+    cfg.speculative.nemo_adaptive_mtp = true;
+    cfg.speculative.nemo_target_only_at = 4;
+    cfg.speculative.nemo_batch_mode = 3;
+    cfg.speculative.nemo_mtp_stable_group_time = true;
+    cfg.scheduler.nemo_first_decode_immediate = true;
+    cfg.scheduler.decode_steps_per_prefill_chunk = 1;
+    let backend = MockStageBackend::new(backend_cfg()).unwrap().with_nano_decode();
+    let mut exec = StageExecutor::new(cfg, Arc::new(backend)).unwrap();
+    let mut streams = Vec::new();
+    let mut submit_pair = |exec: &mut StageExecutor<MockStageBackend>, budget| {
+        for _ in 0..2 {
+            let id = streams.len() + 1;
+            let r = text(prompt(12, 30 + id), vec![], budget);
+            let (req, rx) = request(id as u64, &r);
+            exec.submit(req).unwrap();
+            streams.push((r, rx));
+        }
+    };
+    submit_pair(&mut exec, 128);
+    for _ in 0..8 {
+        exec.step().unwrap();
+    }
+    let stats = exec.status().spec.nano_mtp_costs;
+    assert_eq!(stats.immediate_first_decodes, 1);
+    assert_eq!((stats.startup_windows, stats.policy_windows), (8, 0));
+    exec.step().unwrap();
+    assert_eq!(exec.status().spec.nano_mtp_costs.policy_windows, 1);
+
+    // Two short neighbours complete in exactly two target-only rounds.
+    submit_pair(&mut exec, 3);
+    for _ in 0..2 {
+        exec.step().unwrap();
+    }
+    let paused = exec.status();
+    assert_eq!(paused.spec.nano_target_only_steps, 2);
+    assert_eq!(paused.active_sequences, 2);
+    for _ in 0..8 {
+        exec.step().unwrap();
+    }
+    let stats = exec.status().spec.nano_mtp_costs;
+    assert_eq!((stats.startup_windows, stats.policy_windows), (16, 1));
+    exec.step().unwrap();
+    assert_eq!(exec.status().spec.nano_mtp_costs.by_width[&2].policy_windows, 2);
+    exec.run_until_idle(256).unwrap();
+    exec.audit_invariants().unwrap();
+    for (r, mut rx) in streams {
+        assert_parity(&collect(&mut rx), &cold(&r), "Nano group transition");
+    }
+}

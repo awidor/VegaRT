@@ -163,6 +163,8 @@ def stream_gap_stats(replies):
             i = max(range(len(gaps)), key=gaps.__getitem__)
             longest.append(dict(gap_ms=gaps[i], chunk=i+1,
                                 offset_ms=(stream['chunk_times'][i+1] - stream['t_first'])*1000))
+        else:
+            longest.append(None)
     timing['longest_stream_gaps'] = longest
     timing['first_stream_gaps_ms'] = [s['chunk_gaps_ms'][0] if s['chunk_gaps_ms'] else None for s in replies]
     timing['steady_stream_max_gap_ms'] = [max(s['chunk_gaps_ms'][4:], default=None) for s in replies]
@@ -229,6 +231,27 @@ def workload(url, before, case):
         if any(s['usage']['completion_tokens'] <= 0 for s in replies):
             raise AssertionError('empty completion')
         return [signature(s) for s in replies], stream_gap_stats(replies)
+    if case == 'replace-2':
+        # The long request spans two distinct pairs. Check for actual stream
+        # overlap on both sides; a brief solo interval between pairs is legal.
+        requests = workloads(before['model_id'], 3, 'blend', 384, 851)
+        requests[1]['max_tokens'] = 96
+        requests[2]['max_tokens'] = 160
+        with ThreadPoolExecutor(2) as pool:
+            anchor, outgoing = stream_group(pool, url, requests[:2])
+            old = outgoing.result()
+            if anchor.done():
+                raise AssertionError('anchor finished before replacement')
+            at_change = status(url)['spec']['nano_mtp_costs']['policy_windows']
+            new = http_stream_chat(url, requests[2], 60)
+            long = anchor.result()
+        for partner in (old, new):
+            if max(long['t_first'], partner['t_first']) >= min(long['chunk_times'][-1], partner['chunk_times'][-1]):
+                raise AssertionError('missing overlap during decoder replacement')
+        replies = [long, old, new]
+        details = stream_gap_stats(replies)
+        details['policy_windows_at_replacement'] = at_change - before['spec']['nano_mtp_costs']['policy_windows']
+        return [signature(r) for r in replies], details
     if case == 'transition':
         requests = workloads(before['model_id'], 6, 'blend', 256, 861)
         with ThreadPoolExecutor(6) as pool:
@@ -239,7 +262,7 @@ def workload(url, before, case):
             last = stream_group(pool, url, requests[4:])
             wait_for_load(url, before, 6, 12, [first, *middle, *last])
             replies = [f.result() for f in [first, *middle, *last]]
-        return [signature(r) for r in replies], summarize(replies)
+        return [signature(r) for r in replies], stream_gap_stats(replies)
     if case == 'vision-decode':
         requests = workloads(before['model_id'], 2, 'blend', 384, 871)
         with ThreadPoolExecutor(4) as pool:
@@ -376,14 +399,32 @@ def trial(start, advance, cards, profile, case):
         counts['mtp_costs'] = after['spec']['nano_mtp_costs']
         if profile.get('energy_mtp') and not counts['mtp_costs']['energy_meter_available']:
             raise AssertionError('dual-MI50 energy meter unavailable on this trial host')
+    if 'stable_group_time' in profile:
+        check_stable_trial(profile['stable_group_time'], case, counts['mtp_costs'], details)
     advance()
     return digest(answer), dict(details=details, **counts, **costs)
+
+
+def check_stable_trial(enabled, case, costs, details):
+    # Each trial starts a fresh engine. Per-width counters distinguish
+    # an actual triple from a pair during its startup or tail.
+    for width, stats in costs['by_width'].items():
+        if stats['policy_windows'] and (not enabled or int(width) not in (2, 3)):
+            raise AssertionError('time policy used outside selected group')
+    if not enabled:
+        return
+    if case.startswith(('blend-long-', 'count-long-')):
+        width = int(case.split('-')[-1])
+        if width in (2, 3) and not costs['by_width'].get(str(width), {}).get('policy_windows'):
+            raise AssertionError(f'no stable time selection at width {width}')
+    if case == 'replace-2' and not 0 < details['policy_windows_at_replacement'] < costs['policy_windows']:
+        raise AssertionError('both pairs must reach time selection')
 
 
 def after_count(case):
     if case.startswith(('blend-','dense-','count-')):
         return int(case.split('-')[-1])
-    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3}.get(case, 1)
+    return {'mixed':6,'vision':4,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3,'replace-2':3}.get(case, 1)
 
 
 def arms(suite):
@@ -395,6 +436,11 @@ def arms(suite):
         return [('legacy', {'cost_mtp':False, 'energy_mtp':False}),
                 ('time', {'cost_mtp':True, 'energy_mtp':False}),
                 ('energy', {'cost_mtp':True, 'energy_mtp':True})]
+    if suite == 'mtp_stable_group':
+        common = dict(cost_mtp=False, energy_mtp=False, first_decode_immediate=True,
+                      cost_startup_tokens=8, cost_high_probe_period=64)
+        return [('legacy', dict(common, stable_group_time=False)),
+                ('stable', dict(common, stable_group_time=True))]
     if suite == 'cost_tools':
         return arms('cost_mtp') + [('target', {'mtp':0})]
     if suite == 'mtp_startup':
@@ -440,7 +486,7 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode'),required=True)
+    cli.add_argument('--suite',choices=('engine','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')

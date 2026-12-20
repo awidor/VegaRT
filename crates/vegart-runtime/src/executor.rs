@@ -305,7 +305,7 @@ impl<B: StageBackend> StageExecutor<B> {
             .with_grammar_jump_forward(cfg.scheduler.enable_grammar_jump_forward)
             .with_nano_mtp_costs(
                 backend.supports_nano_decode_policy()
-                    && (cfg.pipeline.nemo_timings || cfg.speculative.nemo_mtp_cost_feedback),
+                    && (cfg.pipeline.nemo_timings || cfg.speculative.uses_nemo_mtp_costs()),
                 Arc::clone(&image_work),
             );
         let vision = ElasticVisionController::new(

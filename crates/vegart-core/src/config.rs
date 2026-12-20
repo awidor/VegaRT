@@ -265,6 +265,8 @@ pub struct SpeculativeConfig {
     pub nemo_adaptive_mtp: bool,
     /// Learn the cost of each draft depth after actual group commit and rollback.
     pub nemo_mtp_cost_feedback: bool,
+    /// Use commit-inclusive time only after the same two or three requests settle.
+    pub nemo_mtp_stable_group_time: bool,
     /// Also compare pooled board-energy samples when the dual-MI50 meter is available.
     pub nemo_mtp_energy_feedback: bool,
     /// Keep the established per-request policy while any decoder is at its initial output tokens.
@@ -321,6 +323,11 @@ pub struct SpeculativeConfig {
 impl SpeculativeConfig {
     /// Largest number of per-depth draft temperature multipliers (`VEGA_DF2_CAL_DEPTHS`).
     pub const DF2_CAL_DEPTHS: usize = 8;
+
+    /// Either cost policy needs commit-inclusive measurements on the native backend.
+    pub fn uses_nemo_mtp_costs(&self) -> bool {
+        self.nemo_mtp_cost_feedback || self.nemo_mtp_stable_group_time
+    }
 
     fn validate_draft_calibration(&self) -> Result<()> {
         let scale_ok = |x: f32| x.is_finite() && (0.25..=4.0).contains(&x);
@@ -599,6 +606,7 @@ impl Default for SpeculativeConfig {
             nemo_target_only_at: 0,
             nemo_adaptive_mtp: false,
             nemo_mtp_cost_feedback: false,
+            nemo_mtp_stable_group_time: false,
             nemo_mtp_energy_feedback: false,
             nemo_mtp_cost_startup_tokens: 8,
             nemo_mtp_high_acceptance_probe_period: 64,
@@ -754,7 +762,10 @@ impl RuntimeConfig {
                 "Nano parallel vision requires native elastic vision and a 0..=60 CU mask".into(),
             ));
         }
-        if self.speculative.nemo_mtp_cost_feedback
+        if self.speculative.nemo_mtp_stable_group_time && self.speculative.nemo_mtp_cost_feedback {
+            return Err(VegaError::InvalidConfig("choose either stable-group time or unrestricted MTP cost feedback".into()));
+        }
+        if self.speculative.uses_nemo_mtp_costs()
             && (self.model.nemo_path.is_none() || !self.speculative.enabled || !self.speculative.nemo_adaptive_mtp)
         {
             return Err(VegaError::InvalidConfig("MTP cost feedback requires native adaptive MTP".into()));
@@ -959,6 +970,21 @@ mod tests {
         cfg.speculative.nemo_adaptive_mtp = true;
         cfg.validate().unwrap();
         cfg.speculative.enabled = false;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn stable_group_time_is_an_independent_time_only_opt_in() {
+        let base = "[model]\nnemo_path = 'nemo.pack'\n[speculative]\nnemo_adaptive_mtp = true\nnemo_target_only_at = 4\n";
+        assert!(!RuntimeConfig::from_toml_str(base).unwrap().speculative.nemo_mtp_stable_group_time);
+        let setting = format!("{base}nemo_mtp_stable_group_time = true\n");
+        let mut cfg = RuntimeConfig::from_toml_str(&setting).unwrap();
+        assert!(cfg.speculative.uses_nemo_mtp_costs());
+        assert_eq!(cfg.speculative.nemo_target_only_at, 4);
+        for conflict in ["nemo_mtp_cost_feedback", "nemo_mtp_energy_feedback"] {
+            assert!(RuntimeConfig::from_toml_str(&format!("{setting}{conflict} = true")).is_err());
+        }
+        cfg.speculative.nemo_adaptive_mtp = false;
         assert!(cfg.validate().is_err());
     }
 

@@ -118,6 +118,12 @@ one to three text requests has just emitted its first token. It retains
 normal scheduling for waiting sequences, image work, grammar and cancelled
 requests. The existing L3-ready policy is unchanged.
 
+The independent stable-group time option reuses the cost controller with
+sorted sequence IDs for a whole pair or triple. It waits for eight completed
+eligible windows and the configured startup period. A change of participants,
+depth cap or competing-work flag requalifies the group on the per-request path.
+The per-width `policy_windows` counter identifies where time selection ran.
+
 Optional energy feedback uses a background board-power sampler on hosts
 with exactly two compatible MI50 sensors. It runs only in eligible decode
 work. At least three samples and 100 ms of matching-depth work are pooled
