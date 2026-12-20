@@ -427,16 +427,13 @@ pub struct NemoBackend {
     blocks: u32,
     inner: Mutex<Inner>,
     cross_step: AtomicBool,
-    vision_resident: Arc<AtomicU64>,
 }
 impl NemoBackend {
     pub fn new(cfg: &RuntimeConfig) -> Result<Self> {
         cfg.validate()?;
         let (stages, tower, blocks) = device::load(cfg)?;
         let bounce = PinnedBuf::alloc_zeroed(BATCH * 4 * H)?;
-        let vision_resident = tower.resident_bytes.clone();
         Ok(Self {
-            vision_resident,
             slots: cfg.pipeline.max_active_slots,
             blocks,
             vision_epoch: AtomicU64::default(),
@@ -469,9 +466,8 @@ impl NemoBackend {
         state.link_min_rows = cfg.pipeline.nemo_async_link_min_rows;
         // A fresh trial must measure the first image as a cold load.
         let mut lane = self.vision.lock().expect("vision lock");
-        lane.tower.release();
+        lane.tower.scratch = None;
         lane.tower.tiled = cfg.pipeline.nemo_tiled_vision;
-        lane.tower.resident = cfg.pipeline.nemo_resident_vision;
         lane.stream = VisionLane::stream(cfg)?;
         lane.timer = Timer::new(cfg.pipeline.nemo_timings);
         state.last_vision = crate::NanoTimings::default();
@@ -1113,7 +1109,7 @@ impl StageBackend for NemoBackend {
     }
     fn unload_elastic_vision(&self) -> Result<()> {
         let mut state = self.lock();
-        self.vision.lock().expect("vision lock").tower.release();
+        self.vision.lock().expect("vision lock").tower.scratch = None;
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
         Ok(())
@@ -1185,7 +1181,6 @@ impl StageBackend for NemoBackend {
     fn stats(&self) -> BackendStats {
         let mut state = self.lock();
         let mut stats = state.stats.clone();
-        stats.vision_resident_bytes = self.vision_resident.load(Ordering::Acquire);
         if state.stages[0].timer.enabled() {
             let mut reports = [state.stages[0].timer.snapshot(), state.stages[1].timer.snapshot()];
             if let Ok(mut lane) = self.vision.try_lock() {

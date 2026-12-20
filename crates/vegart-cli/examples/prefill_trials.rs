@@ -86,7 +86,6 @@ struct Profile {
     decode_tiles: Option<bool>,
     fused_pack: Option<bool>,
     tiled_vision: Option<bool>,
-    resident_vision: Option<bool>,
     graphs: Option<bool>,
     timings: Option<bool>,
     parallel_vision: Option<bool>,
@@ -238,9 +237,6 @@ impl Profile {
         }
         if let Some(enabled) = self.tiled_vision {
             cfg.pipeline.nemo_tiled_vision = enabled;
-        }
-        if let Some(enabled) = self.resident_vision {
-            cfg.pipeline.nemo_resident_vision = enabled;
         }
         if let Some(enabled) = self.quads {
             cfg.pipeline.nemo_prefill_quads = enabled;
@@ -480,7 +476,6 @@ mod tests {
             decode_tiles: None,
             fused_pack: None,
             tiled_vision: None,
-            resident_vision: None,
             graphs: None,
             timings: None,
             parallel_vision: None,

@@ -399,8 +399,8 @@ def workload(url, before, case):
     if case == 'vision-hd':
         return concurrent_image(url, before['model_id'], 1280, 4.6)[:2]
     if case in WARM_IMAGES:
-        # A first image loads the encoder. A short question follows while a
-        # background weight copy may run; the measured image finds it loaded.
+        # A first image loads the encoder and a short question follows. The
+        # measured image three seconds later finds the encoder loaded.
         width, duration = WARM_IMAGES[case]
         first, usage = complete(url, jpeg(before['model_id'], width, 81))
         if first[0].strip().lower().rstrip('.') != 'red' or usage['cached']:
@@ -410,10 +410,8 @@ def workload(url, before, case):
         if gap[0].strip() != '7':
             raise AssertionError('incorrect short answer')
         time.sleep(max(0, loaded + 3 - time.perf_counter()))
-        resident = status(url)['backend'].get('vision_resident_bytes', 0)
         output, details = concurrent_image(url, before['model_id'], width, duration)[:2]
-        return [first[0], gap[0], output], dict(details, first_image_ms=usage['ms'], gap_ms=gap_usage['ms'],
-                                                resident_bytes=resident)
+        return [first[0], gap[0], output], dict(details, first_image_ms=usage['ms'], gap_ms=gap_usage['ms'])
     if case == 'tools':
         with patch.dict(verify.AGENT_SAMPLING, {'reasoning_effort':'high'}):
             return tools(url, before, detailed=True)

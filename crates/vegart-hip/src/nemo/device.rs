@@ -3,9 +3,6 @@ use crate::graph::{GraphCache, GraphKey};
 use crate::nemo_graph::NanoGraphWarmup;
 use std::ffi::c_void;
 use std::mem::size_of_val;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
 
 use super::{BATCH, Batch, H, ROW_WORDS, STATE, STRIDE, TAP, VOCAB};
@@ -43,9 +40,6 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
-        resident: *mut u8,
-        resident_bytes: usize,
-        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -59,9 +53,6 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
-        resident: *mut u8,
-        resident_bytes: usize,
-        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -73,9 +64,6 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
-        resident: *mut u8,
-        resident_bytes: usize,
-        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -286,19 +274,10 @@ impl Transfer for DeviceBuf<u8> {
     }
 }
 
-/// Pinned copy of the vision weights while the encoder is loaded. The first
-/// encode fills it layer by layer; `valid` is the filled prefix in bytes.
-#[derive(Debug)]
-struct Resident {
-    host: PinnedBuf<u8>,
-    valid: usize,
-}
-
 #[derive(Debug)]
 pub(super) struct VisionScratch {
     device: DeviceBuf<u8>,
     staging: PinnedBuf<u8>,
-    resident: Option<Resident>,
 }
 
 impl VisionScratch {
@@ -307,17 +286,8 @@ impl VisionScratch {
             device: DeviceBuf::alloc_uninit(StageId::Stage0, bytes)?,
             // The alternate copy stream needs a distinct host layer.
             staging: PinnedBuf::alloc_zeroed(if tiled { 256 << 20 } else { 128 << 20 })?,
-            resident: None,
         })
     }
-}
-
-/// Background copy of the vision weights into pinned memory. It starts after
-/// the first complete encode, so that image never waits for the allocation.
-#[derive(Debug)]
-struct Filler {
-    cancel: Arc<AtomicBool>,
-    handle: JoinHandle<Result<Option<PinnedBuf<u8>>>>,
 }
 
 #[derive(Debug)]
@@ -327,93 +297,8 @@ pub(super) struct Tower {
     pub bytes: usize,
     pub scratch: Option<VisionScratch>,
     pub tiled: bool,
-    pub resident: bool,
-    filler: Option<Filler>,
-    /// Size of a completed pinned weight copy, zero without one.
-    pub resident_bytes: Arc<AtomicU64>,
-}
-
-impl Drop for Tower {
-    // The copy thread reads the mapped pack.
-    fn drop(&mut self) {
-        self.stop_filler();
-    }
 }
 impl Tower {
-    /// Size of the vision weights at the end of the pack.
-    fn weight_bytes(&self) -> usize {
-        self.file.as_slice().len() - self.offset
-    }
-
-    /// Release the encoder scratch and any pinned weight copy.
-    pub(super) fn release(&mut self) {
-        self.stop_filler();
-        self.scratch = None;
-        self.resident_bytes.store(0, Ordering::Release);
-    }
-
-    fn stop_filler(&mut self) {
-        if let Some(filler) = self.filler.take() {
-            filler.cancel.store(true, Ordering::Release);
-            let _ = filler.handle.join();
-        }
-    }
-
-    fn start_filler(&mut self) {
-        let loaded = self.scratch.as_ref().is_some_and(|s| s.resident.is_none());
-        if !self.resident || !loaded || self.filler.is_some() {
-            return;
-        }
-        let len = self.weight_bytes();
-        let src = self.file.as_slice()[self.offset..].as_ptr() as usize;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (stop, done) = (cancel.clone(), self.resident_bytes.clone());
-        let spawned = std::thread::Builder::new().name("nano-vision-pin".into()).spawn(move || {
-            select(StageId::Stage0)?;
-            let mut host = PinnedBuf::<u8>::alloc_zeroed(len)?;
-            // SAFETY: the tower joins this thread before its mapping is
-            // released, and the mapped pack is immutable.
-            let src = unsafe { std::slice::from_raw_parts(src as *const u8, len) };
-            for (to, from) in host.as_mut_slice().chunks_mut(64 << 20).zip(src.chunks(64 << 20)) {
-                if stop.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                to.copy_from_slice(from);
-            }
-            done.store(len as u64, Ordering::Release);
-            Ok(Some(host))
-        });
-        match spawned {
-            Ok(handle) => self.filler = Some(Filler { cancel, handle }),
-            Err(e) => tracing::warn!(error = %e, "pinned vision copy not started"),
-        }
-    }
-
-    /// Take a completed copy at an encode boundary. Failures keep staging.
-    fn adopt_filler(&mut self) {
-        if !self.filler.as_ref().is_some_and(|f| f.handle.is_finished()) {
-            return;
-        }
-        let filler = self.filler.take().expect("finished filler");
-        match filler.handle.join() {
-            Ok(Ok(Some(host))) => {
-                if let Some(scratch) = self.scratch.as_mut() {
-                    let valid = host.len();
-                    scratch.resident = Some(Resident { host, valid });
-                }
-            }
-            Ok(Ok(None)) => {}
-            Ok(Err(e)) => {
-                self.resident_bytes.store(0, Ordering::Release);
-                tracing::warn!(error = %e, "pinned vision copy failed");
-            }
-            Err(_) => {
-                self.resident_bytes.store(0, Ordering::Release);
-                tracing::warn!("pinned vision copy panicked");
-            }
-        }
-    }
-
     pub(super) fn encode(
         &mut self,
         s: &HipStream,
@@ -421,7 +306,6 @@ impl Tower {
         out: &mut [f32],
         interrupted: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
-        self.adopt_filler();
         let scratch = self
             .scratch
             .as_mut()
@@ -430,10 +314,6 @@ impl Tower {
         let weights = self.file.as_slice()[self.offset..].as_ptr();
         let host = scratch.staging.as_mut_ptr();
         let len = scratch.staging.len();
-        let (resident, resident_len, valid) = match scratch.resident.as_mut() {
-            Some(r) => (r.host.as_mut_ptr(), r.host.len(), &raw mut r.valid),
-            None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
-        };
         let work = scratch.device.as_mut_device_ptr();
         let pixels = img.chw_f32.as_ptr();
         let target = out.as_mut_ptr();
@@ -448,12 +328,11 @@ impl Tower {
             // image slices remain live under the tower lock through sync.
             let code = unsafe {
                 if step != 30 {
-                    vegart_nemo_vision_slice(weights, host, len, resident, resident_len, valid, work,
-                        pixels, img.width, img.height, target, s.raw(), start, start + step as u32)
+                    vegart_nemo_vision_slice(weights, host, len, work, pixels, img.width,
+                        img.height, target, s.raw(), start, start + step as u32)
                 } else {
                     let encode = if self.tiled { vegart_nemo_vision_tiled } else { vegart_nemo_vision_staged };
-                    encode(weights, host, len, resident, resident_len, valid, work, pixels, img.width,
-                        img.height, target, s.raw())
+                    encode(weights, host, len, work, pixels, img.width, img.height, target, s.raw())
                 }
             };
             if code != 0 {
@@ -461,7 +340,6 @@ impl Tower {
                 check_status("nemo_vision", code)?;
             }
         }
-        self.start_filler();
         Ok(())
     }
 }
@@ -622,9 +500,6 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             bytes: sizes[5],
             scratch: None,
             tiled: cfg.pipeline.nemo_tiled_vision,
-            resident: cfg.pipeline.nemo_resident_vision,
-            filler: None,
-            resident_bytes: Arc::default(),
         },
         blocks,
     ))
