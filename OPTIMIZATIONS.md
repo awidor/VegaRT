@@ -1082,10 +1082,113 @@ logit downloads remained 4,467.75 and 80 MiB per arm. KV downloads,
 published L3 bytes and process disk writes were zero. Sampled VRAM peaks
 were about 30,595 and 30,797 MiB and RSS peaked at 52.75 GiB in both arms.
 
-Keep the feature opt-in. The free-answer savings justify a separate
-release evaluation, including startup gaps under controlled arrivals
-and full backend parity. The seven cases do not establish the frequency
-of stable groups in service or an optimal threshold.
+#### Controlled arrival and activation timing
+
+At `f46d47f` the release trial binary was byte-identical to the one
+used for the 28 pairs. The separate [diagnostic patch](scripts/trials/nano-startup.patch)
+records the host interval of each standalone prefill and the time of each
+decode choice, its width, the policy and startup flags and the smallest
+generated-token count. Apply it only to an isolated copy. Build the HIP
+`prefill_trials` example there. With the normal eight-slot profile and a
+private cache directory, run the [arrival driver](scripts/compare_nano_startup.py)
+from an empty work directory. Its child writes the trace on standard error.
+Use absolute paths and set `TMPDIR` to the private cache directory.
+
+```bash
+ln -s "$TRACED_PREFILL_TRIALS" diag
+ln -s "$NANO_CONFIG" trial.toml
+python3 -B "$SOURCE/scripts/compare_nano_startup.py" > arrivals.jsonl 2> trace.log
+python3 -B "$SOURCE/scripts/compare_nano_startup.py" --count > counts.jsonl 2> trace.log
+```
+
+We used the same two 180 W boards, high DPM, private empty caches,
+immediate first decode, sampling and seeds as the free triple above,
+with 128 output tokens per stream. To queue a common first group, start
+a separate 121-token prefill with a single output token. An initial
+281-token setup was interrupted by the short arrivals and excluded
+before comparison. The shorter input stays below the long-prefill yield
+threshold. Submit all three together or submit two together and the
+third 45 or 600 ms after the primer returns. Every run verified the same
+ordered output. Four AB/BA pairs per row. Values are median maximum
+event gaps across all streams in ms (minimum … maximum). The last
+column uses intervals starting after the first time choice at width three.
+
+| Arrival | Per request | Stable group | After activation, stable group |
+| --- | ---: | ---: | ---: |
+| Together | 58.6 (58.4–58.8) | 58.7 (58.7–58.7) | 58.6 (58.4–58.7) |
+| Third during pair prefill | 108.1 (107.7–108.9) | 108.0 (107.8–108.1) | 58.8 (58.6–59.1) |
+| Third after pair settles | 108.2 (106.8–109.4) | 108.0 (107.0–109.0) | 51.1 (50.7–51.1) |
+
+At the 45 ms offset the third request started 45.5–45.8 ms into the
+pair prefill. The second output gap in one of the first two streams was
+the longest in all eight runs. The third prompt's standalone 30-token
+prefill overlapped 88.9–89.9 ms of that gap, leaving 18.7–19.0 ms.
+The first group-time choice followed the end of the gap by 317–326 ms.
+At 600 ms, the pair had made seven time choices before the new arrival.
+The long gap moved to a later event and still contained the new prefill.
+The triple completed eight fresh per-request windows before switching.
+These data explain the timing seen in the controlled reproduction.
+Changing the eight-window guard cannot shorten that prefill. Keep the
+guard and the immediate first decode.
+
+Two extra pairs of counting triples in the uninstrumented confirmation
+had maximum gaps of 129–130 ms on the candidate. We repeated the
+diagnostic with `count_seeded` for the simultaneous and 45 ms arrivals,
+four more pairs each. All 16 outputs matched. With simultaneous arrivals
+the maximum gaps were 53.6–54.3 / 53.9–55.1 ms. The staggered runs reached
+131.1–132.5 / 128.4–131.4 ms, including 109.7–113.5 ms of third-prompt
+prefill. The candidate's first triple time decision followed the end of
+the gap by 369–371 ms. No interval starting after that decision exceeded
+59.6 ms in these controlled runs.
+
+#### Release parity on the stable-group profile
+
+The uninstrumented build passed all 13 GPU tests, CPU and HIP Clippy,
+279 Rust tests including the trial profiles, 48 Python tests and the
+880-kernel zero-spill audit. The [defaults driver](scripts/compare_nano_defaults.py)
+compared the enabled profile with the original `673fc24` trial binary.
+All 22 signatures matched across short, cached, structured, batch and
+vision suites, including L3 reopen with 4,064 of 4,066 tokens reused.
+The five live CLI paths matched a fresh target-only reference with zero
+maximum logprob difference. The separate five-path probe, decision
+semantics, eight-seed sampling check and two vision loads with an
+intervening unload passed.
+
+Only the isolated [two-turn synthetic tool fixture](scripts/compare_nano_q8.py)
+used high thinking with a limit of 1,024 tokens per turn, temperature 1,
+top-p 0.95 and top-k 20. Its output signature matched the previous
+MXFP4 reference including reasoning and tool arguments. It generated
+84 and 290 tokens and reused 17,656 tokens in turn two. The largest
+stream gaps were 130.1 and 449.8 ms. Both turns ran with one decoder
+and zero group-time choices.
+
+#### Uninstrumented confirmation
+
+Re-run the cost driver above with two pairs each (AB, BA) for
+`blend-long-3 count-long-3 blend-long-2 replace-2`. All 16 signatures
+matched the earlier seven-case comparison. Cells give the two paired
+values in run order, A / B. Energy includes both boards.
+
+| Case | Wall ms | CPU ms | Board J | Largest gap ms |
+| --- | ---: | ---: | ---: | ---: |
+| Free × 3 | 9572 / 7854, 9400 / 7851 | 9370 / 8210, 9250 / 8190 | 2222 / 1749, 2175 / 1754 | 59.1 / 107.0, 105.1 / 108.7 |
+| Count × 3 | 5527 / 5580, 5516 / 5576 | 5260 / 5270, 5230 / 5260 | 1436 / 1419, 1423 / 1397 | 57.3 / 130.4, 54.0 / 129.3 |
+| Free × 2 | 7363 / 6207, 7357 / 6388 | 7290 / 6280, 7270 / 6550 | 1686 / 1397, 1654 / 1434 | 41.9 / 101.3, 42.2 / 42.2 |
+| Replacement | 6177 / 6042, 6181 / 6017 | 6350 / 6330, 6350 / 6280 | 1373 / 1307, 1397 / 1327 | 104.6 / 104.8, 102.4 / 104.3 |
+
+Across these eight pairs, each arm generated 7,424 tokens. Wall time
+fell from 57.09 to 51.51 s, process CPU from 56.37 to 52.37 s and board
+energy from 13.37 to 11.79 kJ. Sampled busy seconds fell from 24.56 to
+22.23 and 33.18 to 29.61 on devices 0 and 1. Rollbacks fell from 813
+to 551. Counting triples took 53–60 ms longer with 17–26 J less energy.
+After the first four gaps, free and counting triples peaked at
+59.1 / 59.4 and 57.3 / 54.6 ms respectively. The arrival experiment
+reproduced the early gaps in both arms. Uninstrumented runs alone do
+not identify the cause of each individual outlier.
+
+The sustained free-answer and replacement gains justify enabling the
+option on this tested profile. The portable default stays off. Disable
+`nemo_mtp_stable_group_time` to return to per-request selection.
 
 ## Verification across two stages
 

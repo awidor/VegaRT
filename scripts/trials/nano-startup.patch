@@ -1,0 +1,21 @@
+--- a/crates/vegart-runtime/src/executor.rs
++++ b/crates/vegart-runtime/src/executor.rs
+@@ -1172,3 +1172,10 @@
+         match self.plan_prefill_with(token_budget, alternate.as_ref())? {
+-            PrefillPlanning::Planned(plan) => self.execute_prefill_plan(plan),
++            PrefillPlanning::Planned(plan) => {
++                let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
++                let width = plan.slices.len();
++                let tokens = plan.total_tokens;
++                let result = self.execute_prefill_plan(plan);
++                eprintln!("TRACE P {ts} {} {width} {tokens}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros());
++                result
++            },
+             PrefillPlanning::Nothing(did_work) => Ok(did_work),
+--- a/crates/vegart-runtime/src/spec.rs
++++ b/crates/vegart-runtime/src/spec.rs
+@@ -2384,2 +2384,4 @@
+         };
++        eprintln!("TRACE D {} {} {} {} {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros(), width, u8::from(choice.is_some()),
++            u8::from(startup), runnable_indices.iter().map(|&i| active[i].generated_tokens.len()).min().unwrap_or(0));
+         let cost_window = measure_cost.then(|| CostWindow {
