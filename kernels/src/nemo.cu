@@ -58,6 +58,13 @@ template <bool run> size_t walk(Step p, Stream s, bool quad = false, bool local 
     }
     Scratch a{p.work, n, local};
     float *x = a.take(H), *y = a.take(H), *shortcut = a.take(H);
+    float *packed = fused_pack && n <= 16 ? a.take(H / 4 + H / 32) : nullptr;
+    auto mixed_norm = [&](const Matrix &gain, const float *read) {
+        if (packed && gain.cols == H)
+            norm_packed(s, n, x, p.link, gain, read, packed);
+        else
+            norm(s, n, x, p.link, gain, nullptr, read);
+    };
     for (int i = p.stage ? 38 : 0; i < (p.stage ? 72 : 38); ++i) {
         if (PATTERN[i] != '*' && PATTERN[i] != 'M')
             continue;
@@ -65,7 +72,7 @@ template <bool run> size_t walk(Step p, Stream s, bool quad = false, bool local 
         Norm before{c};
         if constexpr (run)
             if (!p.mode)
-                norm(s, n, x, p.link, before.gain, nullptr, conn.read.f());
+                mixed_norm(before.gain, conn.read.f());
         if (PATTERN[i] == 'M') {
             Gdp w{c};
             if constexpr (run)
@@ -101,7 +108,7 @@ template <bool run> size_t walk(Step p, Stream s, bool quad = false, bool local 
             if constexpr (run)
                 if (!p.mode) {
                     write(s, n, p.link, y, conn);
-                    norm(s, n, x, p.link, after.gain, nullptr, ffn.read.f());
+                    mixed_norm(after.gain, ffn.read.f());
                     Scratch b = a;
                     float *mid = b.take(12288), *temp = b.take(4096);
                     linear(s, n, mid, w.up, x, temp, true, local);
@@ -184,7 +191,9 @@ extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_
     trace::StepTrace step(*p, reinterpret_cast<Stream>(stream));
 #endif
     decode_tiles = profile & 4;
+    fused_pack = profile & 8;
     walk<true>(*p, reinterpret_cast<Stream>(stream), profile & 1, profile & 2);
-    decode_tiles = false;
+    decode_tiles = fused_pack = false;
+    drop_prepacked();
     return hipGetLastError() == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
 }

@@ -73,9 +73,6 @@ mm_tile(float *dst, const float *x, const uint16_t *w, int m, int n, int k, bool
 // CPU staging, H2D and the preceding layer can overlap. A slot may be
 // overwritten only once both its host and device readers are done.
 struct LayerUpload {
-    LayerUpload() = default;
-    LayerUpload(const LayerUpload &) = delete;
-    LayerUpload &operator=(const LayerUpload &) = delete;
     hipStream_t copy = nullptr;
     hipEvent_t ready[2]{}, consumed[2]{};
     bool init() {
@@ -97,16 +94,6 @@ struct LayerUpload {
             if (consumed[i]) (void)hipEventDestroy(consumed[i]);
         }
     }
-};
-// Interruptible encodes run in slices of a few layers. Keep the copy stream
-// and events across the slices of one image and stage the first layer of
-// the next slice while the current one finishes.
-struct SliceUpload {
-    LayerUpload transfer;
-    const uint8_t *weights = nullptr;
-    uint32_t next = 0;
-    int step = 0;
-    bool staged = false;
 };
 inline void dense(bool tiled, Stream s, int n, float *y, const float *x, Matrix w, bool residual = false) {
     if (tiled && w.rows % 128 == 0 && w.cols % 4 == 0) {
@@ -171,8 +158,7 @@ __global__ void merge(float *dst, const float *src, int cols) {
 static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
                                                 void *scratch, const float *pixels, uint32_t width,
                                                 uint32_t height, float *output, VegaStreamHandle stream,
-                                                uint32_t begin = 0, uint32_t end = 30,
-                                                nemo::SliceUpload *slices = nullptr) {
+                                                uint32_t begin = 0, uint32_t end = 30) {
     using namespace nemo;
     if (begin >= end || end > 30) return VEGA_ERR_INVALID_ARG;
     const size_t buffers = tiled ? 2 : 1;
@@ -184,26 +170,12 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
     auto *base = static_cast<uint8_t *>(scratch);
     float *x = reinterpret_cast<float *>(base + buffers * LAYER_BYTES), *tmp = x + n * V, *q = tmp + n * V;
     float *k = q + n * V, *v = k + n * V, *mid = v + n * V;
-    LayerUpload local;
-    LayerUpload &transfer = slices ? slices->transfer : local;
-    if (tiled && !transfer.copy && !transfer.init()) return VEGA_ERR_HIP_RUNTIME;
-    // The previous slice synchronized `s` after its staged copy, so a stale
-    // stage needs no wait. Only the same image and layer may reuse it.
-    const uint8_t *base_weights = weights;
-    bool staged = slices && tiled && slices->staged && begin && slices->next == begin &&
-                  slices->weights == base_weights;
-    int step = staged ? slices->step : 0;
-    if (slices)
-        slices->staged = false;
+    LayerUpload transfer;
+    if (tiled && !transfer.init()) return VEGA_ERR_HIP_RUNTIME;
+    int step = 0;
     auto buffer = [&]() { return base + ((tiled ? step : 0) & 1) * LAYER_BYTES; };
     auto upload = [&](size_t len) {
         if (len > LAYER_BYTES) return false;
-        if (staged) {
-            staged = false;
-            weights += len;
-            ++step;
-            return true;
-        }
         int idx = tiled ? (step & 1) : 0;
         uint8_t *host = staging + idx * LAYER_BYTES;
         if (tiled) {
@@ -277,24 +249,8 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
         dense(tiled, s, n, x, q, w.down, true);
     }
     if (end < 30) {
-        if (slices && tiled) {
-            Cursor layout{nullptr};
-            (void)VisionBlock{layout};
-            int at = step;
-            if (!upload(layout.off))
-                return VEGA_ERR_HIP_RUNTIME;
-            // The handles stay in place; LayerUpload must never be copied.
-            slices->weights = base_weights;
-            slices->next = end;
-            slices->step = at;
-            slices->staged = true;
-        }
-        if (hipGetLastError() != hipSuccess || hipStreamSynchronize(s) != hipSuccess) {
-            if (slices)
-                slices->staged = false;
-            return VEGA_ERR_HIP_RUNTIME;
-        }
-        return VEGA_OK;
+        if (hipGetLastError() != hipSuccess) return VEGA_ERR_HIP_RUNTIME;
+        return hipStreamSynchronize(s) == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
     }
     Cursor final{buffer()};
     Projector proj{final};
@@ -328,8 +284,6 @@ extern "C" VegaStatus vegart_nemo_vision_slice(const uint8_t *weights, uint8_t *
                                                void *scratch, const float *pixels, uint32_t width,
                                                uint32_t height, float *output, VegaStreamHandle stream,
                                                uint32_t begin, uint32_t end) {
-    // One image encodes on one thread under the tower lock.
-    static thread_local nemo::SliceUpload slices;
     return vision_forward(true, weights, staging, staging_bytes, scratch, pixels, width, height,
-                          output, stream, begin, end, &slices);
+                          output, stream, begin, end);
 }

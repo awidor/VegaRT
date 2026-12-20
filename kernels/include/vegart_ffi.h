@@ -81,7 +81,8 @@ typedef struct VegaNemoStep {
 /* Sizes: embedding, trunk0, trunk1 + MTP, vision, forward scratch, vision scratch. */
 VegaStatus vegart_nemo_sizes(uint64_t sizes[6]);
 // profile: bit 0 shares routed expert weights, bit 1 keeps activations in LDS,
-// bit 2 selects one-wave Q8 rows and four-row vocabulary head tiles in decode.
+// bit 2 selects one-wave Q8 rows and four-row vocabulary head tiles in decode,
+// bit 3 packs the output of mixing RMS norms for the next projection (<= 16 rows).
 VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *step, uint32_t profile, VegaStreamHandle stream);
 VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
 /* Optimized Pixtral uses two 128 MiB pinned host layers and a private copy stream. */

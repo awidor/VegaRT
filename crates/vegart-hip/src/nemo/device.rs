@@ -76,6 +76,7 @@ unsafe extern "C" {
 /// Kernel choices as documented for `vegart_nemo_forward_profile`.
 pub(super) fn profile(cfg: &vegart_core::config::PipelineConfig) -> u32 {
     u32::from(cfg.nemo_prefill_quads) | u32::from(cfg.nemo_local_tiles) << 1 | u32::from(cfg.nemo_decode_tiles) << 2
+        | u32::from(cfg.nemo_fused_pack) << 3
 }
 
 #[derive(Debug)]

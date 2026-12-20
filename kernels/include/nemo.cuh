@@ -81,10 +81,12 @@ __device__ inline float relu2(float x) {
 // Stage a whole row in LDS. One wave still performs the 64-strided
 // reduction in exactly the original order; all waves load and write.
 // Keep the runtime divisor: folding it to a reciprocal changes rounding.
-template <int width, int threads, bool mix, bool centered>
+// `emit` also writes the unpaired Q8 activations of the contiguous output
+// with the divisor and rounding of `quantize`; group maxima are exact.
+template <int width, int threads, bool mix, bool centered, bool emit = false>
 static __global__ void __launch_bounds__(threads, 1)
     normalize(float *dst, const float *src, const float *gain, int d, const float *bias, const float *read,
-              int out_stride) {
+              int out_stride, int8_t *packed = nullptr, float *packed_scale = nullptr) {
     int row = blockIdx.x, l = threadIdx.x;
     src += row * width * (mix ? 3 : 1);
     dst += row * out_stride;
@@ -126,11 +128,23 @@ static __global__ void __launch_bounds__(threads, 1)
 #pragma unroll
     for (int j = 0; j < width / threads; ++j) {
         int i = l + j * threads;
-        dst[i] = (vals[i] - (centered ? mean : 0.f)) * scale * gain[i] + (centered ? bias[i] : 0.f);
+        float v = (vals[i] - (centered ? mean : 0.f)) * scale * gain[i] + (centered ? bias[i] : 0.f);
+        dst[i] = v;
+        if constexpr (emit) {
+            static_assert(threads % 32 == 0);
+            int e = row * width + i;
+            float q = subwave32_max(fabsf(v)) * (1.f / 127.f);
+            if (!(e & 31))
+                packed_scale[e >> 5] = q;
+            packed[e] = q == 0 ? 0 : int(rintf(v / q));
+        }
     }
 }
+// Source of the pending fused pack (see `norm_packed`); every plain norm drops it.
+inline thread_local const float *prepacked_x = nullptr;
 inline void norm(Stream s, int n, float *dst, const float *x, Matrix gain, const float *bias = nullptr,
                  const float *read = nullptr, int stride = 0) {
+    prepacked_x = nullptr;
     auto launch = [&]<int width, int threads, bool mix, bool centered>() {
         static_assert(width % threads == 0);
         normalize<width, threads, mix, centered>

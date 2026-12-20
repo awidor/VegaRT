@@ -9,6 +9,9 @@ namespace nemo {
 // (`vegart_nemo_forward_profile` bit 2): narrow one-row Q8 waves and wider
 // vocabulary head tiles. Every output keeps its lanes and summation order.
 inline thread_local bool decode_tiles = false;
+// Profile bit 3: up to 16 rows, a mixing RMS norm also packs its output for
+// the next dense projection (`norm_packed`). Any other norm drops the pack.
+inline thread_local bool fused_pack = false;
 // Signed Q8 activations scaled independently per group of 32. MXFP4 pairs are
 // low-nibble first, so transpose only the activation bytes for the two dot4s.
 struct Group32 {
@@ -26,6 +29,21 @@ __global__ void quantize(Act a, const float *x, bool paired) {
         a.scale[b] = d;
     int col = paired ? ((l & 24) + (l & 1) * 4 + ((l & 7) >> 1)) : l;
     reinterpret_cast<int8_t *>(a.q)[b * 32 + col] = d == 0 ? 0 : int(rintf(v / d));
+}
+struct Prepacked {
+    int count = 0;
+    Act a{};
+};
+inline thread_local Prepacked prepacked;
+inline void drop_prepacked() { prepacked_x = nullptr; }
+// Mixing H-wide RMS norm into `dst`, packed into `area` for the next dense call.
+inline void norm_packed(Stream s, int n, float *dst, const float *x, Matrix gain, const float *read, float *area) {
+    int count = n * H;
+    Act a{reinterpret_cast<Group32 *>(area), area + count / 4};
+    normalize<H, 1024, true, false, true><<<n, 1024, 0, s>>>(dst, x, gain.f(), gain.cols, nullptr, read, H,
+                                                             reinterpret_cast<int8_t *>(a.q), a.scale);
+    prepacked = {count, a};
+    prepacked_x = dst;
 }
 inline Act pack(Stream s, float *work, const float *x, int count, bool paired) {
     Act a{reinterpret_cast<Group32 *>(work), work + count / 4};
@@ -288,7 +306,13 @@ inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, boo
     trace::ProjectionTrace sample(s, b.ops[0].w.cols, rows, N);
 #endif
     int count = n * b.ops[0].w.cols;
-    Act a = tuned && count >= 131072 ? vector_pack(s, work, x, count) : pack(s, work, x, count, false);
+    Act a;
+    if (prepacked_x == x && prepacked.count == count) {
+        a = prepacked.a;
+        prepacked_x = nullptr;
+    } else {
+        a = tuned && count >= 131072 ? vector_pack(s, work, x, count) : pack(s, work, x, count, false);
+    }
 #ifdef VEGART_NEMO_Q8_TRACE
     sample.packed();
 #endif
