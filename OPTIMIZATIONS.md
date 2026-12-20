@@ -2042,6 +2042,43 @@ retained zero drafted tokens. The final opt-in is the bounded mode 5;
 the default remains 0. Modes 1–4 retain the experimental comparison
 behavior described above.
 
+##### Two to five verified restores during active image encoding
+
+Starting at `673fc24`, compare guarded mode 5 with one extra eligible width per trial. All members must already have verified reads. Keep the one-image, first solo 2,048-token chunk, one output token, eight-token suffix limit, four-block gain bound and joined sweep. The first-decode and arrival options were on. Each width used two sets of four paired rounds with reversing arm order, then reversed width order for the second set. Both arms used the same executable, two exclusive 180 W MI50s, the same kernels and fresh private caches. The driver observed a native encoder start before submitting the foreground group. A 448-token disk prefix gave 236 tokens over RAM. The long prompt had 2,304 filler words, the image was 1,280 pixels wide. Foreground responses and top-five logprobs, long text and image digests matched across arms, including cold, reopened and changed-continuation cases.
+
+| Ready reads | Median long completion, guarded / early (ms) | Paired median change (min to max), ms | Slower pairs | Short TTFT guarded / early, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 6,942 / 6,990 | +37.2 (+25.8 to +516.3) | 8/8 | 5,289 / 757 |
+| 3 | 6,949 / 6,994 | +34.8 (+14.8 to +510.5) | 8/8 | 5,315 / 773 |
+| 4 | 6,968 / 6,999 | +27.5 (+12.3 to +539.4) | 8/8 | 5,469 / 793 |
+| 5 | 6,961 / 7,007 | +57.5 (+14.0 to +518.1) | 7/7 | 5,582 / 813 |
+
+Long completion is client-observed duration from submission to the last response. Changes are computed within each pair before taking the median. In 31/32 pairs the candidate had one active-image yield and the reference zero. One extra width-five pair had no yield in either arm and a +521.1 ms long difference. Including it gives +61.9 ms over all eight pairs. On triggered pairs host CPU increased 180–190 ms across the four medians, board energy changed by +1.6/−9.8/−5.6/+7.8 J, image completion rose by 43/41/26/34 ms and logical write volume matched.
+
+To reproduce, build the private trial binary at `673fc24` with the [width experiment patch](scripts/trials/l3-active-widths.patch) (`git apply --unidiff-zero` in a disposable checkout). Use the same binary for both arms. Run each width in ascending and then descending order. Use private L3 storage, exclusive devices and the demand-clock hold described above.
+
+```bash
+for width in 2 3 4 5; do
+  python3 scripts/compare_nano_cache_costs.py --binary "$TRIAL" --config "$CFG" \
+    --hardware "$PROBE" --profile '{"idle":2048,"decoding":128,"steps":2,"grid":1024,"timings":true,"async_l3_recheck_gain":true}' \
+    --restore-first --load both --rounds 4 --lengths 448 --gains 236 --slots "$width" \
+    --tiers l3 --thresholds 64 --l3-vision-modes 5 "$((width+4))" --vision-first
+done
+```
+
+**Planned checkpoint control.** Apply the [checkpoint-only patch](scripts/trials/l3-active-widths-checkpoint.patch) on top of the width patch, rebuild the trial program and repeat the comparison with two rounds per width. Widths five and two received two and one extra pairs respectively. All eleven candidate arms yielded exactly once during active encoding and matched the reference output digests.
+
+| Ready reads | Median long completion, guarded / checkpoint (ms) | Paired median change (min to max), ms | Slower pairs | Short TTFT guarded / checkpoint, ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 6,951 / 6,503 | −464.1 (−479.8 to +28.9) | 1/3 | 5,306 / 2,566 |
+| 3 | 6,722 / 6,991 | +269.0 (+27.5 to +510.5) | 2/2 | 5,110 / 3,037 |
+| 4 | 6,967 / 6,995 | +27.6 (+17.5 to +37.6) | 2/2 | 5,418 / 3,056 |
+| 5 | 6,950 / 6,996 | +33.6 (−448.7 to +506.7) | 3/4 | 5,572 / 3,067 |
+
+The first two width-two pairs saved 479.8 and 464.1 ms, then the repeat lost 28.9 ms. Paired median CPU and board energy changes were −450 ms and −5.1 J. At width five the two additional pairs both slowed long text. Keep the existing mode 5 restrictions. Only the width-two checkpoint case improved median long completion, with too few observations to establish latency stability. The patches target disposable checkouts.
+
+Both private builds passed Clippy with and without HIP, 266 workspace tests and eight trial-profile tests. The width-two checkpoint build also passed the five live parity paths with zero logprob difference, concurrent seeded sampling, decisions, cache reopen/parking, vision and the paired synthetic two-turn high-thinking tool gate. The experiment changes no GPU kernels.
+
 ### Early admission of queued text with a published L3 match
 
 The reference is the code at `2e1af34` (documentation tip `37bd72f`).

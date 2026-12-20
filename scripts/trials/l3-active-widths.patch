@@ -1,0 +1,34 @@
+--- a/crates/vegart-runtime/src/executor.rs
++++ b/crates/vegart-runtime/src/executor.rs
+@@ -1546 +1546,2 @@
+-                let narrow = cfg.nemo_yield_l3_vision_mode == 5;
++                let vision_mode = cfg.nemo_yield_l3_vision_mode;
++                let narrow = vision_mode >= 5;
+@@ -1559 +1560,4 @@
+-                let active_allowed = vision_eligible && (!narrow || (small_ready_batch && l3_hints.len() == 6));
++                let tested_width = (6..=9).contains(&vision_mode)
++                    && l3_hints.len() == usize::from(vision_mode - 4);
++                let active_allowed = vision_eligible
++                    && (!narrow || (small_ready_batch && (l3_hints.len() == 6 || tested_width)));
+@@ -1601 +1605 @@
+-        let join_pending = mode == 3 || (matches!(mode, 4 | 5) && l3_triggered.get() == ReadyYield::ActiveVision);
++        let join_pending = mode == 3 || (matches!(mode, 4..=9) && l3_triggered.get() == ReadyYield::ActiveVision);
+--- a/crates/vegart-core/src/config.rs
++++ b/crates/vegart-core/src/config.rs
+@@ -829,3 +829,3 @@
+-        if self.scheduler.nemo_yield_l3_vision_mode > 5 {
+-            return Err(VegaError::InvalidConfig(
+-                "scheduler.nemo_yield_l3_vision_mode must be in 0..=5".into(),
++        if self.scheduler.nemo_yield_l3_vision_mode > 9 {
++            return Err(VegaError::InvalidConfig(
++                "scheduler.nemo_yield_l3_vision_mode must be in 0..=9".into(),
+--- a/crates/vegart-cli/examples/prefill_trials.rs
++++ b/crates/vegart-cli/examples/prefill_trials.rs
+@@ -485 +485 @@
+-        p.yield_l3_vision_mode = Some(6);
++        p.yield_l3_vision_mode = Some(10);
+--- a/scripts/compare_nano_cache_costs.py
++++ b/scripts/compare_nano_cache_costs.py
+@@ -547 +547 @@
+-    parser.add_argument("--l3-vision-modes", nargs="+", type=int, choices=(0, 1, 2, 3, 4, 5),
++    parser.add_argument("--l3-vision-modes", nargs="+", type=int, choices=range(10),
