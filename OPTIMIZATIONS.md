@@ -3468,35 +3468,6 @@ structured-output checks. Every matched trial retained its answer
 digest. The full selected series covered 96 profiles including the
 intermediate controls and additional fixed pairs.
 
-### Queued metadata uploads
-
-`pipeline.nemo_async_meta` copies the row and page table of each batch into
-one of two pinned buffers and queues the upload on the stage stream. The
-default path copies synchronously and thereby drains the stage first. The
-stream keeps every table in place until the kernels reading it have finished.
-The host waits only when both buffers are still queued.
-
-The synchronous upload also protected the stage 1 handoff buffer. With the
-option enabled, the [buffered link](crates/vegart-hip/src/nemo/link.rs)
-therefore makes its upload stream wait for the previous stage 1 pass.
-
-**Status: opt-in, off by default, not measured on a GPU.** Linting with and
-without HIP, the CPU tests and the zero-spill audit pass. Two HIP tests in
-[device.rs](crates/vegart-hip/src/nemo/device.rs) queue slow readers and check
-that neither a table nor a handoff is replaced early. They still need a run
-on two free GPUs, followed by output parity and the paired comparison:
-
-```bash
-python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
-  --binary target/release/examples/prefill_trials \
-  --probe kernels/build/bench_nemo_hardware \
-  --suite meta --cases warm mixed blend-long-1 blend-long-8 --rounds 4
-```
-
-The [160 W baseline](#nano-baseline-at-160-w-per-board) suggests a small
-effect. For one target-only stream everything outside the kernels took 0.43
-of 12.1 ms per step, and this change can remove only part of that.
-
 ### Compile-time MXFP4 codebook
 
 A trial replaced the 16-byte constant MXFP4 table with four compile-time
@@ -3882,6 +3853,35 @@ in direct, cooperative, cooperative, direct order. GPU 1 averaged
 7.7–12.9 µs for direct launches and 37.8–57.2 µs for cooperative launch.
 GPU 0 agreed on the ordering. IDs and metadata matched, including ties
 and invalid logits. Retain the two ordinary launches.
+
+### Queued metadata uploads
+
+`pipeline.nemo_async_meta` copies the row and page table of each batch into
+one of two pinned buffers and queues the upload on the stage stream. The
+default path copies synchronously and thereby drains the stage first. The
+stream keeps every table in place until the kernels reading it have finished.
+The host waits only when both buffers are still queued.
+
+The synchronous upload also protected the stage 1 handoff buffer. With the
+option enabled, the [buffered link](crates/vegart-hip/src/nemo/link.rs)
+therefore makes its upload stream wait for the previous stage 1 pass.
+
+**Status: opt-in, off by default, not measured on a GPU.** Linting with and
+without HIP, the CPU tests and the zero-spill audit pass. Two HIP tests in
+[device.rs](crates/vegart-hip/src/nemo/device.rs) queue slow readers and check
+that neither a table nor a handoff is replaced early. They still need a run
+on two free GPUs, followed by output parity and the paired comparison:
+
+```bash
+python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --probe kernels/build/bench_nemo_hardware \
+  --suite meta --cases warm mixed blend-long-1 blend-long-8 --rounds 4
+```
+
+The [160 W baseline](#nano-baseline-at-160-w-per-board) suggests a small
+effect. For one target-only stream everything outside the kernels took 0.43
+of 12.1 ms per step, and this change can remove only part of that.
 
 ## Native Nano vision kernels
 
