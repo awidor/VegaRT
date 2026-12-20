@@ -76,6 +76,14 @@ cargo test --workspace
 cargo build --release -p vegart-cli --features hip
 ```
 
+[`rust-toolchain.toml`](rust-toolchain.toml) pins the compiler used for
+releases. The minimum supported version remains in `Cargo.toml`. To build
+the kernels and the HIP release and run all checks that need no GPU:
+
+```bash
+scripts/build_checked.sh   # arguments go to CMake, JOBS limits parallelism
+```
+
 ### 3. Serve
 
 For Nano use the [native pack command](#nemochonk-nano-95b-a7b). The following example loads Qwen.
@@ -647,6 +655,7 @@ of speculative batch mode and do not reserve text slots.
 | `nemo_vision_cus` | Zero leaves the encoder stream unrestricted. For an explicit mask, enable parallel vision and request 1–60 compute units on a 60-CU device. The stream must pass a mask readback check. |
 | `nemo_async_link` | Use two pinned host slots and dedicated D2H and H2D streams for the stage link. |
 | `nemo_async_link_min_rows` | Minimum rows per buffered transfer (1–128, default 1). Smaller batches use direct copies. |
+| `nemo_async_meta` | Upload row and page tables through two pinned buffers in stream order instead of draining the stage. Off by default. |
 
 Build the HIP test targets and the `prefill_trials` example. Run the
 following on an isolated dual-GPU host, with a matching eight-slot

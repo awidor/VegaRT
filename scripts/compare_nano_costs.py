@@ -568,6 +568,8 @@ def arms(suite):
         return [('auto',{}), ('combined',{'batch_mode':1}), ('overlap',{'batch_mode':2})]
     if suite == 'link':
         return [('64',{}), ('32',{'async_link':True,'link_min_rows':32}), ('direct',{'async_link':False})]
+    if suite == 'meta':
+        return [('sync',{'async_meta':False}), ('ring',{'async_meta':True})]
     if suite == 'graphs':
         return [('direct',{'graphs':False}), ('graphs',{'graphs':True})]
     raise ValueError(suite)
@@ -578,7 +580,7 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','stages','mtp','link','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
+    cli.add_argument('--suite',choices=('engine','stages','mtp','link','meta','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')

@@ -8,7 +8,7 @@ use vegart_core::{PreparedImage, Result, RuntimeConfig, StageId, VegaError};
 use super::{BATCH, Batch, H, ROW_WORDS, STATE, STRIDE, TAP, VOCAB};
 use crate::ffi::{self, VegaStreamHandle, check_status};
 use crate::l1_sizing::{L1GpuBudget, plan_l1_auto_blocks};
-use crate::{DeviceBuf, HipStream, HostFileMap, PinnedBuf, PodZeroable, StreamKind};
+use crate::{DeviceBuf, HipEvent, HipStream, HostFileMap, PinnedBuf, PodZeroable, StreamKind};
 
 #[repr(C)]
 struct Step {
@@ -74,7 +74,76 @@ unsafe extern "C" {
 }
 
 #[derive(Debug)]
+struct MetaSlot {
+    host: PinnedBuf<u8>,
+    copied: HipEvent,
+    busy: bool,
+}
+
+/// Two pinned copies of the row and page table. The stage stream orders each
+/// upload after the kernels reading the previous table, so the host only waits
+/// when both copies are still queued.
+#[derive(Debug)]
+pub(super) struct MetaRing {
+    slots: [MetaSlot; 2],
+    next: usize,
+}
+
+impl MetaRing {
+    pub(super) fn new(stage: StageId, bytes: usize) -> Result<Self> {
+        let slot = || -> Result<MetaSlot> {
+            Ok(MetaSlot {
+                host: PinnedBuf::alloc_zeroed(bytes)?,
+                copied: HipEvent::new(stage)?,
+                busy: false,
+            })
+        };
+        Ok(Self { slots: [slot()?, slot()?], next: 0 })
+    }
+
+    fn put(&mut self, stream: &HipStream, timer: &mut Timer, dst: &mut DeviceBuf<u8>, src: &[u32]) -> Result<()> {
+        let bytes = size_of_val(src);
+        let slot = &mut self.slots[self.next];
+        if bytes > slot.host.len() {
+            return Err(VegaError::InvalidLayout("Nano metadata exceeds its staging buffer".into()));
+        }
+        region(dst, 0, bytes)?;
+        if slot.busy {
+            timer.wait(|| slot.copied.sync())?;
+            slot.busy = false;
+        }
+        for (to, word) in slot.host.as_mut_slice().chunks_exact_mut(4).zip(src) {
+            to.copy_from_slice(&word.to_ne_bytes());
+        }
+        // SAFETY: both endpoints hold `bytes`. The slot stays untouched until
+        // its event completes; a failed submission drains the stream first.
+        let sent = check_status("nemo_meta", unsafe {
+            ffi::vegart_memcpy_async(dst.as_mut_device_ptr().cast(), slot.host.as_ptr().cast(),
+                bytes, ffi::VEGA_MEMCPY_H2D, stream.raw())
+        }).and_then(|()| slot.copied.record(stream));
+        if sent.is_err() {
+            stream.sync()?;
+            return sent;
+        }
+        slot.busy = true;
+        self.next ^= 1;
+        Ok(())
+    }
+}
+
+impl Drop for MetaRing {
+    fn drop(&mut self) {
+        for slot in self.slots.iter().filter(|s| s.busy) {
+            let _ = select(slot.copied.stage());
+            let _ = slot.copied.sync();
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct Stage {
+    // Fence queued metadata copies before releasing their stream or buffers.
+    pub ring: Option<MetaRing>,
     // Destroy graphs before dropping the stream and their fixed buffers.
     pub timer: Timer,
     pub graphs: GraphCache,
@@ -331,7 +400,9 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
         let start = 4096 + sizes[..=i].iter().sum::<usize>();
         let weights = upload_weights(&stream, &data[start..start + sizes[i + 1]])?;
         tracing::info!(stage = i, bytes = sizes[i + 1], "NemoChonk stage uploaded");
+        let meta_bytes = BATCH * ROW_WORDS * 4 + slots * 1_048_576;
         Ok(Stage {
+            ring: cfg.pipeline.nemo_async_meta.then(|| MetaRing::new(id, meta_bytes)).transpose()?,
             timer: Timer::new(cfg.pipeline.nemo_timings),
             graphs: GraphCache::new(),
             use_graphs: cfg.pipeline.nemo_decode_graphs,
@@ -340,7 +411,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             quad: cfg.pipeline.nemo_prefill_quads,
             weights,
             embedding,
-            meta: alloc(BATCH * ROW_WORDS * 4 + slots * 1_048_576)?,
+            meta: alloc(meta_bytes)?,
             draft_tokens: alloc(if i == 1 && cfg.speculative.enabled {
                 slots * 3 * 4
             } else {
@@ -412,8 +483,19 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
 }
 
 impl Stage {
+    pub(super) fn set_async_meta(&mut self, enabled: bool) -> Result<()> {
+        self.ring = enabled.then(|| MetaRing::new(self.stream.stage(), self.meta.len())).transpose()?;
+        Ok(())
+    }
+
+    /// Replace the row and page table. Without the ring this also waits for
+    /// all earlier work on the stage.
     pub(super) fn upload(&mut self, b: &Batch) -> Result<()> {
-        self.meta.put(&self.stream, 0, &b.table)?;
+        if let Some(ring) = self.ring.as_mut() {
+            ring.put(&self.stream, &mut self.timer, &mut self.meta, &b.table)?;
+        } else {
+            self.meta.put(&self.stream, 0, &b.table)?;
+        }
         if !b.images.is_empty() && self.stream.stage() == StageId::Stage0 {
             self.images.put(&self.stream, 0, &b.images)?;
         }
@@ -771,20 +853,91 @@ mod tests {
         Ok(())
     }
 
+    fn stage(id: StageId) -> Result<Stage> {
+        let buf = |len| DeviceBuf::alloc_uninit(id, len);
+        Ok(Stage {
+            ring: None, stream: HipStream::new(id, StreamKind::Compute)?,
+            graphs: GraphCache::new(), use_graphs: false, quad: false,
+            timer: Timer::new(true), warmup: NanoGraphWarmup::default(),
+            weights: buf(0)?, embedding: None, meta: buf(64)?,
+            draft_tokens: buf(0)?, images: buf(0)?, state: buf(0)?,
+            taps: buf(0)?, link: buf(BATCH * H * 16)?,
+            logits: buf(0)?, kv: buf(0)?, work: buf(0)?,
+        })
+    }
+
+    /// Queue a device copy without waiting for it.
+    fn queue_copy(s: &HipStream, dst: *mut u8, src: *const u8, n: usize) -> Result<()> {
+        select(s.stage())?;
+        check_status("test_copy", unsafe {
+            ffi::vegart_memcpy_async(dst.cast(), src.cast(), n, ffi::VEGA_MEMCPY_D2D, s.raw())
+        })
+    }
+
+    /// Enough queued copies to keep the stage busy during later submissions.
+    fn delay(s: &HipStream, scratch: &mut DeviceBuf<u8>) -> Result<()> {
+        let half = scratch.len() / 2;
+        let base = scratch.as_mut_device_ptr();
+        for _ in 0..64 {
+            queue_copy(s, unsafe { base.add(half) }, base, half)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nano_meta_ring_keeps_each_table_until_its_readers_finish() -> Result<()> {
+        for id in StageId::ALL {
+            let mut s = stage(id)?;
+            s.set_async_meta(true)?;
+            let mut scratch = DeviceBuf::<u8>::alloc_zeroed(id, 128 << 20)?;
+            let mut seen = DeviceBuf::<u8>::alloc_zeroed(id, 64 * 7)?;
+            for i in 0..7 {
+                let b = Batch { rows: 1, table: (0..16).map(|k| i * 1000 + k).collect(), ..Batch::default() };
+                s.upload(&b)?;
+                delay(&s.stream, &mut scratch)?;
+                queue_copy(&s.stream, unsafe { seen.as_mut_device_ptr().add(i as usize * 64) },
+                    s.meta.as_device_ptr(), 64)?;
+            }
+            let mut got = vec![0u32; 16 * 7];
+            seen.get(&s.stream, 0, &mut got)?;
+            for (i, row) in got.chunks_exact(16).enumerate() {
+                assert!(row.iter().enumerate().all(|(k, &v)| v == (i * 1000 + k) as u32),
+                    "table {i} on {id:?} was replaced early");
+            }
+            let large = Batch { table: vec![0; 17], ..Batch::default() };
+            assert!(s.upload(&large).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nano_link_waits_for_the_previous_stage_one_reader() -> Result<()> {
+        let mut a = stage(StageId::Stage0)?;
+        let mut z = stage(StageId::Stage1)?;
+        a.set_async_meta(true)?;
+        z.set_async_meta(true)?;
+        let mut link = super::super::link::Link::new()?;
+        let n = BATCH * H * 16;
+        let mut scratch = DeviceBuf::<u8>::alloc_zeroed(StageId::Stage1, 128 << 20)?;
+        let mut seen = DeviceBuf::<u8>::alloc_zeroed(StageId::Stage1, n * 5)?;
+        for i in 0..5 {
+            a.link.put(&a.stream, 0, &vec![i as u8 + 1; n])?;
+            let b = Batch { rows: BATCH, table: vec![i as u32], ..Batch::default() };
+            link.transfer(&mut a, &mut z, &b)?;
+            // A slow target pass reads the handoff only after a delay.
+            delay(&z.stream, &mut scratch)?;
+            queue_copy(&z.stream, unsafe { seen.as_mut_device_ptr().add(i * n) }, z.link.as_device_ptr(), n)?;
+        }
+        let mut got = vec![0u8; n * 5];
+        seen.get(&z.stream, 0, &mut got)?;
+        for (i, block) in got.chunks_exact(n).enumerate() {
+            assert!(block.iter().all(|&v| v == i as u8 + 1), "handoff {i} was overwritten early");
+        }
+        Ok(())
+    }
+
     #[test]
     fn nano_link_wraps_both_slots_without_byte_changes() -> Result<()> {
-        fn stage(id: StageId) -> Result<Stage> {
-            let buf = |len| DeviceBuf::alloc_uninit(id, len);
-            Ok(Stage {
-                stream: HipStream::new(id, StreamKind::Compute)?,
-                graphs: GraphCache::new(), use_graphs: false, quad: false,
-                timer: Timer::new(true), warmup: NanoGraphWarmup::default(),
-                weights: buf(0)?, embedding: None, meta: buf(16)?,
-                draft_tokens: buf(0)?, images: buf(0)?, state: buf(0)?,
-                taps: buf(0)?, link: buf(BATCH * H * 16)?,
-                logits: buf(0)?, kv: buf(0)?, work: buf(0)?,
-            })
-        }
         let mut a = stage(StageId::Stage0)?;
         let mut z = stage(StageId::Stage1)?;
         let mut link = super::super::link::Link::new()?;

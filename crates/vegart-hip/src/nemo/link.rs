@@ -12,6 +12,7 @@ struct Slot {
     source: HipEvent,
     downloaded: HipEvent,
     uploaded: HipEvent,
+    reader: HipEvent,
     busy: bool,
 }
 
@@ -22,6 +23,7 @@ impl Slot {
             source: HipEvent::new(StageId::Stage0)?,
             downloaded: HipEvent::new(StageId::Stage0)?,
             uploaded: HipEvent::new(StageId::Stage1)?,
+            reader: HipEvent::new(StageId::Stage1)?,
             busy: false,
         })
     }
@@ -84,12 +86,17 @@ impl Link {
         })?;
         slot.downloaded.record(&self.down)?;
         a.stream.wait_event(&slot.downloaded)?;
-        // Uploading metadata waits for S1's previous read of its link
-        // buffer. The preceding D2H can progress during this wait.
         z.upload(b)?;
         select(StageId::Stage0)?;
         a.timer.wait(|| slot.downloaded.sync())?;
         select(StageId::Stage1)?;
+        // A synchronous metadata upload has already drained S1. With the
+        // metadata ring S1 may still read the previous handoff, so the copy
+        // stream must wait for that pass before replacing the buffer.
+        if z.ring.is_some() {
+            slot.reader.record(&z.stream)?;
+            self.up.wait_event(&slot.reader)?;
+        }
         z.timer.measure(&self.up, Kind::Upload, bytes, || {
             // SAFETY: H2D completes before S1 starts reading, and slot
             // reuse, cleanup and destruction all fence the source.

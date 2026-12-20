@@ -427,6 +427,7 @@ impl NemoBackend {
             stage.timer = Timer::new(cfg.pipeline.nemo_timings);
             stage.quad = cfg.pipeline.nemo_prefill_quads;
             stage.use_graphs = cfg.pipeline.nemo_decode_graphs;
+            stage.set_async_meta(cfg.pipeline.nemo_async_meta)?;
         }
         Ok(())
     }

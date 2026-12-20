@@ -86,6 +86,7 @@ struct Profile {
     vision_cus: Option<u32>,
     async_link: Option<bool>,
     link_min_rows: Option<usize>,
+    async_meta: Option<bool>,
     gpu_sampling: Option<bool>,
 }
 
@@ -212,6 +213,9 @@ impl Profile {
         }
         if let Some(limit) = self.link_min_rows {
             cfg.pipeline.nemo_async_link_min_rows = limit;
+        }
+        if let Some(enabled) = self.async_meta {
+            cfg.pipeline.nemo_async_meta = enabled;
         }
         if let Some(enabled) = self.graphs {
             cfg.pipeline.nemo_decode_graphs = enabled;
@@ -448,6 +452,7 @@ mod tests {
             vision_cus: None,
             async_link: None,
             link_min_rows: None,
+            async_meta: None,
             gpu_sampling: None,
         }
     }
@@ -521,6 +526,8 @@ mod tests {
             assert!(p.apply(&cfg).is_err());
         }
         p.short_max_tokens = None;
+        p.async_meta = Some(true);
+        assert!(p.apply(&cfg).unwrap().pipeline.nemo_async_meta && !cfg.pipeline.nemo_async_meta);
         p.link_min_rows = Some(64);
         assert_eq!(p.apply(&cfg).unwrap().pipeline.nemo_async_link_min_rows, 64);
         assert_eq!(cfg.pipeline.nemo_async_link_min_rows, 1);

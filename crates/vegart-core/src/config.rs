@@ -90,6 +90,8 @@ pub struct PipelineConfig {
     pub nemo_async_link: bool,
     /// Use the regular transfer below this row count, even when buffering is enabled.
     pub nemo_async_link_min_rows: usize,
+    /// Upload Nano row and page tables through two pinned buffers in stream order.
+    pub nemo_async_meta: bool,
     /// PLE shard 2 I/O strategy (`ram` default for zero NVMe page faults; `mmap` for low-RAM hosts).
     pub ple_io: PleIoMode,
     /// Keep the main GGUF's pages in the OS page cache after the GPU upload instead of evicting
@@ -491,6 +493,7 @@ impl Default for PipelineConfig {
             nemo_vision_cus: 0,
             nemo_async_link: false,
             nemo_async_link_min_rows: 1,
+            nemo_async_meta: false,
             ple_io: PleIoMode::Ram,
             retain_weight_page_cache: true,
         }
@@ -935,7 +938,7 @@ mod tests {
     fn native_hardware_options_are_opt_in_and_checked() {
         let mut cfg = RuntimeConfig::default();
         cfg.configure_nemo("nemo.pack".into());
-        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link);
+        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link && !cfg.pipeline.nemo_async_meta);
         assert!(!cfg.pipeline.nemo_parallel_vision);
         cfg.pipeline.nemo_vision_cus = 48;
         assert!(cfg.validate().is_err());
