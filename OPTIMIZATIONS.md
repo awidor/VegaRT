@@ -1461,6 +1461,54 @@ cargo test -p vegart-runtime --test async_l3_restore
 cargo run -p vegart-cli -- parity
 ```
 
+### Parallel L3 reads and writes
+
+At 160 W per board a 2,048-token restore from page cache took 34.9 ms, of which
+the single reader thread needed 28.5 ms: 10.0 ms in file calls and 18.4 ms for
+digests and copies. `cache.l3_io_threads` now sets the workers for each
+direction. Reads fill the final buffers directly, so no payload is copied
+after the file call.
+
+**Writes.** The store synced one block file after another. Dropping that sync
+would let a crash leave published manifests without their blocks. Syncing
+several files at once keeps the order and still shares journal commits. One
+checkpoint of 33 blocks and a 32 MB manifest on ext4, medians of five runs:
+
+| Block sync | Time (ms) | Journal commits |
+| --- | --- | --- |
+| One after another | 129 | 34 |
+| All written first, then synced in turn | 126 | 34 |
+| Eight at a time | 71 | 10 |
+| None, rejected | 38 | 1 |
+
+**Store alone.** The [cost example](crates/vegart-cache/examples/l3_io_costs.rs)
+publishes and restores one Nano-sized checkpoint with 32 blocks, 45 MB in
+total. Two alternating passes with eight stores each on a six-core Xeon
+E5-1650 v4, files in page cache, compared with `a1497c0`:
+
+| Build | Publish (ms) | Restore (ms) |
+| --- | --- | --- |
+| `a1497c0` | 156–161 | 26.7–28.1 |
+| One worker | 147–149 | 25.8–26.2 |
+| Four workers | 101–105 | 8.9–9.2 |
+
+Six workers were no faster beyond the spread between passes. Files are
+identical for every worker count, and either setting reads the other's files.
+Tests damage or truncate the manifest header, state, taps, references and
+blocks and expect a miss with quarantine each time.
+
+**Status: one worker by default.** Complete requests, CPU time and the effect on
+running streams are not measured yet:
+
+```bash
+cargo run --release -p vegart-cache --example l3_io_costs -- NEW_DIR 8 1 4
+python3 scripts/compare_nano_cache_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --hardware kernels/build/bench_nemo_hardware --profile "$PROFILE" \
+  --lengths 448 2048 --gains 2048 --tiers l3 --thresholds 64 \
+  --io-threads 1 4 --rounds 4
+```
+
 ### Asynchronous L3 restore costs and extra message boundaries
 
 The reference serving build was `f2fc742`; the comparison build

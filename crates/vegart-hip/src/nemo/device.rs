@@ -964,6 +964,64 @@ mod tests {
         Ok(())
     }
 
+    /// Times the checkpoint copies of one 16 MiB stage state and of 64-token
+    /// KV blocks. Run alone: `--ignored --nocapture transfer_costs`.
+    #[test]
+    #[ignore = "measurement"]
+    fn transfer_costs() -> Result<()> {
+        for id in [StageId::Stage0, StageId::Stage1] {
+            let s = HipStream::new(id, StreamKind::Compute)?;
+            let block = STRIDE[id.index()] * 64;
+            let n = STATE[id.index()];
+            let mut dev = DeviceBuf::<u8>::alloc_zeroed(id, n.max(32 * block))?;
+            let mut pinned = PinnedBuf::<u8>::alloc_zeroed(n.max(32 * block))?;
+            let mut kept = vec![1u8; n];
+            let data = vec![1u8; n];
+            let report = |name: &str, run: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+                let mut us = Vec::new();
+                for _ in 0..25 {
+                    let started = std::time::Instant::now();
+                    run()?;
+                    us.push(started.elapsed().as_micros());
+                }
+                us.sort_unstable();
+                println!("COST stage={} {name} median_us={} min_us={}", id.index(), us[12], us[0]);
+                Ok(())
+            };
+            report("state_get_fresh", &mut || {
+                let mut out = vec![0u8; n];
+                dev.get(&s, 0, &mut out)
+            })?;
+            report("state_get_kept", &mut || dev.get(&s, 0, &mut kept))?;
+            report("state_get_pinned", &mut || dev.get(&s, 0, &mut pinned.as_mut_slice()[..n]))?;
+            report("state_get_pinned_copy", &mut || {
+                dev.get(&s, 0, &mut pinned.as_mut_slice()[..n])?;
+                std::hint::black_box(pinned.as_slice()[..n].to_vec());
+                Ok(())
+            })?;
+            for count in [1, 16, 32] {
+                report(&format!("blocks_get_{count}"), &mut || {
+                    for i in 0..count {
+                        let mut out = vec![0u8; block];
+                        dev.get(&s, i * block, &mut out)?;
+                        std::hint::black_box(&out);
+                    }
+                    Ok(())
+                })?;
+                report(&format!("blocks_get_pinned_{count}"), &mut || {
+                    dev.get(&s, 0, &mut pinned.as_mut_slice()[..count * block])?;
+                    let out: Vec<Vec<u8>> =
+                        pinned.as_slice()[..count * block].chunks_exact(block).map(<[u8]>::to_vec).collect();
+                    std::hint::black_box(out);
+                    Ok(())
+                })?;
+            }
+            report("state_put", &mut || dev.put(&s, 0, &data))?;
+            report("state_copy_d2d", &mut || dev.copy(&s, 0, n / 2, n / 4))?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn nano_greedy_gpu_ties_non_finite_and_recovery() -> Result<()> {
         let id = StageId::Stage1;

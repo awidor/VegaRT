@@ -62,6 +62,9 @@ pub struct HiCacheConfig {
     pub l2: L2RamConfig,
     pub l3_dir: Option<PathBuf>,
     pub l3_budget_bytes: u64,
+    /// Workers for each of reading and writing one L3 checkpoint.
+    #[serde(default = "one")]
+    pub l3_io_threads: usize,
     pub policy: CheckpointPolicy,
     /// Automatically persist inserted checkpoints to L3 NVMe when `l3_dir` is configured.
     pub write_through_l3: bool,
@@ -70,6 +73,10 @@ pub struct HiCacheConfig {
     /// speculative reservations allocate without spilling (`0` disables).
     #[serde(default)]
     pub l1_free_reserve_blocks: u32,
+}
+
+fn one() -> usize {
+    1
 }
 
 impl Default for HiCacheConfig {
@@ -81,6 +88,7 @@ impl Default for HiCacheConfig {
             l2: L2RamConfig::default(),
             l3_dir: None,
             l3_budget_bytes: 200 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy::default(),
             write_through_l3: true,
             l1_free_reserve_blocks: 0,
@@ -449,7 +457,7 @@ pub struct HiCache {
 impl HiCache {
     pub fn new(cfg: HiCacheConfig) -> Result<Self> {
         let l3 = match &cfg.l3_dir {
-            Some(dir) => Some(L3NvmeStore::open(dir, cfg.l3_budget_bytes)?),
+            Some(dir) => Some(L3NvmeStore::open_with_threads(dir, cfg.l3_budget_bytes, cfg.l3_io_threads)?),
             None => None,
         };
         let l1 = PagedKvPool::new(cfg.l1_block_capacity);
@@ -3083,6 +3091,7 @@ mod tests {
             },
             l3_dir: Some(l3_dir.path().to_path_buf()),
             l3_budget_bytes: 32 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy {
                 periodic_interval: 128,
                 min_spacing: 16,
@@ -3387,6 +3396,7 @@ mod tests {
             },
             l3_dir: Some(l3_dir.path().to_path_buf()),
             l3_budget_bytes: 8 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy {
                 periodic_interval: 64,
                 min_spacing: 16,
@@ -3558,6 +3568,7 @@ mod tests {
             },
             l3_dir: Some(dir.path().to_path_buf()),
             l3_budget_bytes: 50 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy::default(),
             write_through_l3: true,
             l1_free_reserve_blocks: 0,
@@ -3648,6 +3659,7 @@ mod tests {
             },
             l3_dir: Some(dir.path().to_path_buf()),
             l3_budget_bytes: 50 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy::default(),
             write_through_l3: true,
             l1_free_reserve_blocks: 0,
@@ -3862,6 +3874,7 @@ mod tests {
             },
             l3_dir: Some(l3_dir.path().to_path_buf()),
             l3_budget_bytes: 64 * 1024 * 1024,
+            l3_io_threads: 1,
             policy: CheckpointPolicy::default(),
             write_through_l3: true,
             l1_free_reserve_blocks: 4,
@@ -4093,6 +4106,7 @@ mod tests {
                 },
                 l3_dir: Some(l3_dir.path().to_path_buf()),
                 l3_budget_bytes: 0,
+                l3_io_threads: 1,
                 policy: CheckpointPolicy::default(),
                 write_through_l3: true,
                 l1_free_reserve_blocks: reserve,

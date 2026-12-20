@@ -462,17 +462,18 @@ def run(args):
                             dict(penultimate_boundary_min_tokens=1024, penultimate_boundary_persist_on_reuse=True),
                             dict(interior_boundaries=True),
                         ] if args.boundary_compare else [{}]
-                        options = [(tier, n, recheck, short, boundary, ready_yield, vision_mode) for tier in args.tiers
+                        options = [(tier, n, recheck, short, boundary, ready_yield, vision_mode, io_threads) for tier in args.tiers
                                    for n in (args.thresholds if tier == "l3" else [64])
                                    for recheck in ([False, True] if args.recheck and tier == "l3"
                                                    else [args.profile.get("async_l3_recheck_gain", False)])
                                    for short in ([0, 8000] if args.admission_compare else [None])
                                    for boundary in boundaries
                                    for ready_yield in ([False, True] if args.yield_l3_compare else [None])
-                                   for vision_mode in (args.l3_vision_modes or [None])]
+                                   for vision_mode in (args.l3_vision_modes or [None])
+                                   for io_threads in (args.io_threads or [None])]
                         if round_idx % 2:
                             options.reverse()
-                        for tier, threshold, recheck, short, boundary, ready_yield, vision_mode in options:
+                        for tier, threshold, recheck, short, boundary, ready_yield, vision_mode, io_threads in options:
                             if tier != "l3" and gain != length:
                                 continue
                             profile = dict(args.profile, park=tier == "parked",
@@ -485,6 +486,8 @@ def run(args):
                                 profile.update(yield_l3_ready=ready_yield)
                             if vision_mode is not None:
                                 profile.update(yield_l3_ready=True, yield_l3_vision_mode=vision_mode)
+                            if io_threads is not None:
+                                profile.update(l3_io_threads=io_threads)
                             if args.shared_state:
                                 if slots != 1 or gain != length:
                                     continue
@@ -545,6 +548,7 @@ if __name__ == "__main__":
     parser.add_argument("--tiers", nargs="+", choices=("l1", "l2", "parked", "l3"),
                         default=["l1", "l2", "parked", "l3"])
     parser.add_argument("--thresholds", nargs="+", type=int, default=[64, 256, 1048576])
+    parser.add_argument("--io-threads", nargs="+", type=int, help="Compare L3 read and write worker counts")
     parser.add_argument("--shared", action="store_true", help="Use shared-prefix concurrent siblings")
     parser.add_argument("--recheck", action="store_true", help="Compare the ready-read RAM recheck")
     parser.add_argument("--yield-l3-compare", action="store_true", help="Compare yielding to verified short L3 restores")

@@ -131,6 +131,8 @@ pub struct CacheConfig {
     pub l3_short_min_us_per_mib: u64,
     /// Optional upper bound for cost-based deferral. None preserves the 256-token limit.
     pub l3_short_max_tokens: Option<usize>,
+    /// Workers for each of reading and writing one L3 checkpoint (1..=8).
+    pub l3_io_threads: usize,
     /// Periodic dense GDN checkpoint grid interval in tokens (`1024` or `2048`).
     pub periodic_checkpoint_interval: usize,
     /// Minimum spacing in tokens between non-fork checkpoints to avoid redundant captures.
@@ -518,6 +520,7 @@ impl Default for CacheConfig {
             l3_shadow_budgets: false,
             l3_short_min_us_per_mib: 0,
             l3_short_max_tokens: None,
+            l3_io_threads: 1,
             periodic_checkpoint_interval: 2048,
             min_checkpoint_spacing: 64,
             min_message_boundary_tokens: 24,
@@ -805,6 +808,9 @@ impl RuntimeConfig {
         }
         if self.cache.l3_short_max_tokens.is_some_and(|n| !(1..=256).contains(&n)) {
             return Err(VegaError::InvalidConfig("l3_short_max_tokens must be in 1..=256".into()));
+        }
+        if !(1..=8).contains(&self.cache.l3_io_threads) {
+            return Err(VegaError::InvalidConfig("l3_io_threads must be in 1..=8".into()));
         }
         if self.cache.periodic_checkpoint_interval < 64 {
             return Err(VegaError::InvalidConfig(

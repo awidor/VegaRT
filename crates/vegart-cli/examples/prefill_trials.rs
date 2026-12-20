@@ -49,6 +49,7 @@ struct Profile {
     async_l3_min_gain_tokens: Option<usize>,
     async_l3_recheck_gain: Option<bool>,
     short_max_tokens: Option<usize>,
+    l3_io_threads: Option<usize>,
     // Reopen only the immediately preceding private L3, never the configured directory.
     #[serde(default)]
     reopen_l3: bool,
@@ -143,6 +144,9 @@ impl Profile {
         }
         if let Some(limit) = self.short_max_tokens {
             cfg.cache.l3_short_max_tokens = Some(limit);
+        }
+        if let Some(threads) = self.l3_io_threads {
+            cfg.cache.l3_io_threads = threads;
         }
         if let Some(seconds) = self.vision_idle_secs {
             if seconds == 0 || !cfg.pipeline.elastic_vision {
@@ -425,6 +429,7 @@ mod tests {
             async_l3_min_gain_tokens: None,
             async_l3_recheck_gain: None,
             short_max_tokens: None,
+            l3_io_threads: None,
             reopen_l3: false,
             l3_mib: None,
             l2_gdn_slots: None,

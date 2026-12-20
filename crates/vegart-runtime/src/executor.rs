@@ -263,6 +263,7 @@ impl<B: StageBackend> StageExecutor<B> {
             },
             l3_dir: cfg.cache.l3_nvme_dir.clone(),
             l3_budget_bytes: cfg.cache.l3_nvme_budget_bytes,
+            l3_io_threads: cfg.cache.l3_io_threads,
             policy: CheckpointPolicy {
                 periodic_interval: cfg.cache.periodic_checkpoint_interval,
                 min_spacing: cfg.cache.min_checkpoint_spacing,

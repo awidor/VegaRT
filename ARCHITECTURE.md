@@ -223,6 +223,13 @@ The server compiles the template once. Each tokenizer factory keeps up to eight 
 
 #### L3 recovery and measurement
 
+`cache.l3_io_threads` sets the workers for reading and for writing one
+checkpoint. A restore reads the manifest straight into its final buffers and
+checks its digest while the blocks are read. Nothing is returned unless the
+manifest and every block match their digests. Writers sync several block files
+at once. The manifest is still published only after all blocks are synced.
+See the [measurements](OPTIMIZATIONS.md#parallel-l3-reads-and-writes).
+
 An accepted L1, parked-slot or L2 restore refreshes the matching L3 entry.
 The hit stays in its original tier. Disk reads earn credit only after
 successful restore. A completed background read may still be cancelled.

@@ -207,6 +207,7 @@ dependencies = [
  "cfg-if",
  "constant_time_eq",
  "cpufeatures",
+ "rayon-core",
 ]
 
 [[package]]
@@ -2466,6 +2467,7 @@ dependencies = [
  "blake3",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
+ "rayon",
  "rustix",
  "serde",
  "tempfile",

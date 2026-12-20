@@ -28,7 +28,7 @@ module_name_repetitions = "allow"
 [workspace.dependencies]
 axum = "0.8.9"
 base64 = "0.22"
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["rayon"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

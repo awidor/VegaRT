@@ -8,11 +8,12 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use vegart_core::{PrefixAtom, Result, VegaError};
 
@@ -31,6 +32,8 @@ const ASYNC_QUEUE_CAPACITY: usize = 64;
 // A count bound alone can allow many GiB of writes ahead of LRU unlinks.
 const MAX_PENDING_BYTES: u64 = 4 << 30;
 const SPACE_RECHECK: Duration = Duration::from_secs(30);
+/// Unit of parallel manifest reads.
+const READ_CHUNK_BYTES: usize = 4 << 20;
 
 fn write_reservation(entry: &L3WriteEntry) -> u64 {
     let manifest = L3_FIXED_HEADER_BYTES + entry.gdn_state.len() + entry.tap_state.len()
@@ -283,7 +286,8 @@ pub struct L3PartialEntryData {
 pub struct L3ReadTiming {
     pub worker_started: Instant,
     pub worker_finished: Instant,
-    /// Wall time inside file reads (including page-cache reads).
+    /// Wall time inside file reads (including page-cache reads). Parallel reads and checks
+    /// share the wall time of their phase in proportion to the time spent on each.
     pub file_io: Duration,
     pub validate_decode: Duration,
     /// Logical bytes returned by file reads, not physical SSD traffic.
@@ -298,14 +302,15 @@ struct ReadIo {
 }
 
 impl ReadIo {
-    fn read(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
-        let start = Instant::now();
-        let result = fs::read(path);
-        self.elapsed += start.elapsed();
-        if let Ok(bytes) = &result {
-            self.bytes += bytes.len() as u64;
-        }
-        result
+    /// Attribute the wall time of a parallel phase by the threads' shares, so
+    /// that the parts never exceed the elapsed time.
+    fn add_phase(&mut self, wall: Duration, io: Duration, validate: Duration, bytes: u64) {
+        let total = (io + validate).as_secs_f64();
+        let share = if total > 0.0 { io.as_secs_f64() / total } else { 0.0 };
+        let io = wall.mul_f64(share.clamp(0.0, 1.0)).min(wall);
+        self.elapsed += io;
+        self.validate_decode += wall - io;
+        self.bytes += bytes;
     }
 }
 
@@ -506,6 +511,8 @@ struct WrittenManifestMeta {
 ///   published atomically ONLY AFTER all referenced `.blk` files are durable on disk.
 pub struct L3NvmeStore {
     root_dir: PathBuf,
+    /// Reads and verifies restores. Shared with the reader thread.
+    read_pool: Arc<rayon::ThreadPool>,
     budget_bytes: u64,
     bytes_used: u64,
     tick: u64,
@@ -590,7 +597,23 @@ impl L3NvmeStore {
     /// `.vgr` manifests into memory, garbage-collecting orphaned `.blk` blobs, and starting
     /// the bounded background write-behind flusher thread.
     pub fn open(root_dir: impl Into<PathBuf>, budget_bytes: u64) -> Result<Self> {
+        Self::open_with_threads(root_dir, budget_bytes, 1)
+    }
+
+    /// [`Self::open`] with `io_threads` workers for each of reading and writing one checkpoint.
+    pub fn open_with_threads(
+        root_dir: impl Into<PathBuf>,
+        budget_bytes: u64,
+        io_threads: usize,
+    ) -> Result<Self> {
         let root_dir = root_dir.into();
+        let io_threads = io_threads.max(1);
+        let read_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(io_threads)
+            .thread_name(|i| format!("vegart-l3-read-{i}"))
+            .build()
+            .map_err(|e| VegaError::Cache(format!("failed to spawn L3 read workers: {e}")))?;
+        let read_pool = Arc::new(read_pool);
         fs::create_dir_all(root_dir.join("entries"))?;
         fs::create_dir_all(root_dir.join("blocks"))?;
 
@@ -614,7 +637,7 @@ impl L3NvmeStore {
                             if delay > 0 {
                                 thread::sleep(Duration::from_nanos(delay));
                             }
-                            let result = write_vgr3_to_disk(&worker_root, key, &entry);
+                            let result = write_vgr3_to_disk(&worker_root, key, &entry, io_threads);
                             let _ = res_tx.send(AsyncWriteOutcome::Put { key, result });
                         }
                         AsyncWriteJob::Unlink { paths } => {
@@ -640,6 +663,7 @@ impl L3NvmeStore {
         let (read_job_tx, read_job_rx) = mpsc::channel::<ReadJob>();
         let (read_res_tx, read_res_rx) = mpsc::channel::<ReadOutcome>();
         let reader_root = root_dir.clone();
+        let reader_pool = Arc::clone(&read_pool);
         let read_delay_ns = Arc::new(AtomicU64::new(0));
         let reader_delay = Arc::clone(&read_delay_ns);
         let reader_handle = thread::Builder::new()
@@ -655,11 +679,13 @@ impl L3NvmeStore {
                     let (from_pending, result) = match &job.source {
                         ReadSource::Disk { path, expected } => (
                             false,
-                            read_entry_from_disk(&reader_root, &job.key, path, *expected, &job.skip, &mut io),
+                            reader_pool.install(|| {
+                                read_entry_from_disk(&reader_root, &job.key, path, *expected, &job.skip, &mut io)
+                            }),
                         ),
                         ReadSource::Pending { entry } => (
                             true,
-                            build_partial_from_pending(&reader_root, entry, &job.skip, &mut io),
+                            reader_pool.install(|| build_partial_from_pending(&reader_root, entry, &job.skip, &mut io)),
                         ),
                     };
                     let verified = matches!(&result, DiskReadResult::Ok { .. });
@@ -692,6 +718,7 @@ impl L3NvmeStore {
 
         let mut store = Self {
             root_dir,
+            read_pool,
             budget_bytes,
             bytes_used: 0,
             tick: 0,
@@ -1177,7 +1204,7 @@ impl L3NvmeStore {
             )));
         }
 
-        let meta = write_vgr3_to_disk(&self.root_dir, key, entry)?;
+        let meta = write_vgr3_to_disk(&self.root_dir, key, entry, self.read_pool.current_num_threads())?;
         self.record_written_manifest(key, meta);
         self.enforce_budget()?;
         Ok(())
@@ -1311,7 +1338,9 @@ impl L3NvmeStore {
                 return Ok(None);
             }
             if self.pending_entry_resolvable(&entry, skip_blocks) {
-                let result = build_partial_from_pending(&self.root_dir, &entry, skip_blocks, &mut ReadIo::default());
+                let result = self.read_pool.install(|| {
+                    build_partial_from_pending(&self.root_dir, &entry, skip_blocks, &mut ReadIo::default())
+                });
                 return Ok(self.finish_read(key, result, true));
             }
             self.wait_for_key(key);
@@ -1321,7 +1350,9 @@ impl L3NvmeStore {
             self.stats.misses += 1;
             return Ok(None);
         };
-        let result = read_entry_from_disk(&self.root_dir, key, &path, expected, skip_blocks, &mut ReadIo::default());
+        let result = self.read_pool.install(|| {
+            read_entry_from_disk(&self.root_dir, key, &path, expected, skip_blocks, &mut ReadIo::default())
+        });
         Ok(self.finish_read(key, result, false))
     }
 
@@ -1927,11 +1958,12 @@ fn write_vgr3_to_disk(
     root_dir: &Path,
     key: L3Key,
     entry: &L3WriteEntry,
+    threads: usize,
 ) -> Result<WrittenManifestMeta> {
     // Only the single writer publishes files. Undo new blobs on a failed
     // transaction, never delete an existing deduplicated block.
     let mut created = Vec::new();
-    let result = publish_entry(root_dir, key, entry, &mut created);
+    let result = publish_entry(root_dir, key, entry, threads, &mut created);
     if result.is_err() {
         for path in created {
             let _ = fs::remove_file(path);
@@ -1944,25 +1976,19 @@ fn publish_entry(
     root_dir: &Path,
     key: L3Key,
     entry: &L3WriteEntry,
+    threads: usize,
     created: &mut Vec<PathBuf>,
 ) -> Result<WrittenManifestMeta> {
     let mut block_entries: Vec<(L3BlockHash, u64)> = Vec::with_capacity(entry.kv_blocks.len());
-    let mut manifest_body = Vec::with_capacity(
-        entry.gdn_state.len() + entry.tap_state.len() + entry.kv_blocks.len() * 33,
-    );
-    manifest_body.extend_from_slice(&entry.gdn_state);
-    manifest_body.extend_from_slice(&entry.tap_state);
+    let mut refs = Vec::with_capacity(entry.kv_blocks.len() * 33);
 
     let mut dedup_hits = 0u64;
     let mut new_block_bytes = 0u64;
+    let mut fresh: Vec<FreshBlock> = Vec::new();
     for blk_in in &entry.kv_blocks {
-        match blk_in {
-            L3KvBlockInput::ExistingHash {
-                valid_tokens,
-                hash: bhash,
-            } => {
-                let bpath = block_path(root_dir, bhash);
-                let blk_total_bytes = fs::metadata(&bpath)
+        let (bhash, valid_tokens, stage_bytes) = match blk_in {
+            L3KvBlockInput::ExistingHash { valid_tokens, hash } => {
+                let blk_total_bytes = fs::metadata(block_path(root_dir, hash))
                     .map_err(|e| {
                         VegaError::Cache(format!(
                             "L3 ExistingHash block missing on disk before manifest publish: {e}"
@@ -1970,38 +1996,32 @@ fn publish_entry(
                     })?
                     .len();
                 dedup_hits += 1;
-                manifest_body.push(*valid_tokens);
-                manifest_body.extend_from_slice(bhash);
-                block_entries.push((*bhash, blk_total_bytes));
+                refs.push(*valid_tokens);
+                refs.extend_from_slice(hash);
+                block_entries.push((*hash, blk_total_bytes));
+                continue;
             }
-            L3KvBlockInput::Raw {
-                hash: bhash,
-                data: blk,
-            } => {
-                let (blk_total_bytes, dedup) =
-                    write_block_dedup(root_dir, bhash, blk.valid_tokens, &blk.stage_bytes, created)?;
-                dedup_hits += u64::from(dedup);
-                if !dedup { new_block_bytes += blk_total_bytes; }
-                manifest_body.push(blk.valid_tokens);
-                manifest_body.extend_from_slice(bhash);
-                block_entries.push((*bhash, blk_total_bytes));
+            L3KvBlockInput::Raw { hash, data } => (*hash, data.valid_tokens, &data.stage_bytes),
+            // Hashed here on the writer thread, never on the engine thread.
+            L3KvBlockInput::Shared { valid_tokens, stage_bytes } => {
+                (compute_kv_block_hash_parts(*valid_tokens, stage_bytes), *valid_tokens, &**stage_bytes)
             }
-            L3KvBlockInput::Shared {
-                valid_tokens,
-                stage_bytes,
-            } => {
-                // Hashed here on the writer thread, never on the engine thread.
-                let bhash = compute_kv_block_hash_parts(*valid_tokens, stage_bytes);
-                let (blk_total_bytes, dedup) =
-                    write_block_dedup(root_dir, &bhash, *valid_tokens, stage_bytes, created)?;
-                dedup_hits += u64::from(dedup);
-                if !dedup { new_block_bytes += blk_total_bytes; }
-                manifest_body.push(*valid_tokens);
-                manifest_body.extend_from_slice(&bhash);
-                block_entries.push((bhash, blk_total_bytes));
-            }
+        };
+        let path = block_path(root_dir, &bhash);
+        let bytes = (L3_BLOCK_FIXED_HEADER_BYTES + stage_bytes[0].len() + stage_bytes[1].len()) as u64;
+        let existing = fs::metadata(&path).ok().map(|m| m.len());
+        // An entry can repeat a block before its file exists.
+        if existing == Some(bytes) || fresh.iter().any(|b| b.hash == bhash) {
+            dedup_hits += 1;
+        } else {
+            new_block_bytes += bytes;
+            fresh.push(FreshBlock { hash: bhash, path, valid_tokens, stage_bytes, replaces: existing.is_some() });
         }
+        refs.push(valid_tokens);
+        refs.extend_from_slice(&bhash);
+        block_entries.push((bhash, bytes));
     }
+    write_blocks(&fresh, threads, created)?;
 
     let mut hdr_prefix = Vec::with_capacity(L3_HEADER_WITHOUT_HASH_BYTES);
     hdr_prefix.extend_from_slice(&L3_MANIFEST_MAGIC);
@@ -2015,13 +2035,16 @@ fn publish_entry(
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(&hdr_prefix);
-    hasher.update(&manifest_body);
+    let body: [&[u8]; 3] = [&entry.gdn_state, &entry.tap_state, &refs];
+    for part in body {
+        hasher.update(part);
+    }
     let full_hash = *hasher.finalize().as_bytes();
 
     let mpath = manifest_path(root_dir, &key);
-    write_file_atomic(&mpath, &[&hdr_prefix, &full_hash, &manifest_body])?;
+    write_file_atomic(&mpath, &[&hdr_prefix, &full_hash, body[0], body[1], body[2]])?;
 
-    let manifest_bytes = (L3_FIXED_HEADER_BYTES + manifest_body.len()) as u64;
+    let manifest_bytes = (L3_FIXED_HEADER_BYTES + body.iter().map(|part| part.len()).sum::<usize>()) as u64;
     Ok(WrittenManifestMeta {
         modified: recency::stamp(fs::metadata(&mpath)),
         path: mpath,
@@ -2033,33 +2056,70 @@ fn publish_entry(
     })
 }
 
-/// Write one content-addressed `.blk` unless a complete copy already exists.
-/// Returns `(file_bytes, deduplicated)`.
-fn write_block_dedup(
-    root_dir: &Path,
-    bhash: &L3BlockHash,
+/// A content-addressed `.blk` without a complete copy on disk.
+struct FreshBlock<'a> {
+    hash: L3BlockHash,
+    path: PathBuf,
     valid_tokens: u8,
-    stage_bytes: &[Vec<u8>; 2],
-    created: &mut Vec<PathBuf>,
-) -> Result<(u64, bool)> {
-    let bpath = block_path(root_dir, bhash);
-    let blk_total_bytes =
-        (L3_BLOCK_FIXED_HEADER_BYTES + stage_bytes[0].len() + stage_bytes[1].len()) as u64;
-    let existing = fs::metadata(&bpath).ok();
-    if existing.as_ref().is_some_and(|m| m.len() == blk_total_bytes) {
-        return Ok((blk_total_bytes, true));
+    stage_bytes: &'a [Vec<u8>; 2],
+    /// An incomplete file exists and must not be removed on failure.
+    replaces: bool,
+}
+
+/// Write and sync every block before returning. Concurrent syncs let the
+/// filesystem commit several files in one journal transaction. Files published
+/// before a failure are listed in `created`.
+fn write_blocks(blocks: &[FreshBlock], threads: usize, created: &mut Vec<PathBuf>) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || {
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let Some(block) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            if let Err(e) = write_block(block) {
+                failed.store(true, Ordering::Relaxed);
+                return (done, Err(e));
+            }
+            if !block.replaces {
+                done.push(block.path.clone());
+            }
+        }
+        (done, Ok(()))
+    };
+    let mut result = Ok(());
+    let mut collect = |(done, outcome): (Vec<PathBuf>, Result<()>)| {
+        created.extend(done);
+        if result.is_ok() {
+            result = outcome;
+        }
+    };
+    let workers = threads.min(blocks.len());
+    if workers < 2 {
+        collect(work());
+    } else {
+        thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers).map(|_| scope.spawn(work)).collect();
+            for handle in handles {
+                collect(handle.join().unwrap_or_else(|_| {
+                    (Vec::new(), Err(VegaError::Cache("L3 block writer panicked".into())))
+                }));
+            }
+        });
     }
+    result
+}
+
+fn write_block(block: &FreshBlock) -> Result<()> {
     let mut bhdr = Vec::with_capacity(L3_BLOCK_HEADER_WITHOUT_HASH_BYTES);
     bhdr.extend_from_slice(&L3_BLOCK_MAGIC);
-    bhdr.push(valid_tokens);
-    bhdr.extend_from_slice(&(stage_bytes[0].len() as u32).to_le_bytes());
-    bhdr.extend_from_slice(&(stage_bytes[1].len() as u32).to_le_bytes());
-    debug_assert_eq!(bhdr.len(), L3_BLOCK_HEADER_WITHOUT_HASH_BYTES);
-    write_file_atomic(&bpath, &[&bhdr, bhash, &stage_bytes[0], &stage_bytes[1]])?;
-    if existing.is_none() {
-        created.push(bpath);
+    bhdr.push(block.valid_tokens);
+    for stage in block.stage_bytes {
+        bhdr.extend_from_slice(&(stage.len() as u32).to_le_bytes());
     }
-    Ok((blk_total_bytes, false))
+    debug_assert_eq!(bhdr.len(), L3_BLOCK_HEADER_WITHOUT_HASH_BYTES);
+    write_file_atomic(&block.path, &[&bhdr, &block.hash, &block.stage_bytes[0], &block.stage_bytes[1]])
 }
 
 fn shape_matches(hdr: &L3ExpectedShape, exp: &L3ExpectedShape) -> bool {
@@ -2093,68 +2153,97 @@ fn read_entry_from_disk(
     io: &mut ReadIo,
 ) -> DiskReadResult {
     let started = Instant::now();
-    let metadata = fs::metadata(path);
-    io.elapsed += started.elapsed();
-    match metadata {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DiskReadResult::Missing,
-        Err(e) => return DiskReadResult::Corrupt(e.to_string()),
-    }
-    // Pre-validate fixed header shape BEFORE reading & allocating the full manifest!
-    if let Some(exp) = expected {
-        let started = Instant::now();
-        let shape = read_manifest_header_shape(path, key);
-        io.elapsed += started.elapsed();
-        if shape.is_ok() {
-            io.bytes += L3_FIXED_HEADER_BYTES as u64;
-        }
-        match shape {
-            Ok(hdr) if shape_matches(&hdr, &exp) => {}
-            Ok(_) => return DiskReadResult::Corrupt("manifest shape mismatch".into()),
-            Err(e) => return DiskReadResult::Corrupt(e.to_string()),
-        }
-    }
-    let raw = match io.read(path) {
-        Ok(b) => b,
-        Err(_) => return DiskReadResult::Missing,
-    };
-    let started = Instant::now();
-    let decoded = decode_and_verify_manifest(key, &raw);
-    io.validate_decode += started.elapsed();
-    let manifest = match decoded {
+    let manifest = read_manifest(path, key, expected);
+    let wall = started.elapsed();
+    let manifest = match manifest {
         Ok(m) => m,
-        Err(e) => return DiskReadResult::Corrupt(e.to_string()),
+        Err(ManifestError::Missing) => return DiskReadResult::Missing,
+        Err(ManifestError::Corrupt(e)) => return DiskReadResult::Corrupt(e),
     };
-    drop(raw);
-    let mut kv_blocks = Vec::with_capacity(manifest.block_refs.len());
-    for (valid_tokens, bhash) in manifest.block_refs {
-        if skip.contains(&bhash) {
-            kv_blocks.push(L3RestoredBlock {
-                hash: Some(bhash),
-                valid_tokens,
-                data: None,
-            });
-            continue;
-        }
-        match read_and_verify_block(&block_path(root_dir, &bhash), &bhash, valid_tokens, io) {
-            Ok(blk) => kv_blocks.push(L3RestoredBlock {
-                hash: Some(bhash),
-                valid_tokens,
-                data: Some(Arc::new(blk.stage_bytes)),
-            }),
-            Err(e) => {
-                return DiskReadResult::CorruptBlock {
-                    hash: bhash,
-                    error: e.to_string(),
-                };
+    io.add_phase(wall, wall, Duration::ZERO, manifest.file_bytes());
+
+    // The block references are used before the manifest digest is known. Every
+    // block carries its own digest, and a bad manifest discards all of them.
+    let started = Instant::now();
+    let ((valid, hashing), blocks) = rayon::join(
+        || {
+            let started = Instant::now();
+            (manifest.verify(), started.elapsed())
+        },
+        || {
+            manifest
+                .refs
+                .par_chunks_exact(33)
+                .map(|entry| {
+                    let hash: L3BlockHash = entry[1..].try_into().unwrap();
+                    restore_block(root_dir, &hash, entry[0], skip)
+                })
+                .collect::<Vec<_>>()
+        },
+    );
+    let wall = started.elapsed();
+    let kv_blocks = collect_blocks(blocks, wall, hashing, io);
+    if !valid {
+        return DiskReadResult::Corrupt("L3 manifest BLAKE3 header+body checksum mismatch".into());
+    }
+    match kv_blocks {
+        Ok(kv_blocks) => DiskReadResult::Ok {
+            prefix_len: manifest.shape.prefix_len,
+            gdn_state: Arc::new(manifest.gdn),
+            tap_state: Arc::new(manifest.tap),
+            kv_blocks,
+        },
+        Err(corrupt) => corrupt,
+    }
+}
+
+type BlockRead = std::result::Result<(L3RestoredBlock, BlockCost), (L3BlockHash, String)>;
+
+#[derive(Default)]
+struct BlockCost {
+    io: Duration,
+    validate: Duration,
+    bytes: u64,
+}
+
+/// Reference a resident block or read and verify it.
+fn restore_block(root_dir: &Path, hash: &L3BlockHash, valid_tokens: u8, skip: &HashSet<L3BlockHash>) -> BlockRead {
+    let mut cost = BlockCost::default();
+    let data = if skip.contains(hash) {
+        None
+    } else {
+        let stage_bytes = read_and_verify_block(&block_path(root_dir, hash), hash, valid_tokens, &mut cost)
+            .map_err(|e| (*hash, e.to_string()))?;
+        Some(Arc::new(stage_bytes))
+    };
+    Ok((L3RestoredBlock { hash: Some(*hash), valid_tokens, data }, cost))
+}
+
+/// Account for one parallel block phase. The first failure in prefix order wins.
+fn collect_blocks(
+    blocks: Vec<BlockRead>,
+    wall: Duration,
+    extra_validate: Duration,
+    io: &mut ReadIo,
+) -> std::result::Result<Vec<L3RestoredBlock>, DiskReadResult> {
+    let (mut reading, mut validating, mut bytes) = (Duration::ZERO, extra_validate, 0);
+    let mut failure = None;
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        match block {
+            Ok((block, cost)) => {
+                reading += cost.io;
+                validating += cost.validate;
+                bytes += cost.bytes;
+                out.push(block);
             }
+            Err(e) => failure = failure.or(Some(e)),
         }
     }
-    DiskReadResult::Ok {
-        prefix_len: manifest.prefix_len,
-        gdn_state: Arc::new(manifest.gdn_state),
-        tap_state: Arc::new(manifest.tap_state),
-        kv_blocks,
+    io.add_phase(wall, reading, validating, bytes);
+    match failure {
+        None => Ok(out),
+        Some((hash, error)) => Err(DiskReadResult::CorruptBlock { hash, error }),
     }
 }
 
@@ -2167,58 +2256,42 @@ fn build_partial_from_pending(
     skip: &HashSet<L3BlockHash>,
     io: &mut ReadIo,
 ) -> DiskReadResult {
-    let mut kv_blocks = Vec::with_capacity(entry.kv_blocks.len());
-    for blk in &entry.kv_blocks {
-        let restored = match blk {
-            L3KvBlockInput::Raw { hash, data } => L3RestoredBlock {
-                hash: Some(*hash),
-                valid_tokens: data.valid_tokens,
-                data: (!skip.contains(hash)).then(|| Arc::new(data.stage_bytes.clone())),
-            },
-            L3KvBlockInput::Shared {
-                valid_tokens,
-                stage_bytes,
-            } => {
+    let started = Instant::now();
+    let blocks: Vec<BlockRead> = entry
+        .kv_blocks
+        .par_iter()
+        .map(|blk| match blk {
+            L3KvBlockInput::Raw { hash, data } => Ok((
+                L3RestoredBlock {
+                    hash: Some(*hash),
+                    valid_tokens: data.valid_tokens,
+                    data: (!skip.contains(hash)).then(|| Arc::new(data.stage_bytes.clone())),
+                },
+                BlockCost::default(),
+            )),
+            L3KvBlockInput::Shared { valid_tokens, stage_bytes } => {
                 let started = Instant::now();
                 let hash = compute_kv_block_hash_parts(*valid_tokens, stage_bytes);
-                io.validate_decode += started.elapsed();
-                L3RestoredBlock {
-                    hash: Some(hash),
-                    valid_tokens: *valid_tokens,
-                    data: (!skip.contains(&hash)).then(|| Arc::clone(stage_bytes)),
-                }
-            }
-            L3KvBlockInput::ExistingHash { valid_tokens, hash } => {
-                if skip.contains(hash) {
+                Ok((
                     L3RestoredBlock {
-                        hash: Some(*hash),
+                        hash: Some(hash),
                         valid_tokens: *valid_tokens,
-                        data: None,
-                    }
-                } else {
-                    match read_and_verify_block(&block_path(root_dir, hash), hash, *valid_tokens, io) {
-                        Ok(b) => L3RestoredBlock {
-                            hash: Some(*hash),
-                            valid_tokens: *valid_tokens,
-                            data: Some(Arc::new(b.stage_bytes)),
-                        },
-                        Err(e) => {
-                            return DiskReadResult::CorruptBlock {
-                                hash: *hash,
-                                error: e.to_string(),
-                            };
-                        }
-                    }
-                }
+                        data: (!skip.contains(&hash)).then(|| Arc::clone(stage_bytes)),
+                    },
+                    BlockCost { validate: started.elapsed(), ..BlockCost::default() },
+                ))
             }
-        };
-        kv_blocks.push(restored);
-    }
-    DiskReadResult::Ok {
-        prefix_len: entry.prefix_len,
-        gdn_state: Arc::clone(&entry.gdn_state),
-        tap_state: Arc::clone(&entry.tap_state),
-        kv_blocks,
+            L3KvBlockInput::ExistingHash { valid_tokens, hash } => restore_block(root_dir, hash, *valid_tokens, skip),
+        })
+        .collect();
+    match collect_blocks(blocks, started.elapsed(), Duration::ZERO, io) {
+        Ok(kv_blocks) => DiskReadResult::Ok {
+            prefix_len: entry.prefix_len,
+            gdn_state: Arc::clone(&entry.gdn_state),
+            tap_state: Arc::clone(&entry.tap_state),
+            kv_blocks,
+        },
+        Err(corrupt) => corrupt,
     }
 }
 
@@ -2254,14 +2327,13 @@ fn cleanup_temp_and_backup_files(dir: &Path, suffix: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_manifest_header_shape(path: &Path, expected_key: &L3Key) -> Result<L3ExpectedShape> {
-    let mut f = File::open(path)?;
-    let file_bytes = f.metadata()?.len();
-    if (file_bytes as usize) < L3_FIXED_HEADER_BYTES {
-        return Err(VegaError::Cache("L3 manifest smaller than header".into()));
-    }
+type ManifestHeader = [u8; L3_FIXED_HEADER_BYTES];
+
+/// Read the fixed header and check magic, version and key.
+fn read_manifest_header(f: &mut File, expected_key: &L3Key) -> Result<(ManifestHeader, L3ExpectedShape)> {
     let mut hdr = [0u8; L3_FIXED_HEADER_BYTES];
-    f.read_exact(&mut hdr)?;
+    f.read_exact(&mut hdr)
+        .map_err(|e| VegaError::Cache(format!("L3 manifest header unreadable: {e}")))?;
     if hdr[0..8] != L3_MANIFEST_MAGIC {
         return Err(VegaError::Cache("L3 manifest bad magic".into()));
     }
@@ -2274,12 +2346,27 @@ fn read_manifest_header_shape(path: &Path, expected_key: &L3Key) -> Result<L3Exp
             "L3 manifest embedded key does not match filename".into(),
         ));
     }
-    Ok(L3ExpectedShape {
+    let shape = L3ExpectedShape {
         prefix_len: u64::from_le_bytes(hdr[44..52].try_into().unwrap()) as usize,
         num_kv_blocks: u32::from_le_bytes(hdr[52..56].try_into().unwrap()) as usize,
         gdn_len: u64::from_le_bytes(hdr[56..64].try_into().unwrap()) as usize,
         tap_len: u64::from_le_bytes(hdr[64..72].try_into().unwrap()) as usize,
-    })
+    };
+    Ok((hdr, shape))
+}
+
+/// Reject any manifest whose length differs from its header, before allocating its body.
+fn check_manifest_length(shape: &L3ExpectedShape, file_bytes: u64) -> Result<()> {
+    let total = shape
+        .gdn_len
+        .checked_add(shape.tap_len)
+        .and_then(|v| v.checked_add(shape.num_kv_blocks.checked_mul(33)?))
+        .and_then(|v| v.checked_add(L3_FIXED_HEADER_BYTES))
+        .ok_or_else(|| VegaError::Cache("L3 manifest size overflow".into()))?;
+    if file_bytes != total as u64 {
+        return Err(VegaError::Cache("L3 manifest file length mismatch".into()));
+    }
+    Ok(())
 }
 
 fn read_manifest_startup_meta(
@@ -2290,15 +2377,8 @@ fn read_manifest_startup_meta(
     let mut f = File::open(path)?;
     let metadata = f.metadata()?;
     let file_bytes = metadata.len();
-    let shape = read_manifest_header_shape(path, expected_key)?;
-    let expected_body = shape
-        .gdn_len
-        .checked_add(shape.tap_len)
-        .and_then(|v| v.checked_add(shape.num_kv_blocks.saturating_mul(33)))
-        .ok_or_else(|| VegaError::Cache("L3 manifest size overflow".into()))?;
-    if file_bytes != (L3_FIXED_HEADER_BYTES + expected_body) as u64 {
-        return Err(VegaError::Cache("L3 manifest file length mismatch".into()));
-    }
+    let (_, shape) = read_manifest_header(&mut f, expected_key)?;
+    check_manifest_length(&shape, file_bytes)?;
     let refs_offset = (L3_FIXED_HEADER_BYTES + shape.gdn_len + shape.tap_len) as u64;
     f.seek(SeekFrom::Start(refs_offset))?;
     let mut refs_buf = vec![0u8; shape.num_kv_blocks * 33];
@@ -2311,142 +2391,131 @@ fn read_manifest_startup_meta(
     Ok((shape.prefix_len, file_bytes, recency::stamp(Ok(metadata)), hashes))
 }
 
-struct DecodedManifest {
-    prefix_len: usize,
-    gdn_state: Vec<u8>,
-    tap_state: Vec<u8>,
-    block_refs: Vec<(u8, L3BlockHash)>,
+enum ManifestError {
+    Missing,
+    Corrupt(String),
 }
 
-fn decode_and_verify_manifest(expected_key: &L3Key, raw: &[u8]) -> Result<DecodedManifest> {
-    if raw.len() < L3_FIXED_HEADER_BYTES {
-        return Err(VegaError::Cache("L3 manifest truncated".into()));
-    }
-    if raw[0..8] != L3_MANIFEST_MAGIC {
-        return Err(VegaError::Cache("L3 manifest magic mismatch".into()));
-    }
-    let version = u32::from_le_bytes(raw[8..12].try_into().unwrap());
-    if version != L3_VERSION {
-        return Err(VegaError::Cache(format!(
-            "L3 manifest version {version} unsupported"
-        )));
-    }
-    if raw[12..44] != expected_key.0 {
-        return Err(VegaError::Cache("L3 manifest embedded key mismatch".into()));
-    }
-    let prefix_len = u64::from_le_bytes(raw[44..52].try_into().unwrap()) as usize;
-    let num_kv_blocks = u32::from_le_bytes(raw[52..56].try_into().unwrap()) as usize;
-    let gdn_len = u64::from_le_bytes(raw[56..64].try_into().unwrap()) as usize;
-    let tap_len = u64::from_le_bytes(raw[64..72].try_into().unwrap()) as usize;
-    let expected_hash: [u8; 32] = raw[72..104].try_into().unwrap();
-
-    let hdr_prefix = &raw[0..L3_HEADER_WITHOUT_HASH_BYTES];
-    let body = &raw[L3_FIXED_HEADER_BYTES..];
-
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(hdr_prefix);
-    hasher.update(body);
-    let actual_hash = *hasher.finalize().as_bytes();
-    if actual_hash != expected_hash {
-        return Err(VegaError::Cache(
-            "L3 manifest BLAKE3 header+body checksum mismatch".into(),
-        ));
-    }
-
-    let mut pos = 0usize;
-    let gdn_end = pos
-        .checked_add(gdn_len)
-        .ok_or_else(|| VegaError::Cache("gdn_len overflow".into()))?;
-    let gdn_state = body
-        .get(pos..gdn_end)
-        .ok_or_else(|| VegaError::Cache("gdn truncated".into()))?
-        .to_vec();
-    pos = gdn_end;
-
-    let tap_end = pos
-        .checked_add(tap_len)
-        .ok_or_else(|| VegaError::Cache("tap_len overflow".into()))?;
-    let tap_state = body
-        .get(pos..tap_end)
-        .ok_or_else(|| VegaError::Cache("tap truncated".into()))?
-        .to_vec();
-    pos = tap_end;
-
-    let refs_bytes = num_kv_blocks
-        .checked_mul(33)
-        .ok_or_else(|| VegaError::Cache("block_refs overflow".into()))?;
-    let refs_slice = body
-        .get(pos..pos + refs_bytes)
-        .ok_or_else(|| VegaError::Cache("block_refs truncated".into()))?;
-    pos += refs_bytes;
-    if pos != body.len() {
-        return Err(VegaError::Cache("L3 manifest trailing unparsed bytes".into()));
-    }
-
-    let mut block_refs = Vec::with_capacity(num_kv_blocks);
-    for chunk in refs_slice.chunks_exact(33) {
-        let valid_tokens = chunk[0];
-        let bhash: L3BlockHash = chunk[1..33].try_into().unwrap();
-        block_refs.push((valid_tokens, bhash));
-    }
-
-    Ok(DecodedManifest {
-        prefix_len,
-        gdn_state,
-        tap_state,
-        block_refs,
-    })
+/// A manifest read straight into its final buffers. Not trusted before `verify`.
+struct Manifest {
+    header: ManifestHeader,
+    shape: L3ExpectedShape,
+    gdn: Vec<u8>,
+    tap: Vec<u8>,
+    refs: Vec<u8>,
 }
 
+impl Manifest {
+    fn file_bytes(&self) -> u64 {
+        (self.header.len() + self.gdn.len() + self.tap.len() + self.refs.len()) as u64
+    }
+
+    fn verify(&self) -> bool {
+        let (prefix, digest) = self.header.split_at(L3_HEADER_WITHOUT_HASH_BYTES);
+        let mut h = blake3::Hasher::new();
+        h.update(prefix);
+        h.update_rayon(&self.gdn);
+        h.update(&self.tap);
+        h.update(&self.refs);
+        h.finalize().as_bytes() == digest
+    }
+}
+
+fn read_manifest(
+    path: &Path,
+    key: &L3Key,
+    expected: Option<L3ExpectedShape>,
+) -> std::result::Result<Manifest, ManifestError> {
+    let corrupt = |e: VegaError| ManifestError::Corrupt(e.to_string());
+    let mut f = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ManifestError::Missing),
+        Err(e) => return Err(ManifestError::Corrupt(e.to_string())),
+    };
+    let file_bytes = f.metadata().map_err(|e| corrupt(e.into()))?.len();
+    let (header, shape) = read_manifest_header(&mut f, key).map_err(corrupt)?;
+    if expected.is_some_and(|exp| !shape_matches(&shape, &exp)) {
+        return Err(ManifestError::Corrupt("manifest shape mismatch".into()));
+    }
+    check_manifest_length(&shape, file_bytes).map_err(corrupt)?;
+    let mut manifest = Manifest {
+        header,
+        gdn: vec![0; shape.gdn_len],
+        tap: vec![0; shape.tap_len],
+        refs: vec![0; shape.num_kv_blocks * 33],
+        shape,
+    };
+    let mut offset = L3_FIXED_HEADER_BYTES as u64;
+    for part in [&mut manifest.gdn, &mut manifest.tap, &mut manifest.refs] {
+        part.par_chunks_mut(READ_CHUNK_BYTES)
+            .enumerate()
+            .try_for_each(|(i, chunk)| read_exact_at(&f, chunk, offset + (i * READ_CHUNK_BYTES) as u64))
+            .map_err(|e| ManifestError::Corrupt(format!("L3 manifest unreadable: {e}")))?;
+        offset += part.len() as u64;
+    }
+    Ok(manifest)
+}
+
+#[cfg(not(windows))]
+fn read_exact_at(f: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(f, buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at(f: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match f.seek_read(buf, offset)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one block into its two stage buffers and check it against its content hash.
 fn read_and_verify_block(
     path: &Path,
     expected_hash: &L3BlockHash,
     expected_valid_tokens: u8,
-    io: &mut ReadIo,
-) -> Result<L3KvBlockData> {
-    let raw = io.read(path)?;
+    cost: &mut BlockCost,
+) -> Result<[Vec<u8>; 2]> {
     let started = Instant::now();
-    let block = decode_and_verify_block(&raw, expected_hash, expected_valid_tokens);
-    io.validate_decode += started.elapsed();
-    block
-}
-
-fn decode_and_verify_block(
-    raw: &[u8],
-    expected_hash: &L3BlockHash,
-    expected_valid_tokens: u8,
-) -> Result<L3KvBlockData> {
-    if raw.len() < L3_BLOCK_FIXED_HEADER_BYTES {
-        return Err(VegaError::Cache("L3 block truncated".into()));
-    }
-    if raw[0..8] != L3_BLOCK_MAGIC {
+    let mut f = File::open(path)?;
+    let file_bytes = f.metadata()?.len();
+    let mut hdr = [0u8; L3_BLOCK_FIXED_HEADER_BYTES];
+    f.read_exact(&mut hdr)
+        .map_err(|e| VegaError::Cache(format!("L3 block header unreadable: {e}")))?;
+    if hdr[0..8] != L3_BLOCK_MAGIC {
         return Err(VegaError::Cache("L3 block magic mismatch".into()));
     }
-    let valid_tokens = raw[8];
-    if valid_tokens != expected_valid_tokens {
+    if hdr[8] != expected_valid_tokens {
         return Err(VegaError::Cache("L3 block valid_tokens mismatch".into()));
     }
-    let s0_len = u32::from_le_bytes(raw[9..13].try_into().unwrap()) as usize;
-    let s1_len = u32::from_le_bytes(raw[13..17].try_into().unwrap()) as usize;
-    let stored_hash: L3BlockHash = raw[17..49].try_into().unwrap();
-    if stored_hash != *expected_hash {
+    if hdr[17..49] != *expected_hash {
         return Err(VegaError::Cache("L3 block embedded hash mismatch".into()));
     }
-    let payload = &raw[L3_BLOCK_FIXED_HEADER_BYTES..];
-    if payload.len() != s0_len + s1_len {
+    let lengths = [9, 13].map(|i| u32::from_le_bytes(hdr[i..i + 4].try_into().unwrap()));
+    let total = L3_BLOCK_FIXED_HEADER_BYTES as u64 + lengths.iter().map(|&n| u64::from(n)).sum::<u64>();
+    if file_bytes != total {
         return Err(VegaError::Cache("L3 block payload size mismatch".into()));
     }
-    let blk = L3KvBlockData {
-        valid_tokens,
-        stage_bytes: [
-            payload[..s0_len].to_vec(),
-            payload[s0_len..s0_len + s1_len].to_vec(),
-        ],
-    };
-    if compute_kv_block_hash(&blk) != *expected_hash {
+    let mut stages = lengths.map(|n| vec![0; n as usize]);
+    for stage in &mut stages {
+        f.read_exact(stage)?;
+    }
+    cost.io = started.elapsed();
+    cost.bytes = total;
+    let started = Instant::now();
+    let hash = compute_kv_block_hash_parts(expected_valid_tokens, &stages);
+    cost.validate = started.elapsed();
+    if hash != *expected_hash {
         return Err(VegaError::Cache("L3 block BLAKE3 verification failed".into()));
     }
-    Ok(blk)
+    Ok(stages)
 }
 
 fn bytes_to_hex(bytes: &[u8; 32]) -> String {
@@ -2477,8 +2546,14 @@ mod tests {
 
     #[test]
     fn failed_publish_releases_space_and_keeps_shared_blocks() {
+        for threads in [1, 4] {
+            failed_publish(threads);
+        }
+    }
+
+    fn failed_publish(threads: usize) {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = L3NvmeStore::open(dir.path(), 1 << 20).unwrap();
+        let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 20, threads).unwrap();
         let key = L3Key([3; 32]);
         let block = L3KvBlockData { valid_tokens: 64, stage_bytes: [vec![2; 48], vec![3; 48]] };
         let mut entry = L3EntryData {
@@ -2503,6 +2578,109 @@ mod tests {
         assert!(!store.reserve_space(u64::MAX));
         assert!(store.stats().write_backoff);
         assert_eq!(store.stats().space_rejections, 2);
+    }
+
+    fn files(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut dirs = vec![root.join("blocks"), root.join("entries")];
+        while let Some(dir) = dirs.pop() {
+            for item in fs::read_dir(dir).unwrap() {
+                let path = item.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.insert(path.strip_prefix(root).unwrap().to_path_buf(), fs::read(&path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn l3_thread_counts_publish_the_same_files_and_restore_each_other() {
+        // Larger than two read chunks, with an unaligned end.
+        let gdn: Vec<u8> = (0..2 * READ_CHUNK_BYTES + 777).map(|i| (i * 31 + i / 253) as u8).collect();
+        let mut kv_blocks: Vec<_> = (0..37).map(|i| blk(i * 3, 64)).collect();
+        kv_blocks.push(blk(6, 64)); // Repeats block 2 inside one entry.
+        kv_blocks.push(blk(200, 17));
+        let entry = L3EntryData { prefix_len: 38 * 64 + 17, gdn_state: gdn, tap_state: vec![9; 65], kv_blocks };
+        let key = L3Key([5; 32]);
+        let dirs = [1, 4].map(|threads| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 30, threads).unwrap();
+            store.put(key, &entry).unwrap();
+            let st = store.stats();
+            assert_eq!((st.unique_blocks, st.dedup_block_hits, st.writes), (38, 1, 1));
+            assert_eq!(st.published_bytes, st.bytes_used);
+            store.audit().unwrap();
+            dir
+        });
+        assert_eq!(files(dirs[0].path()), files(dirs[1].path()));
+        for (dir, threads) in dirs.iter().zip([4, 1]) {
+            let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 30, threads).unwrap();
+            assert_eq!(store.get(&key).unwrap().unwrap(), entry);
+            let skip = HashSet::from([compute_kv_block_hash(&entry.kv_blocks[2])]);
+            let read = store.get_checked_with_skip(&key, None, &skip).unwrap().unwrap();
+            let resident: Vec<usize> = (0..39).filter(|&i| read.kv_blocks[i].data.is_none()).collect();
+            assert_eq!(resident, [2, 37]);
+        }
+    }
+
+    #[test]
+    fn l3_parallel_restore_rejects_damage_anywhere() {
+        let entry = L3EntryData {
+            prefix_len: 8 * 64,
+            gdn_state: vec![3; 2 * READ_CHUNK_BYTES + 5],
+            tap_state: vec![4; 64],
+            kv_blocks: (0..8).map(|i| blk(i, 64)).collect(),
+        };
+        let key = L3Key([6; 32]);
+        let body = L3_FIXED_HEADER_BYTES;
+        let (gdn, tap) = (entry.gdn_state.len(), entry.tap_state.len());
+        let refs = body + gdn + tap;
+        // Header, state, taps, a block length, a block hash, then both ends of the file.
+        for damage in [44, 80, body, body + gdn - 1, body + gdn, refs, refs + 33 * 5 + 7] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 30, 4).unwrap();
+            store.put(key, &entry).unwrap();
+            let path = manifest_path(dir.path(), &key);
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[damage] ^= 1;
+            fs::write(&path, &bytes).unwrap();
+            assert!(store.get(&key).unwrap().is_none(), "byte {damage}");
+            assert_eq!((store.stats().corrupt_quarantined, store.stats().entries), (1, 0));
+            assert!(!path.exists());
+        }
+        for length in [0, 40, body, refs - 1, refs + 33 * 8 + 1] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 30, 4).unwrap();
+            store.put(key, &entry).unwrap();
+            let path = manifest_path(dir.path(), &key);
+            fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(length as u64).unwrap();
+            assert!(store.get(&key).unwrap().is_none(), "length {length}");
+            assert_eq!(store.stats().corrupt_quarantined, 1);
+        }
+        // Block files: empty after a crash, truncated, extended, and one flipped payload byte.
+        let hash = compute_kv_block_hash(&entry.kv_blocks[5]);
+        for length in [Some(0), Some(48), Some(548), Some(550), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = L3NvmeStore::open_with_threads(dir.path(), 1 << 30, 4).unwrap();
+            store.put(key, &entry).unwrap();
+            let path = block_path(dir.path(), &hash);
+            match length {
+                Some(n) => fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(n).unwrap(),
+                None => {
+                    let mut bytes = fs::read(&path).unwrap();
+                    bytes[60] ^= 1;
+                    fs::write(&path, &bytes).unwrap();
+                }
+            }
+            assert!(store.get(&key).unwrap().is_none(), "block {length:?}");
+            assert_eq!(store.stats().corrupt_quarantined, 1);
+            // A later checkpoint replaces the damaged file.
+            store.put(key, &entry).unwrap();
+            assert_eq!(store.get(&key).unwrap().unwrap(), entry);
+        }
     }
 
     #[test]
