@@ -1989,16 +1989,19 @@ impl SpecController {
                 latency_samples: Vec::new(),
             });
         }
-        let result = if backend.supports_nano_decode_policy()
-            && prepared.is_speculative && prepared.inputs.len() >= 2
+        let width = prepared.inputs.len();
+        let target_only = target_only_batch(self.cfg.nemo_target_only_at, width);
+        let speculative_overlap = prepared.is_speculative && width >= 2
             && prepared.drafted_per_seq.iter().any(|d| !d.is_empty())
-            && !target_only_batch(self.cfg.nemo_target_only_at, prepared.inputs.len())
+            && !target_only
             && nano_overlap(
                 self.cfg.nemo_batch_mode,
-                prepared.inputs.len(),
+                width,
                 prepared.runnable_indices.iter().map(|&i| active[i].spec_acceptance_ema),
-            )
-        {
+            );
+        let target_overlap = self.cfg.nemo_target_only_pipeline && target_only
+            && prepared.drafted_per_seq.iter().all(|d| d.is_empty());
+        let result = if backend.supports_nano_decode_policy() && (speculative_overlap || target_overlap) {
             backend.execute_decode_pipeline(&prepared.inputs)
         } else {
             backend.execute_decode_batch(&prepared.inputs)

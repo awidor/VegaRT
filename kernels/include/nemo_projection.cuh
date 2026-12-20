@@ -439,10 +439,11 @@ inline void precise(Stream s, int n, float *out, Matrix w, const float *x) {
         else
             project<true, 8, 1, 4, 2, 64><<<dim3(w.rows / 2, (n + 7) / 8), 64, 0, s>>>(out, w, x, n);
     } else if (decode_tiles && w.rows == VOCAB && n >= 4) {
-        // Four rows per lane group share each input load. From five tokens
-        // a single pass replaces two passes over the 855 MB head.
-        if (n == 4)
-            project<false, 4, 4, 1, 4, 128><<<w.rows / 32, 128, 0, s>>>(out, w, x, n);
+        // Four rows per lane group share each input load. Eight-token passes
+        // halve the passes over the 855 MB head unless the last would hold
+        // at most four tokens.
+        if (n == 4 || (n > 8 && (n - 1) % 8 < 4))
+            project<false, 4, 4, 1, 4, 128><<<dim3(w.rows / 32, (n + 3) / 4), 128, 0, s>>>(out, w, x, n);
         else
             project<false, 8, 4, 1, 4, 128><<<dim3(w.rows / 32, (n + 7) / 8), 128, 0, s>>>(out, w, x, n);
     } else if (n == 1) {

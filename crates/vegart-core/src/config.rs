@@ -270,6 +270,9 @@ pub struct SpeculativeConfig {
     /// Use a single target-only decode batch at or above this many simultaneous
     /// Nano decoders. Zero keeps fixed-depth MTP.
     pub nemo_target_only_at: usize,
+    /// Split target-only decode batches into two halves that overlap across
+    /// the two stages within one step.
+    pub nemo_target_only_pipeline: bool,
     /// Per-request MTP cost and acceptance feedback on the native Nano path.
     pub nemo_adaptive_mtp: bool,
     /// Learn the cost of each draft depth after actual group commit and rollback.
@@ -617,6 +620,7 @@ impl Default for SpeculativeConfig {
             nemo_gpu_greedy: false,
             nemo_gpu_grammar: false,
             nemo_target_only_at: 0,
+            nemo_target_only_pipeline: false,
             nemo_adaptive_mtp: false,
             nemo_mtp_cost_feedback: false,
             nemo_mtp_stable_group_time: false,
