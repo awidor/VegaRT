@@ -4114,6 +4114,37 @@ unchanged. Overlap across consecutive steps would need each half to carry
 its own position through sampling, grammar and cache bookkeeping and was not
 built. **Off by default**, since the faster group costs 10 % more energy.
 
+### Cross-step decode groups
+
+`speculative.nemo_cross_step_pipeline` lets the Nano backend run the
+`BatchPiped` cross-step overlap for two or three decoders. Stage 0 of one
+group runs while the other group verifies, rolls back and drafts on Stage 1.
+Stage 0 rollback copies are queued on the stage stream behind the running
+group. Interleaved prefill, `SoloPw2` and the target-only cutoff keep their
+paths. At `8e28d51`, every output matched the reference digests and the other
+arm, two rounds each in alternating order:
+
+| Case | Reference | Cross-step | Time | Board energy | J per token | CPU | Draft passes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| warm (one stream) | 3,280 ms | 3,281 ms | 0.0 % | −1.9 % | 197.1 → 193.3 | −0.9 % | 0 / 0 |
+| decision (one stream) | 3,366 ms | 3,367 ms | 0.0 % | −1.5 % | 401.1 → 395.0 | −0.4 % | 0 / 0 |
+| count-2 | 1,215 ms | 1,119 ms | −7.9 % | +11.9 % | 1.33 → 1.49 | −13.4 % | 72 / 144 |
+| count-long-2 | 4,287 ms | 3,788 ms | −11.6 % | +7.8 % | 1.24 → 1.34 | −16.2 % | 288 / 578 |
+| count-3 | 1,614 ms | 1,430 ms | −11.4 % | −0.5 % | 1.26 → 1.26 | −17.6 % | 70 / 144 |
+| count-long-3 | 5,575 ms | 4,828 ms | −13.4 % | −2.4 % | 1.15 → 1.13 | −20.6 % | 288 / 580 |
+| dense-2 (logprobs) | 2,315 ms | 2,158 ms | −6.8 % | +38.5 % | 2.11 → 2.92 | −6.0 % | 78 / 129 |
+| replace-2 | 6,034 ms | 5,744 ms | −4.8 % | +14.9 % | 2.01 → 2.31 | −4.6 % | 168 / 339 |
+| stagger-3 | 2,447 ms | 2,393 ms | −2.2 % | +18.7 % | 1.86 → 2.21 | −4.5 % | 60 / 163 |
+| blend-long-3 | 7,936 ms | 8,041 ms | +1.3 % | +28.4 % | 1.51 → 1.93 | −4.8 % | 132 / 766 |
+| mixed | 6,714 ms | 6,758 ms | +0.7 % | +7.1 % | 5.35 → 5.72 | +1.5 % | 86 / 186 |
+
+Each half group streams all weights and drafts on its own, so draft passes
+double. Blended streams also lose the stable group time policy, which cannot
+time overlapped groups; their adaptive depth drafts six times as often for
+no gain. Only three counting streams finished faster at equal energy.
+**Off by default**: like the target-only halves it trades energy for time,
+and most production tokens come from a single stream.
+
 ### Wide prefill sweeps
 
 **Rejected.** `179cd3f` could run a lone prompt in sweeps of 256 rows and
@@ -4301,6 +4332,24 @@ The first question is no useful measure here. Depending on whether it arrives
 before or after a slice starts, it waits about 120 or 420 ms. Both values
 occurred with every combination of `nemo_local_tiles`, `nemo_decode_tiles`
 and `l3_io_threads`, including all off.
+
+### Resident vision weights
+
+**Rejected.** `75e0400` kept a pinned host copy of the 3.34 GB vision weights
+while the encoder was loaded. A background thread filled it after the first
+complete encode, and later encodes copied each layer to the device without
+the CPU copy into staging. Outputs stayed identical. With the copy in place,
+the next image three seconds later encoded in 495 instead of 545 ms at
+336 px, 1,004 instead of 1,166 ms at 640 px and 4,760 instead of 4,808 ms
+in HD. The whole image took 1,612 instead of 1,705 ms at 640 px and was
+unchanged at the other sizes. Layer compute, not the CPU copy, bounds the
+encoder. The first image after loading took 8–46 % longer, since the large
+pinned allocation disturbs running GPU work, and each load cost 0.7–1.7 s
+more CPU time and 3.3 GB more resident memory. In production most encoder
+loads serve a single image or burst. Allocating the copy at load time under
+the engine lock (`8e28d51`) delayed the first image and concurrent questions
+by about 0.5 s instead. The option was removed. The comparison script keeps
+the `vision-small-warm`, `vision-warm` and `vision-hd-warm` cases.
 
 ## Vision and text concurrency
 
