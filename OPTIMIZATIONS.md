@@ -12,7 +12,7 @@ AMD Instinct MI50s. Start with the workload closest to yours. See the
 | Reduce decode transfers | The 72-token sampling trial transferred 1 MiB of dense logits instead of 140 MiB. | [GPU sampling and adaptive drafts](#sampling-and-draft-depth) |
 | Balance throughput and energy | Automatic verification reduced total time by 1.8% and estimated board energy per token by 6.4% across five cases. | [Batch mode 3](#verification-across-two-stages) |
 | Speed up long prompts | The revised kernels reduced time for a 2,341-token input and 72-token output by 16.4%. Q8 contributed the largest saving. | [Individual contributions](#one-change-at-a-time-in-the-full-model) |
-| Speed up prefill further | Activations in LDS reduced cold prefill time by 12% and board energy by 12%. | [Local tiles](#activations-in-local-memory) |
+| Speed up prefill further | Activations in LDS reduced cold prefill time and board energy by 13%. | [Local tiles](#activations-in-local-memory) |
 | Reduce model startup time | Overlapping weight uploads saved 0.74 s per warm start at higher board energy. | [Weight upload](#weight-upload) |
 | Reduce launch and copy overhead | Graph replay, extra copy streams and cooperative launches had no consistent end-to-end advantage. | [Direct launches](#hip-graphs) and the [standard stage link](#stage-transfers-and-launches) |
 
@@ -3927,33 +3927,37 @@ best shape gained at most 4% at 4,096 columns and was 29% slower at 1,536
 columns. An eight-token Q8 tile gained as much on the single FFN
 matrix but lost 19% on the GDP bundle.
 
-**Complete requests.** Revision `179cd3f`, two boards at 160 W each, every
+**Selection.** `pipeline.nemo_local_tiles` covers only 3,072-column Q8
+projections, from 17 rows with at least 8,192 outputs and from 64 rows with at
+least 4,096 outputs, and routed experts from 96 rows with groups of eight. The
+expert tiles need `nemo_prefill_quads`.
+
+**Complete requests.** Revision `a1497c0`, two boards at 160 W each, every
 trial with the digest of the [160 W baseline](#nano-baseline-at-160-w-per-board).
-Medians of four runs per arm, two for the tool dialogue, mixed load, decision
-and image. This revision used the local tiles for every Q8 shape from 16 rows:
+Medians of four runs per arm in alternating order, two for the tool dialogue,
+the image and the three streams:
 
 | Workload | Regular (ms) | Local (ms) | Time | Both boards | CPU |
 | --- | --- | --- | --- | --- | --- |
-| 2,332-token prompt, cold | 3,131 | 2,751 | -12.1% | -12.3% | -14% |
-| Short request during that prefill | 323 | 236 | -27.0% | -10.4% | -12% |
-| Tool dialogue, 17.7k tokens, first token | 24,117 | 21,365 | -11.4% | -11.7% | |
-| Tool dialogue, second turn, first token | 2,142 | 1,964 | -8.3% | | |
-| Label decision, cold | 3,209 | 2,836 | -11.6% | -13.6% | -11% |
-| Label decision, cached prefix | 60.4 | 65.5 | +8.4% | | |
-| 1,280 x 720 image, full answer | 6,595 | 6,470 | -1.9% | -2.0% | +3% |
-| Short request beside streams and a prefill | 376 | 378 | +0.5% | +0.8% | 0% |
+| 2,332-token prompt, cold | 3,119 | 2,696 | -13.5% | -12.9% | -12% |
+| Short request during that prefill | 323 | 221 | -31.8% | -13.0% | -13% |
+| Tool dialogue, 17.7k tokens, first token | 24,116 | 20,979 | -13.0% | -14.1% | |
+| Tool dialogue, second turn, first token | 2,145 | 1,941 | -9.5% | | |
+| Label decision, cold | 3,211 | 2,784 | -13.3% | -15.3% | -13% |
+| Label decision, cached prefix | 58.6 | 58.7 | +0.1% | | |
+| 1,280 x 720 image, full answer | 6,669 | 6,371 | -4.5% | -4.3% | -5% |
+| Short request beside streams and a prefill | 379 | 366 | -3.4% | -2.4% | -2% |
+| Three streams, whole run | 8,011 | 7,939 | -0.9% | -1.6% | -1% |
 
 Board energy and CPU time cover the whole trial, except for the tool dialogue,
-where board energy covers the first prefill. The slower cached decision comes
-from the small matrices in the table above.
+where board energy covers the first prefill. The streams differ by no more
+than the spread between runs. Every trial kept the full pool of 16,384 blocks.
 
-**Selection.** `pipeline.nemo_local_tiles` therefore covers only
-3,072-column Q8 projections, from 17 rows with at least 8,192 outputs and from
-64 rows with at least 4,096 outputs, and routed experts from 96 rows with
-groups of eight. The expert tiles need `nemo_prefill_quads`.
+An earlier revision (`179cd3f`) used the local tiles for every Q8 shape from 16
+rows. It saved 12.1% on the cold prompt but slowed the cached decision by 8.4%
+(60.4 to 65.5 ms), as the small matrices in the table above suggest.
 
-**Status: opt-in, off by default.** The narrowed selection passed the CPU
-checks and the spill audit. Its own run on complete requests is still missing:
+**Status: opt-in, off by default.** Suggested for this hardware. Reproduce with:
 
 ```bash
 python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
@@ -3968,7 +3972,7 @@ python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
 returned to 128 near the end. Output stayed identical. Stage time fell, but
 each stage waits for one whole sweep of the other at the start and end of a
 prefill slice, so doubling the sweep doubles that gap. Without local tiles the
-2,332-token prompt took 4.5% longer. With them it took 2,869 instead of
+2,332-token prompt took 4.5% longer. With the tiles of that revision it took 2,869 instead of
 2,751 ms, the short request during a prefill 315 instead of 236 ms and the
 first token of the tool dialogue 22.5 instead of 21.4 s. Board energy of the
 tool dialogue fell by another 2.5%, while CPU time rose by 25%. The larger
