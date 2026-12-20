@@ -40,6 +40,9 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
+        resident: *mut u8,
+        resident_bytes: usize,
+        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -53,6 +56,9 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
+        resident: *mut u8,
+        resident_bytes: usize,
+        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -64,6 +70,9 @@ unsafe extern "C" {
         weights: *const u8,
         staging: *mut u8,
         staging_bytes: usize,
+        resident: *mut u8,
+        resident_bytes: usize,
+        resident_valid: *mut usize,
         scratch: *mut u8,
         pixels: *const f32,
         width: u32,
@@ -274,19 +283,36 @@ impl Transfer for DeviceBuf<u8> {
     }
 }
 
+/// Pinned copy of the vision weights while the encoder is loaded. The first
+/// encode fills it layer by layer; `valid` is the filled prefix in bytes.
+#[derive(Debug)]
+struct Resident {
+    host: PinnedBuf<u8>,
+    valid: usize,
+}
+
 #[derive(Debug)]
 pub(super) struct VisionScratch {
     device: DeviceBuf<u8>,
     staging: PinnedBuf<u8>,
+    resident: Option<Resident>,
 }
 
 impl VisionScratch {
-    pub(super) fn new(bytes: usize, tiled: bool) -> Result<Self> {
+    /// `resident` is the size of the pinned weight copy, zero to disable it.
+    pub(super) fn new(bytes: usize, tiled: bool, resident: usize) -> Result<Self> {
         Ok(Self {
             device: DeviceBuf::alloc_uninit(StageId::Stage0, bytes)?,
             // The alternate copy stream needs a distinct host layer.
             staging: PinnedBuf::alloc_zeroed(if tiled { 256 << 20 } else { 128 << 20 })?,
+            resident: (resident > 0)
+                .then(|| PinnedBuf::alloc_zeroed(resident).map(|host| Resident { host, valid: 0 }))
+                .transpose()?,
         })
+    }
+
+    pub(super) fn resident_bytes(&self) -> usize {
+        self.resident.as_ref().map_or(0, |r| r.host.len())
     }
 }
 
@@ -297,8 +323,14 @@ pub(super) struct Tower {
     pub bytes: usize,
     pub scratch: Option<VisionScratch>,
     pub tiled: bool,
+    pub resident: bool,
 }
 impl Tower {
+    /// Size of the vision weights at the end of the pack.
+    pub(super) fn weight_bytes(&self) -> usize {
+        self.file.as_slice().len() - self.offset
+    }
+
     pub(super) fn encode(
         &mut self,
         s: &HipStream,
@@ -314,6 +346,10 @@ impl Tower {
         let weights = self.file.as_slice()[self.offset..].as_ptr();
         let host = scratch.staging.as_mut_ptr();
         let len = scratch.staging.len();
+        let (resident, resident_len, valid) = match scratch.resident.as_mut() {
+            Some(r) => (r.host.as_mut_ptr(), r.host.len(), &raw mut r.valid),
+            None => (std::ptr::null_mut(), 0, std::ptr::null_mut()),
+        };
         let work = scratch.device.as_mut_device_ptr();
         let pixels = img.chw_f32.as_ptr();
         let target = out.as_mut_ptr();
@@ -328,11 +364,12 @@ impl Tower {
             // image slices remain live under the tower lock through sync.
             let code = unsafe {
                 if step != 30 {
-                    vegart_nemo_vision_slice(weights, host, len, work, pixels, img.width,
-                        img.height, target, s.raw(), start, start + step as u32)
+                    vegart_nemo_vision_slice(weights, host, len, resident, resident_len, valid, work,
+                        pixels, img.width, img.height, target, s.raw(), start, start + step as u32)
                 } else {
                     let encode = if self.tiled { vegart_nemo_vision_tiled } else { vegart_nemo_vision_staged };
-                    encode(weights, host, len, work, pixels, img.width, img.height, target, s.raw())
+                    encode(weights, host, len, resident, resident_len, valid, work, pixels, img.width,
+                        img.height, target, s.raw())
                 }
             };
             if code != 0 {
@@ -500,6 +537,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             bytes: sizes[5],
             scratch: None,
             tiled: cfg.pipeline.nemo_tiled_vision,
+            resident: cfg.pipeline.nemo_resident_vision,
         },
         blocks,
     ))

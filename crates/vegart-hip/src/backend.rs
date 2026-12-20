@@ -829,6 +829,9 @@ pub struct BackendStats {
     pub s0_backup_hoist_mismatches: u64,
     pub vision_loaded: bool,
     pub vision_vram_bytes: u64,
+    /// Pinned host copy of the vision weights while the encoder is loaded.
+    #[serde(default)]
+    pub vision_resident_bytes: u64,
 }
 
 /// Abstraction over the dual-MI50 fixed `PP=2` stage execution hardware.

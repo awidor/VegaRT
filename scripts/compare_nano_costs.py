@@ -398,6 +398,14 @@ def workload(url, before, case):
         return concurrent_image(url, before['model_id'], 640, 1.12)[:2]
     if case == 'vision-hd':
         return concurrent_image(url, before['model_id'], 1280, 4.6)[:2]
+    if case in WARM_IMAGES:
+        # A first image loads the encoder. The measured image finds it loaded.
+        width, duration = WARM_IMAGES[case]
+        first, usage = complete(url, jpeg(before['model_id'], width, 81))
+        if first.strip().lower().rstrip('.') != 'red' or usage['cached']:
+            raise AssertionError('incorrect or cached first image')
+        output, details = concurrent_image(url, before['model_id'], width, duration)[:2]
+        return output, dict(details, first_image_ms=usage['ms'])
     if case == 'tools':
         with patch.dict(verify.AGENT_SAMPLING, {'reasoning_effort':'high'}):
             return tools(url, before, detailed=True)
@@ -513,7 +521,12 @@ def check_stable_trial(enabled, case, costs, details):
         raise AssertionError('both pairs must reach time selection')
 
 
+WARM_IMAGES = {'vision-small-warm': (336, .5), 'vision-warm': (640, 1.12), 'vision-hd-warm': (1280, 4.6)}
+
+
 def after_count(case):
+    if case in WARM_IMAGES:
+        return 5
     if case.startswith(('blend-','dense-','count-','stages-')):
         return int(case.split('-')[-1])
     return {'mixed':6,'vision':4,'vision-hd':4,'arrival':2,'decision':2,'tools':2,'schema-dense':2,'warm':2,'transition':6,'vision-decode':4,'warm-decode':2,'stagger-3':3,'replace-2':3}.get(case, 1)

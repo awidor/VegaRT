@@ -468,11 +468,13 @@ impl NemoBackend {
         let mut lane = self.vision.lock().expect("vision lock");
         lane.tower.scratch = None;
         lane.tower.tiled = cfg.pipeline.nemo_tiled_vision;
+        lane.tower.resident = cfg.pipeline.nemo_resident_vision;
         lane.stream = VisionLane::stream(cfg)?;
         lane.timer = Timer::new(cfg.pipeline.nemo_timings);
         state.last_vision = crate::NanoTimings::default();
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
+        state.stats.vision_resident_bytes = 0;
         for stage in &mut state.stages {
             stage.timer = Timer::new(cfg.pipeline.nemo_timings);
             stage.profile = device::profile(&cfg.pipeline);
@@ -1101,8 +1103,11 @@ impl StageBackend for NemoBackend {
         let mut lane = self.vision.lock().expect("vision lock");
         let n = lane.tower.bytes;
         if lane.tower.scratch.is_none() {
-            lane.tower.scratch = Some(device::VisionScratch::new(n, lane.tower.tiled)?);
+            let resident = if lane.tower.resident { lane.tower.weight_bytes() } else { 0 };
+            lane.tower.scratch = Some(device::VisionScratch::new(n, lane.tower.tiled, resident)?);
         }
+        state.stats.vision_resident_bytes =
+            lane.tower.scratch.as_ref().map_or(0, |s| s.resident_bytes() as u64);
         state.stats.vision_loaded = true;
         state.stats.vision_vram_bytes = n as u64;
         Ok(n as u64)
@@ -1112,6 +1117,7 @@ impl StageBackend for NemoBackend {
         self.vision.lock().expect("vision lock").tower.scratch = None;
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
+        state.stats.vision_resident_bytes = 0;
         Ok(())
     }
     fn is_vision_loaded(&self) -> bool {

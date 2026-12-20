@@ -87,15 +87,20 @@ VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *step, uint32_t profil
 VegaStatus vegart_nemo_forward(const VegaNemoStep *step, VegaStreamHandle stream);
 /* Optimized Pixtral uses two 128 MiB pinned host layers and a private copy stream. */
 /* Resume at a layer boundary in the same scratch. Layer 0 includes
- * patch embedding and a slice ending at 30 includes the projector. */
+ * patch embedding and a slice ending at 30 includes the projector.
+ * An optional resident pinned tower copy (null to disable) of resident_bytes
+ * is filled on first use; *resident_valid counts its valid prefix. */
 VegaStatus vegart_nemo_vision_slice(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                    uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                     void *scratch, const float *pixels, uint32_t width, uint32_t height,
                                     float *output, VegaStreamHandle stream, uint32_t begin, uint32_t end);
 VegaStatus vegart_nemo_vision_tiled(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
+                                    uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                     void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
                                     float *host_output, VegaStreamHandle stream);
 /* staging is a caller-owned pinned host layer (128 MiB), distinct from device scratch. */
 VegaStatus vegart_nemo_vision_staged(const uint8_t *host_weights, uint8_t *staging, size_t staging_bytes,
+                                    uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                     void *scratch, const float *host_pixels, uint32_t width, uint32_t height,
                                     float *host_output, VegaStreamHandle stream);
 

@@ -156,6 +156,7 @@ __global__ void merge(float *dst, const float *src, int cols) {
 } // namespace nemo
 
 static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                                uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                                 void *scratch, const float *pixels, uint32_t width,
                                                 uint32_t height, float *output, VegaStreamHandle stream,
                                                 uint32_t begin = 0, uint32_t end = 30) {
@@ -163,8 +164,10 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
     if (begin >= end || end > 30) return VEGA_ERR_INVALID_ARG;
     const size_t buffers = tiled ? 2 : 1;
     if (!weights || !staging || staging_bytes < buffers * LAYER_BYTES || !pixels || !scratch || !output ||
-        !width || !height || width % 28 || height % 28 || width > 1540 || height > 1540)
+        !width || !height || width % 28 || height % 28 || width > 1540 || height > 1540 ||
+        (resident && (!resident_valid || *resident_valid > resident_bytes)))
         return VEGA_ERR_INVALID_ARG;
+    const uint8_t *origin = weights;
     auto s = reinterpret_cast<Stream>(stream);
     int n = (width / 14) * (height / 14);
     auto *base = static_cast<uint8_t *>(scratch);
@@ -174,16 +177,25 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
     if (tiled && !transfer.init()) return VEGA_ERR_HIP_RUNTIME;
     int step = 0;
     auto buffer = [&]() { return base + ((tiled ? step : 0) & 1) * LAYER_BYTES; };
+    // A resident pinned copy of the tower is written once per byte, on the
+    // first pass through each layer, and never reused as staging. Later
+    // passes copy it to the device without a CPU copy or host wait.
     auto upload = [&](size_t len) {
         if (len > LAYER_BYTES) return false;
         int idx = tiled ? (step & 1) : 0;
-        uint8_t *host = staging + idx * LAYER_BYTES;
+        size_t at = size_t(weights - origin);
+        if (resident && (at > resident_bytes || len > resident_bytes - at)) return false;
+        bool cached = resident && at + len <= *resident_valid;
+        uint8_t *host = resident ? resident + at : staging + idx * LAYER_BYTES;
         if (tiled) {
             if (step && hipEventRecord(transfer.consumed[idx ^ 1], s) != hipSuccess) return false;
-            if (step >= 2 && (hipEventSynchronize(transfer.ready[idx]) != hipSuccess ||
+            if (step >= 2 && ((!resident && hipEventSynchronize(transfer.ready[idx]) != hipSuccess) ||
                 hipStreamWaitEvent(transfer.copy, transfer.consumed[idx], 0) != hipSuccess)) return false;
         }
-        std::memcpy(host, weights, len);
+        if (!cached) {
+            std::memcpy(host, weights, len);
+            if (resident && at == *resident_valid) *resident_valid = at + len;
+        }
         if (hipMemcpyAsync(buffer(), host, len, hipMemcpyHostToDevice, tiled ? transfer.copy : s) != hipSuccess)
             return false;
         if (tiled) {
@@ -269,21 +281,26 @@ static VegaStatus vision_forward(bool tiled, const uint8_t *weights, uint8_t *st
 }
 
 extern "C" VegaStatus vegart_nemo_vision_staged(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                               uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                                void *scratch, const float *pixels, uint32_t width,
                                                uint32_t height, float *output, VegaStreamHandle stream) {
-    return vision_forward(false, weights, staging, staging_bytes, scratch, pixels, width, height, output, stream);
+    return vision_forward(false, weights, staging, staging_bytes, resident, resident_bytes, resident_valid,
+                          scratch, pixels, width, height, output, stream);
 }
 
 extern "C" VegaStatus vegart_nemo_vision_tiled(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                               uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                                void *scratch, const float *pixels, uint32_t width,
                                                uint32_t height, float *output, VegaStreamHandle stream) {
-    return vision_forward(true, weights, staging, staging_bytes, scratch, pixels, width, height, output, stream);
+    return vision_forward(true, weights, staging, staging_bytes, resident, resident_bytes, resident_valid,
+                          scratch, pixels, width, height, output, stream);
 }
 
 extern "C" VegaStatus vegart_nemo_vision_slice(const uint8_t *weights, uint8_t *staging, size_t staging_bytes,
+                                               uint8_t *resident, size_t resident_bytes, size_t *resident_valid,
                                                void *scratch, const float *pixels, uint32_t width,
                                                uint32_t height, float *output, VegaStreamHandle stream,
                                                uint32_t begin, uint32_t end) {
-    return vision_forward(true, weights, staging, staging_bytes, scratch, pixels, width, height,
-                          output, stream, begin, end);
+    return vision_forward(true, weights, staging, staging_bytes, resident, resident_bytes, resident_valid,
+                          scratch, pixels, width, height, output, stream, begin, end);
 }
