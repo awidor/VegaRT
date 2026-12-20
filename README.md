@@ -351,7 +351,7 @@ unchanged.
 | `scheduler` | `nemo_first_decode_immediate` | Optional single decode turn for a fresh one-to-three-decoder text group just after standalone prefill. Waiting requests, image work, grammar and cancellation keep the normal scheduling path. Off by default. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
-| `pipeline` | `nemo_prefill_quads` | At 64 or more rows, share MXFP4 expert weights across up to four assignments. The down projection processes eight rows per block with 16 lanes per row. Each result scatters to the original rank. |
+| `pipeline` | `nemo_prefill_quads` | Share MXFP4 weights across four assignments at 64–127 rows and eight at 128 rows. The down projection uses 16 lanes per output. Each result scatters to the original rank. |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
 | `pipeline` | `nemo_decode_graphs` | Capture single-sequence target passes after three warmups per shape. The [bounded graph cache](ARCHITECTURE.md#native-nano-backend) covers dense and sparse attention up to 1,048,576 positions. Images, drafts, multiple sequences and partial logits use direct launches. |
 
@@ -546,6 +546,44 @@ Attention arms 1–5 use (keys, queries per subwave) of (1,2), (2,3),
 128 × 64, 64 × 128 and 128 × 128. Check for `VISION PASS`.
 [Full-model runs](scripts/compare_nano_vision.py) compare response
 digests including top-five logprobs and validate warm image reuse.
+
+### Routed MXFP4 trials
+
+Use the same direct Nano setup as for [dense Q8](#dense-q8-trials).
+The [sweep](kernels/tests/bench_nemo_mx.cu) creates synthetic weights.
+Run one process at a time with both devices visible.
+
+```bash
+cmake --build kernels/build --target audit_zero_spill bench_nemo_mx
+python3 kernels/scripts/audit_zero_spill.py kernels/build/CMakeFiles/bench_nemo_mx.dir/tests/bench_nemo_mx.cu.o
+kernels/build/bench_nemo_mx 0
+kernels/build/bench_nemo_mx 1
+```
+
+Check exit status and read `PREFILL op rows size arm round microseconds`.
+For `mx-pack`, size is the number of input values per token. Arms 0
+and 1 are scalar and vector packing. For `mx-up` and `mx-down`, size
+is the expert pool. The first and last arms include packing. Arm 1
+isolates the original multiplication. See the [trial table](OPTIMIZATIONS.md#routed-mxfp4-projections)
+for the remaining arms. The microbenchmark reuses precomputed routes.
+
+For stage attribution, build separately with `-DVEGART_NEMO_MX_TRACE=ON`
+instead of Q8 tracing. Run the fixed suite below with only the traced
+reference, one round and graphs disabled. Pipe the server's standard
+error into `python3 scripts/nano_mx_trace.py`. The two diagnostic modes
+are mutually exclusive. Disable both for all wall-clock measurements.
+
+For the [paired model trials](scripts/compare_nano_mx.py), compile
+`prefill_trials` at each revision with the corresponding audited
+library and tracing disabled. Use private caches. The optional
+intermediate build keeps four ranks on full chunks while enabling
+the packing, pair and quad tile changes.
+
+```bash
+python3 scripts/compare_nano_mx.py --config "$NANO_CONFIG" \
+  --reference "$DIRECT_REF" --candidate "$MX_TRIAL" --rounds 4 \
+  --probe kernels/build/bench_nemo_hardware
+```
 
 ### Dense Q8 trials
 

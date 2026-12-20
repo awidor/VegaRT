@@ -29,6 +29,15 @@ and vocabulary head retain separate paths. The optional
 [Q8 diagnostic build](README.md#dense-q8-trials) synchronizes at stage
 boundaries and requires direct launches.
 
+[Routed MXFP4 projections](OPTIMIZATIONS.md#routed-mxfp4-projections)
+process ten ranks per token. Below 16 rows they use separate jobs.
+Larger batches use pairs, with optional groups of four at 64–127 rows
+and eight at 128 when `nemo_prefill_quads` is enabled. Both projections
+use the same groups. At three or more rows each lane packs four
+activations for the down projection, exchanging bytes with its neighbor
+to match low and high nibbles. A separate [trace](README.md#routed-mxfp4-trials)
+attributes time to packing and multiplication in each direction.
+
 The pack stays mapped read-only. Each stage alternates between two 1 MiB
 pinned host buffers. While the GPU reads one buffer, the CPU fills the
 other. A stream event protects both the source and destination until the

@@ -80,7 +80,9 @@ inline void moe(Stream s, Scratch a, const Moe &w, const float *x, const float *
     if (n >= 16) {
         pairs = reinterpret_cast<Pair *>(a.take(40));
         size = reinterpret_cast<int *>(a.p);
-        if (quad)
+        if (quad && n == BATCH)
+            group_routes<8><<<1, 256, 0, s>>>(reinterpret_cast<Routes<8> *>(pairs), size, ids, n * 10);
+        else if (quad)
             group_routes<4><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
         else
             group_routes<2><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);

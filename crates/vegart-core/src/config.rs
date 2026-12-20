@@ -74,7 +74,7 @@ pub struct PipelineConfig {
     pub enable_w16_dense_cache: bool,
     /// Enable monolithic per-stage HIP graph capture (`T=1..=max_verify_window`).
     pub enable_hip_graphs: bool,
-    /// Reuse expert weights for up to four prompt rows per workgroup.
+    /// Reuse expert weights for four ranks at 64–127 rows and eight at 128 rows.
     pub nemo_prefill_quads: bool,
     /// Double-buffered Pixtral layers and 64x64 dense tiles.
     pub nemo_tiled_vision: bool,

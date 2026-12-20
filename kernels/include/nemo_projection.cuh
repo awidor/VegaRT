@@ -1,6 +1,6 @@
 #pragma once
 #include "nemo.cuh"
-#ifdef VEGART_NEMO_Q8_TRACE
+#if defined(VEGART_NEMO_Q8_TRACE) || defined(VEGART_NEMO_MX_TRACE)
 #include "../tests/nemo_q8_trace.cuh"
 #endif
 
@@ -403,6 +403,30 @@ inline void propose(Stream s, Step p) {
     advance_draft<<<p.rows, 64, 0, s>>>(p.meta, groups, p.draft_tokens);
 }
 
+// Eight lanes quantize one block. Exchange adjacent sets of four, so
+// even and odd bytes match the low and high weight nibbles respectively.
+__global__ void mx_pack4(Act a, const float4 *input) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float4 v = input[i];
+    float d = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x101F>(d));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x081F>(d));
+    d = fmaxf(d, vegart::vega_ds_swizzle_f32<0x041F>(d)) * (1.f / 127.f);
+    if (!(i & 7))
+        a.scale[i / 8] = d;
+    auto byte = [&](float x) { return d == 0 ? 0u : unsigned(int(rintf(x / d))) & 255u; };
+    unsigned self = byte(v.x) | (byte(v.y) << 8) | (byte(v.z) << 16) | (byte(v.w) << 24);
+    unsigned other = vegart::vega_ds_swizzle_u32<0x041F>(self);
+    reinterpret_cast<unsigned *>(a.q)[i] =
+        __builtin_amdgcn_perm(other, self, (i & 1) ? 0x03010705u : 0x06040200u);
+}
+
+inline Act mx_pack(Stream s, float *work, const float *x, int count) {
+    Act a{reinterpret_cast<Group32 *>(work), work + count / 4};
+    mx_pack4<<<count / 256, 64, 0, s>>>(a, reinterpret_cast<const float4 *>(x));
+    return a;
+}
+
 alignas(4) __device__ __constant__ int8_t mx_levels[16] = {0, 1,  2,  3,  4,  6,  8,  12,
                                                            0, -1, -2, -3, -4, -6, -8, -12};
 __device__ __forceinline__ Group32 unpack(int4 q) {
@@ -410,14 +434,16 @@ __device__ __forceinline__ Group32 unpack(int4 q) {
     int2 c = iq4_table_lookup_gfx906(q.z, mx_levels), d = iq4_table_lookup_gfx906(q.w, mx_levels);
     return {make_int4(a.x, a.y, b.x, b.y), make_int4(c.x, c.y, d.x, d.y)};
 }
-struct Pair {
-    int rank[4];
+template<int width> struct Routes {
+    int rank[width];
 };
-// One CTA groups the (token, rank) list into pairs or groups of four. Order within an expert
+using Pair = Routes<4>;
+template<int width> using TileRoutes = Routes<(width > 4 ? width : 4)>;
+// One CTA groups the (token, rank) list by expert. Order within an expert
 // is immaterial: both projections scatter back to the original rank, and the
 // weighted sum still walks the ten ranks in order. At most `count` pairs.
 template <int width = 2>
-__global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) {
+__global__ void group_routes(TileRoutes<width> *pairs, int *size, const int *ids, int count) {
     __shared__ int cursor, base[512];
     int l = threadIdx.x;
     if (!l)
@@ -460,9 +486,9 @@ __global__ void group_routes(Pair *pairs, int *size, const int *ids, int count) 
 // additions locally, without contracting either addition with a multiply.
 // W2 has 128 blocks and needs two successive FMAs per wave lane.
 template <bool up, bool paired, int threads, int width = 2, int lanes = up ? 8 : 64,
-          int rows = up ? 2 : 1>
+          int rows = up ? 2 : 1, bool pad = false>
 __global__ void __launch_bounds__(threads, 1)
-    expert_tile(float *__restrict__ out, Matrix w, Act a, const int *__restrict__ ids, const Pair *pairs,
+    expert_tile(float *__restrict__ out, Matrix w, Act a, const int *__restrict__ ids, const TileRoutes<width> *pairs,
                 const int *size, bool activate) {
     static_assert(up ? lanes == 8 : (lanes == 16 || lanes == 32 || lanes == 64));
     constexpr int blocks = up ? 24 : 128, parts = up ? 3 : 64 / lanes;
@@ -471,7 +497,7 @@ __global__ void __launch_bounds__(threads, 1)
     int job = blockIdx.y;
     if (paired && job >= *size)
         return;
-    Pair pair{{job, -1, -1, -1}};
+    TileRoutes<width> pair{{job, -1, -1, -1}};
     if constexpr (paired) {
 #pragma unroll
         for (int i = 0; i < width; ++i)
@@ -493,8 +519,14 @@ __global__ void __launch_bounds__(threads, 1)
 #pragma unroll
             for (int i = 0; i < tokens; ++i) {
                 int rank = pair.rank[i];
-                if (rank < 0)
+                if constexpr (pad) {
+                    // Benchmark only. Duplicate rank zero in unused compute
+                    // lanes but suppress their stores below.
+                    if (rank < 0)
+                        rank = pair.rank[0];
+                } else if (rank < 0) {
                     continue;
+                }
                 int index = (up ? rank / 10 : rank) * blocks + b;
                 float z = float(dot32(weight, a.q[index])), scale = d * a.scale[index];
                 if constexpr (up)
@@ -519,27 +551,55 @@ __global__ void __launch_bounds__(threads, 1)
         }
     }
 }
+// Even if every expert has an incomplete final group, a full batch
+// fits in the same route scratch as pairs (608 groups of eight).
+constexpr int MX_WIDE_JOBS = (BATCH * 10 + 7 * 512) / 8;
+static_assert(MX_WIDE_JOBS * sizeof(Routes<8>) <= BATCH * 10 * sizeof(Pair));
+
+template<bool tuned = true>
 inline void experts(Stream s, int count, float *out, Matrix w, const float *x, float *work, const int *ids,
                     const Pair *pairs, const int *size, bool activate, bool quad = false) {
     bool up = w.cols == 768;
-    Act a = pack(s, work, x, (up ? count / 10 : count) * w.cols, true);
-    if (pairs && quad) {
+#ifdef VEGART_NEMO_MX_TRACE
+    int width = tuned && count == BATCH * 10 ? 8 : 4;
+    trace::ProjectionTrace sample(s, w.cols, w.rows, pairs ? (quad ? width : 2) : 1);
+#endif
+    int elements = (up ? count / 10 : count) * w.cols;
+    Act a = tuned && !up && count >= 30 ? mx_pack(s, work, x, elements)
+                                        : pack(s, work, x, elements, true);
+#ifdef VEGART_NEMO_MX_TRACE
+    sample.packed();
+#endif
+    if (tuned && pairs && quad && count == BATCH * 10) {
+        auto *wide = reinterpret_cast<const Routes<8> *>(pairs);
+        if (up)
+            expert_tile<true, true, 128, 8, 8, 4>
+                <<<dim3(w.rows / 64, MX_WIDE_JOBS), 128, 0, s>>>(out, w, a, ids, wide, size, activate);
+        else
+            expert_tile<false, true, 128, 8, 16>
+                <<<dim3(w.rows / 8, MX_WIDE_JOBS), 128, 0, s>>>(out, w, a, ids, wide, size, activate);
+    } else if (pairs && quad) {
         // At most 512 incomplete groups. Four ranks share each MXFP4
         // weight load and unpack, preserving each rank's reduction order.
         int jobs = std::min(count, (count + 3 * 512) / 4);
         if (up)
             expert_tile<true, true, 128, 4>
                 <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
-        else
-            // Four original lane accumulators per thread, still eight rows per CTA.
-            expert_tile<false, true, 128, 4, 16>
-                <<<dim3(w.rows / 8, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
+        else {
+            // Retain four original accumulators per thread. A larger
+            // workgroup covers sixteen outputs with the same rank list.
+            constexpr int threads = tuned ? 256 : 128;
+            expert_tile<false, true, threads, 4, 16>
+                <<<dim3(w.rows / (threads / 16), jobs), threads, 0, s>>>(out, w, a, ids, pairs, size, activate);
+        }
     } else if (pairs) {
         int jobs = std::min(count, (count + 512) / 2);
-        if (up)
-            expert_tile<true, true, 128>
-                <<<dim3(w.rows / 32, jobs), 128, 0, s>>>(out, w, a, ids, pairs, size, activate);
-        else
+        if (up) {
+            // Pairs cover the same 32 outputs with one row per subwave.
+            constexpr int threads = tuned ? 256 : 128;
+            expert_tile<true, true, threads, 2, 8, tuned ? 1 : 2>
+                <<<dim3(w.rows / 32, jobs), threads, 0, s>>>(out, w, a, ids, pairs, size, activate);
+        } else
             expert_tile<false, true, 256, 2, 32>
                 <<<dim3(w.rows / 8, jobs), 256, 0, s>>>(out, w, a, ids, pairs, size, activate);
     } else if (up) {

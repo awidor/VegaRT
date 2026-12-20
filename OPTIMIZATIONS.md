@@ -2849,6 +2849,206 @@ and full-context validation. The measured margin with vision remains
 about 749 MiB on the first card. Retain the stage layout and the existing
 parallel image worker.
 
+## Routed MXFP4 projections
+
+The [synthetic trial](README.md#routed-mxfp4-trials) measures the routed
+branches alone on two gfx906 GPUs at 180 W each. Every token selects ten
+distinct experts from pools of 16, 64 or 512. The 512-expert case also
+covers 1–4, 5, 8 and 15 rows. The larger cases span 16–128 rows including
+17, 37, 63, 65 and 127. Weights include both signs, exponent zero and
+variable nonzero E8M0 scales. Check every finite output bit against arm 0
+before timing. Check paired activation bytes and scales separately,
+including zero blocks and exact rounding ties. Four alternating rounds
+use four repetitions at 32 or more rows and twelve below. Packing uses
+six rounds of forty. The repeated buffers favor cache reuse.
+
+| Arm | Up projection (threads / lanes / rows per subwave) | Down projection (same units) |
+| --- | --- | --- |
+| 0 | Original including pack | Original including pack |
+| 1 | 128 / 8 / 1 for singles, 128 / 8 / 2 otherwise | 128 / 64 / 1 singles, 256 / 32 / 1 pairs, 128 / 16 / 1 quads |
+| 2 | 64 / 8 / 2 | 128 / 32 / 1 |
+| 3 | 128 / 8 / 2 for singles, 128 / 8 / 1 otherwise | 256 / 16 / 1 |
+| 4 | 256 / 8 / 1 | 256 / 64 / 2 |
+| 5 | 128 / 8 / 4 | 64 / 16 / 1 |
+| 6, grouped | Duplicate first rank in unused lanes, 128 / 8 / 2 | Same padding, 128 / 64 / 1 |
+| 7–9, grouped | Eight ranks, 128 / 8 / 1, 2 or 4 | Eight ranks, 128 / 32, 16 or 64 / 1 |
+| Last (6 or 10) | Selected including pack | Selected including pack |
+
+A 16-lane padded quad down tile needed 296 B scratch and 256 VGPRs.
+It was excluded before timing. The 64-lane replacement passed the audit
+but duplicating work on partial tiles was costly. Eight-way reuse saved
+time with concentrated routing but regressed with a wider pool. At 32
+rows and 64 experts the eight-rank, four-row up tile cut elapsed time
+by about 20%. At the same length and 512 experts it cost about 11%.
+Retain existing pair and quad routing. Padding and eight-way grouping
+below 128 rows are benchmark-only options.
+
+Each routed assignment computes 768 × 4096 products in each direction.
+At 128 rows that gives 8.05 billion nominal operations per projection
+counting two per multiply-add. The up projection folds three blocks per
+eight-lane partition. The quad down projection uses 16 lanes and four
+accumulators per thread. The 32-lane alternative reduced VGPRs from
+55 to 46, but ran slower on most quad cases. For 128 rows and the
+512-expert pool the original up tile took about 2.09 ms on device 0,
+roughly 3.86 TOP/s. Logical weight bytes per launched group are
+1,671,168 including scales. Actual DRAM traffic depends on sharing
+and cache hits. No physical HBM counters were collected.
+
+The diagnostic pass uses 15 and 13 routed layers on the two target
+stages and one per draft step on device 1. With 2,341 prompt tokens,
+18 full 128-row chunks spent 951.8 of 2,533.9 ms and 873.9 of 2,297.8 ms
+in both routed projections including pack (37.6% and 38.0%).
+Three-row verification shares were 27.3% and 22.5%, one-row target
+shares 19.5% and 16.5%, and proposal shares 4.9–5.2%. Excludes
+routing, grouping, weighted combination, shared experts, dense Q8,
+BF16 and vocabulary projection. Stage intervals can overlap. Diagnostic
+synchronization and event overhead affect short operations especially.
+
+For a 128-row sweep, each projection ran four alternating rounds
+on each GPU. The scalar and vector down pack took 76.7 / 51.5 µs
+and 75.8 / 50.9 µs respectively in the initial sweep. At one row
+the vector path cost slightly more. Keep scalar packing below three
+rows and for all up inputs. The up projection for pairs now uses
+256 threads for one output per eight lanes. At 32 rows, 512-expert
+pool, the first two sweeps measured a 9–10% reduction on each card.
+Quad down uses 256 threads with 16 lanes per output. The original
+128-thread choice was 0.1–2.7% slower across the 64–128 row sweep
+with three pool sizes on both devices.
+
+**Full 128-row groups.** At this exact size both projections can
+benefit from eight ranks even with the wider pool. The first direction
+uses four outputs per eight lanes, the second one per 16 lanes.
+With 1,280 ranks the maximum number of groups is
+floor((1,280 + 7 × 512) / 8) = 608. These require 4,864 integers,
+within the existing space for 5,120. No change to model weights,
+rank selection, scale rounding, reduction order or final scatter.
+
+Median per projection including packing (µs), original / selected.
+The deterministic 512-expert pool touches 353 experts at 128 rows
+and uses 506 quads or 353 groups of eight. Thus the original up tile
+had a logical weight rate of about 405 GB/s in the initial sweep.
+The additional -1 case first touches all 512 and then assigns eight
+more ranks to each of 96 experts. It verifies the 608-group bound.
+
+| Pool | Up GPU 0 | Up GPU 1 | Down GPU 0 | Down GPU 1 |
+| --- | ---: | ---: | ---: | ---: |
+| 512 | 2,106 / 2,063 | 2,074 / 2,031 | 2,313 / 2,125 | 2,285 / 2,086 |
+| 64 | 1,775 / 1,675 | 1,756 / 1,661 | 1,814 / 1,727 | 1,793 / 1,710 |
+| 16 | 1,730 / 1,604 | 1,722 / 1,582 | 1,775 / 1,657 | 1,758 / 1,631 |
+| -1 | 2,514 / 2,643 | 2,498 / 2,610 | 2,541 / 2,497 | 2,508 / 2,461 |
+
+The last distribution costs 1.3–1.7% across the two projections.
+Revisit distribution-sensitive dispatch if this pattern is frequent.
+In the first development run a stale scale pointer in the harness
+was detected on the transition from 128 to 127 rows. Repack for
+each shape and use only the complete reruns.
+
+### Full-model selection
+
+Baseline `1923f8f`. The intermediate build changed paired packing and
+pair/quad tiles only. The final candidate also used groups of eight
+at exactly 128 rows. To reproduce the intermediate choice in a separate
+build, keep the 4-rank route and dispatch branches for the full batch in
+both `nemo_mixer.cuh` and `nemo_projection.cuh`. Use the same native pack,
+two 32 GiB MI50s at 180 W each, demand clocks on auto, eight slots,
+1,048,576 positions, 64 GiB private L3, 2,048/128 prefill budgets,
+two decode steps, direct launches, timings, quad mode, buffered link
+from 64 rows, adaptive MTP, batch mode 3 and target-only from four
+decoders. Fresh cache per task. The [driver](scripts/compare_nano_mx.py)
+uses greedy sampling, two drafts for the fixed comparison, four rounds
+alternating baseline, final, intermediate and reverse. Each arm ran a
+repeated word and a seeded list of varied words, both 2,341 input and
+72 output tokens. All matched by response digest. CPU is process time,
+board energy sums power samples at 100 ms intervals. No host energy.
+
+| Mean per request | Baseline | Intermediate | Final |
+| --- | ---: | ---: | ---: |
+| Repeated TTFT ms | 3,086 | 3,071 | 3,018 |
+| Total ms | 3,695 | 3,678 | 3,624 |
+| Prefill / decode tokens/s | 759 / 116.6 | 762 / 116.9 | 776 / 117.0 |
+| CPU ms / board J | 1,745 / 1,060 | 1,743 / 1,053 | 1,720 / 1,014 |
+| Varied TTFT ms | 3,131 | 3,113 | 3,069 |
+| Total ms | 3,741 | 3,719 | 3,678 |
+| Prefill / decode tokens/s | 748 / 116.4 | 752 / 117.1 | 763 / 116.6 |
+| CPU ms / board J | 1,843 / 1,044 | 1,830 / 1,012 | 1,825 / 1,053 |
+
+Final vs baseline TTFT ranges were 3,016–3,020 vs 3,082–3,090 ms and
+3,067–3,071 vs 3,130–3,134 ms. Board energy fell 4.4% on the repeated
+case (1,033–1,076 to 1,011–1,018 J) and rose 0.9% on varied words
+(1,037–1,047 to 1,046–1,062 J). These results depend on the prompt
+and sampling interval. Decode stayed near 8.6 ms/token with 100%
+draft acceptance. End RSS was 52.2–52.3 GiB. Published L3 data was
+46,909,762 bytes for each request.
+
+A second series used the [fixed, mixed and tools suites](scripts/compare_nano_q8.py)
+in A/B then B/A order. Use the same board sampler with a 0.1 s interval
+and the server process counters from [the resource driver](scripts/compare_nano_resources.py).
+For the two-turn synthetic tool workload only, use high reasoning,
+temperature 1, top-p 0.95, top-k 20 and a limit of 1,024 tokens each.
+Compare the original and selected profiles with the same scheduler
+and private caches. The intermediate comparison ran three fixed pairs
+and two pairs each for mixed and tools. Its fixed mean TTFT went from
+3,086 to 3,067 ms and energy stayed at 1,054 J. Its long tool TTFT
+went from 23,713 to 23,602 ms with 8,928 to 8,778 J per dialogue.
+
+| Case | TTFT ms | Total ms | Decode tokens/s | ms/token | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| prefill | 3085.2 / 3013.7 | 3696.5 / 3621.0 | 116.2 / 116.9 | 8.61 / 8.55 | 1061.1 / 1037.9 |
+| depth-0 | 98.5 / 97.3 | 1100.3 / 1098.7 | 70.9 / 70.9 | 14.11 / 14.10 | 155.6 / 160.3 |
+| depth-1 | 99.1 / 98.2 | 789.8 / 804.3 | 102.8 / 100.6 | 9.73 / 9.95 | 124.0 / 123.5 |
+| depth-2 | 98.4 / 96.9 | 697.8 / 693.5 | 118.4 / 119.0 | 8.44 / 8.40 | 107.3 / 108.0 |
+| depth-3 | 98.7 / 98.4 | 641.4 / 647.5 | 130.8 / 129.3 | 7.64 / 7.73 | 93.9 / 99.9 |
+
+| Case | Short TTFT ms | Overlap ms | Max stream gap ms | CPU ms | Board J |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mixed-2 | 271.5 / 262.1 | – | – | 1500 / 1465 | 933 / 965 |
+| mixed-3 | 299.7 / 292.6 | 5130.9 / 5103.5 | 240.6 / 239.5 | 3660 / 3655 | 1361 / 1356 |
+| mixed-4 | 339.1 / 332.2 | 5552.5 / 5523.1 | 255.6 / 256.5 | 4145 / 4120 | 1504 / 1459 |
+| mixed-5 | 374.2 / 372.4 | 6078.8 / 6005.2 | 274.5 / 273.5 | 4755 / 4750 | 1598 / 1620 |
+| mixed-6 | 281.5 / 278.5 | 5937.5 / 5884.9 | 250.6 / 248.7 | 4875 / 4820 | 1578 / 1554 |
+| mixed-7 | 304.6 / 295.9 | 6486.7 / 6438.5 | 258.9 / 256.1 | 5505 / 5555 | 1725 / 1695 |
+| mixed-8 | 309.1 / 304.9 | 6636.8 / 6579.8 | 261.0 / 258.0 | 5725 / 5710 | 1737 / 1753 |
+
+Two-slot runs have no leading text stream. At larger widths the
+overlap interval starts when submitting the long request and ends
+after the last leading stream and long reply. The gap column averages
+each run's longest stream gap during overlap. The short question
+arrives after 80 ms. Each mean improved by 2–9 ms. Energy varied in
+both directions. Peak sampled VRAM across these arms was 30.02 and
+30.21 GiB including mapped buffers, sampled every 500 ms. Short peaks
+may be missed. The fixed probes accepted 35/36, 46/48 and 52/55
+drafts respectively for depths 1, 2 and 3 in each arm.
+
+The long tool test matched both outputs, tool arguments and usage in
+all four trials. First TTFT went from 23,721 to 23,200 ms. The second
+turn reused 17,656 tokens and took 2,104 vs 2,071 ms to first output,
+84.4 vs 85.3 decode tokens/s and 11.84 vs 11.72 ms/token. Whole-dialogue
+draft acceptance averaged 69.0% vs 68.7%. CPU time fell from 13,190
+to 12,875 ms. Board energy went from 8,917 J (8,838–8,996) to 8,757 J
+(8,720–8,793).
+
+**Decision.** Two further fixed pairs confirmed a small short-output
+trade-off. Across four pairs, mean 72-token wall time at depth 1 rose
+from 790.7 to 800.0 ms (one 818.1 ms sample). At depth 3 it rose from
+642.7 to 647.1 ms. The latter energy estimates rose from 87.2 to 103.6 J
+(76.5–94.5 vs 87.2–112.6 J, only eight samples per job). Depths 0 and
+2 stayed within 1 ms. Recheck with sustained decode and denser reliable
+energy samples before attributing the difference to a specific kernel.
+The 2,341-token case improved from 3,695 to 3,622 ms in these four pairs.
+
+Keep the selected dispatch for the consistent prefill gain, faster
+mixed arrivals and lower long-dialogue CPU work and energy. No general
+decode or energy gain is established. The default `nemo_prefill_quads`
+remains false. Setting it false uses pairs for larger batches. For
+an exact fallback including packing, rebuild the reference.
+The full library and benchmark audits found zero scratch bytes across
+880 and 95 kernels respectively. Both builds passed 274 Rust and
+profile tests, both Clippy configurations, 13 GPU tests, five parity
+paths with zero logprob difference, sampling, cache, image and
+structured-output checks. Every matched trial retained its answer
+digest. The full selected series covered 96 profiles including the
+intermediate controls and additional fixed pairs.
+
 ## Dense Q8 after cache recency
 
 The reference is `5a6831a`. The previous 574–581 ms saving compares
