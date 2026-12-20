@@ -4292,10 +4292,15 @@ fixtures. Field image recognition accuracy was not evaluated.
 Interruptible encodes run in slices of three layers. Each slice creates its
 copy stream and events and starts without a staged layer. Keeping both across
 slices and staging the first layer of the next slice cut HD encoding from
-5,039 to 4,770 ms at `4d2e298`, compared with `a1497c0`. The three concurrent
-text questions then waited 412–449, 780–1,153 and 740–782 ms instead of
-112–122, 380–407 and 614–620 ms, since the gap between slices no longer left
-room for text. Slices stay unstaged.
+5,039 to 4,770 ms at `4d2e298`, compared with `a1497c0`. The second of three
+concurrent text questions then waited 780–1,153 ms. Across 16 later runs at
+`6433a9a` without staging it waited 380–530 ms. The gap between slices no
+longer left room for text. Slices stay unstaged.
+
+The first question is no useful measure here. Depending on whether it arrives
+before or after a slice starts, it waits about 120 or 420 ms. Both values
+occurred with every combination of `nemo_local_tiles`, `nemo_decode_tiles`
+and `l3_io_threads`, including all off.
 
 ## Vision and text concurrency
 
