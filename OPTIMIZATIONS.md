@@ -1497,8 +1497,30 @@ identical for every worker count, and either setting reads the other's files.
 Tests damage or truncate the manifest header, state, taps, references and
 blocks and expect a miss with quarantine each time.
 
-**Status: one worker by default.** Complete requests, CPU time and the effect on
-running streams are not measured yet:
+**Complete requests.** `scripts/compare_nano_cache_costs.py` at `808157b`,
+160 W per board, one L3 restore of a cached prefix followed by eight new
+tokens. Medians of four runs, two for cold files and the load case. Digests
+matched in every run.
+
+| Case | Workers | First token (ms) | Restore (ms) | Reader work (ms) | GPU energy (J) | CPU (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 448 tokens, page cache | 1 | 62.9 | 25.7 | 19.8 | 25.7 | 110 |
+| | 4 | 50.7 | 14.2 | 8.5 | 16.0 | 115 |
+| 2,048 tokens, page cache | 1 | 76.2 | 38.1 | 31.6 | 25.9 | 115 |
+| | 4 | 55.9 | 18.1 | 10.2 | 24.8 | 120 |
+| 2,048 tokens, files evicted | 1 | 135.1 | 96.3 | 89.8 | 28.7 | 130 |
+| | 4 | 77.0 | 37.8 | 29.2 | 25.1 | 135 |
+| 448 tokens beside five text streams | 1 | 685 | 1,665 | 140 | 867 | 2,105 |
+| | 4 | 676 | 1,666 | 59 | 870 | 2,120 |
+
+Publishing the checkpoint took the same time, CPU time, energy and write
+volume with either setting. Under load the restore waits for the running
+streams. The reader queue fell from 335 to 130 ms there without changing
+the first token. Warm turns, tool dialogues and three blended streams were
+unchanged at 0.2–1.8 %, since they reuse parked slots rather than L3.
+
+**Status: one worker by default, four recommended.** The restored bytes are
+checked by the same digests. Repeat the measurement with:
 
 ```bash
 cargo run --release -p vegart-cache --example l3_io_costs -- NEW_DIR 8 1 4
@@ -1508,6 +1530,29 @@ python3 scripts/compare_nano_cache_costs.py --config "$NANO_CONFIG" \
   --lengths 448 2048 --gains 2048 --tiers l3 --thresholds 64 \
   --io-threads 1 4 --rounds 4
 ```
+
+### Pinned checkpoint copies
+
+Checkpoints copy the 16 MiB recurrent state of each stage and their KV blocks
+to the host with a synchronous copy into a fresh vector. The ignored test
+`transfer_costs` in `crates/vegart-hip/src/nemo/device.rs` timed the
+alternatives at 160 W, medians of 25 copies per stage:
+
+| Copy | Stage 0 (µs) | Stage 1 (µs) |
+| --- | ---: | ---: |
+| State into a fresh vector | 2,763 | 2,478 |
+| State into a reused vector | 2,098 | 1,752 |
+| State into pinned memory | 1,191 | 1,046 |
+| Pinned, then copied into a vector | 2,817 | 2,252 |
+| 16 KV blocks, one copy each | 695 | 723 |
+| 16 KV blocks, one pinned copy | 405 | 505 |
+| 32 KV blocks, one copy each | 1,268 | 1,425 |
+| 32 KV blocks, one pinned copy | 1,292 | 1,453 |
+
+Pinned memory only pays when the cache keeps it, since the extra copy into an
+owned vector costs as much as it saves. A 17.7k-token prefill takes about
+21 state checkpoints, so even the full saving of 1.6 ms per checkpoint stays
+below 0.5 % of the prefill. Checkpoint copies keep their current form.
 
 ### Asynchronous L3 restore costs and extra message boundaries
 
