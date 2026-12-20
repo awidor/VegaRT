@@ -32,11 +32,20 @@ boundaries and requires direct launches.
 [Routed MXFP4 projections](OPTIMIZATIONS.md#routed-mxfp4-projections)
 process ten ranks per token. Below 16 rows they use separate jobs.
 Larger batches use pairs, with optional groups of four at 64–127 rows
-and eight at 128 when `nemo_prefill_quads` is enabled. Both projections
+and eight from 128 when `nemo_prefill_quads` is enabled. Both projections
 use the same groups. At three or more rows each lane packs four
 activations for the down projection, exchanging bytes with its neighbor
 to match low and high nibbles. A separate [trace](README.md#routed-mxfp4-trials)
 attributes time to packing and multiplication in each direction.
+
+Optional [local tiles](OPTIMIZATIONS.md#activations-in-local-memory) keep
+the packed activations of a workgroup in LDS while it walks several output
+rows. `nemo_q8_lds` covers dense Q8 from 16 rows, `nemo_mx_lds` the routed
+projections from 64 rows. Arithmetic and reduction order do not change.
+
+Kernels and stage buffers accept 256 rows. Regular sweeps stay at 128.
+With `nemo_prefill_rows = 256` a lone prompt uses wide sweeps and returns to
+128 rows near its end, because stage 1 finishes the last sweep alone.
 
 The pack stays mapped read-only. Each stage alternates between two 1 MiB
 pinned host buffers. While the GPU reads one buffer, the CPU fills the

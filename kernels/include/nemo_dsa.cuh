@@ -199,9 +199,9 @@ inline void dsa(Stream s, const Step &p, Scratch a, const Dsa &w, int layer, con
     int n = a.n;
     float *q = a.take(4096), *k = a.take(256), *v = a.take(256), *ik = a.take(128), *temp = a.take(2048);
     if (out)
-        dense<3>(s, n, x, temp, {{{q, w.q}, {k, w.k}, {v, w.v}}});
+        dense<3>(s, n, x, temp, {{{q, w.q}, {k, w.k}, {v, w.v}}}, false, a.profile.dense);
     else
-        dense<2>(s, n, x, temp, {{{k, w.k}, {v, w.v}}});
+        dense<2>(s, n, x, temp, {{{k, w.k}, {v, w.v}}}, false, a.profile.dense);
     precise(s, n, ik, w.ik, x);
     norm(s, n, ik, ik, w.kgain, w.kbias.f());
     store_cache<<<dim3(5, n), 64, 0, s>>>(p, layer, k, v, ik);
@@ -263,6 +263,6 @@ inline void dsa(Stream s, const Step &p, Scratch a, const Dsa &w, int layer, con
         else
             attend<8><<<m * 2, 256, 0, s>>>(chunk, layer, tile, scores, dest);
     }
-    linear(s, n, out, w.o, y, temp);
+    linear(s, n, out, w.o, y, temp, false, a.profile.dense);
 }
 } // namespace nemo

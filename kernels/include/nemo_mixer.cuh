@@ -73,28 +73,32 @@ inline void moe(Stream s, Scratch a, const Moe &w, const float *x, const float *
     auto *logits = a.take(512), *latent = a.take(768), *weights = a.take(10);
     auto *ids = reinterpret_cast<int *>(a.take(10));
     float *mid = a.take(40960), *down = a.take(7680), *temp = a.take(12288);
+    int lds = a.profile.dense;
+    // Eight ranks per group pay off from 128 rows, with LDS tiles from 64.
+    bool wide = quad && n >= (a.profile.experts ? 64 : 128);
     linear(s, n, logits, w.gate, shortcut, temp);
     route<<<n, 64, 0, s>>>(ids, weights, logits, w.bias.f());
     Pair *pairs = nullptr;
     int *size = nullptr;
     if (n >= 16) {
-        pairs = reinterpret_cast<Pair *>(a.take(40));
+        // Groups of eight need at most 10 n + 7 * 512 ranks.
+        pairs = reinterpret_cast<Pair *>(a.take(wide ? 80 : 40));
         size = reinterpret_cast<int *>(a.p);
-        if (quad && n == BATCH)
+        if (wide)
             group_routes<8><<<1, 256, 0, s>>>(reinterpret_cast<Routes<8> *>(pairs), size, ids, n * 10);
         else if (quad)
             group_routes<4><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
         else
             group_routes<2><<<1, 256, 0, s>>>(pairs, size, ids, n * 10);
     }
-    linear(s, n, latent, w.reduce, shortcut, temp);
-    experts(s, n * 10, mid, w.w1, latent, temp, ids, pairs, size, true, quad);
-    experts(s, n * 10, down, w.w2, mid, temp, ids, pairs, size, false, quad);
+    linear(s, n, latent, w.reduce, shortcut, temp, false, lds);
+    experts(s, n * 10, mid, w.w1, latent, temp, ids, pairs, size, true, quad, wide, a.profile.experts);
+    experts(s, n * 10, down, w.w2, mid, temp, ids, pairs, size, false, quad, wide, a.profile.experts);
     combine<<<n * 3, 256, 0, s>>>(latent, down, weights);
     norm(s, n, latent, latent, w.norm);
     linear(s, n, out, w.expand, latent, temp);
-    linear(s, n, mid, w.up, x, temp, true);
-    linear(s, n, down, w.down, mid, temp);
+    linear(s, n, mid, w.up, x, temp, true, lds);
+    linear(s, n, down, w.down, mid, temp, false, lds);
     add<<<n * H / 256, 256, 0, s>>>(out, down);
 }
 
@@ -240,7 +244,7 @@ inline void gdp(Stream s, const Step &p, Scratch a, const Gdp &w, int layer, con
     int n = a.n;
     float *q = a.take(H), *k = a.take(9216), *v = a.take(4608), *gate = a.take(1536);
     float *beta = a.take(72), *decay = a.take(24), *y = a.take(1536), *temp = a.take(H);
-    dense<4>(s, n, x, temp, {{{q, w.q}, {k, w.k}, {v, w.v}, {gate, w.gate}}});
+    dense<4>(s, n, x, temp, {{{q, w.q}, {k, w.k}, {v, w.v}, {gate, w.gate}}}, false, a.profile.dense);
     precise(s, n, beta, w.beta, x);
     precise(s, n, decay, w.decay, x);
     convolve<<<dim3((H + 9216 + 4608) / 256, p.sequences), 256, 0, s>>>(p, layer, q, k, v, w.qconv.f(),
@@ -249,6 +253,6 @@ inline void gdp(Stream s, const Step &p, Scratch a, const Gdp &w, int layer, con
     prepare_recurrence<<<heads + n, 64, 0, s>>>(q, heads, beta, decay, w.a.f(), w.bias.f());
     recurrence<16><<<dim3(384, p.sequences), 64, 0, s>>>(p, layer, y, q, k, v, beta, decay, gate);
     gate_norm<<<n * 24, 64, 0, s>>>(y, w.gain.f());
-    linear(s, n, out, w.o, y, temp);
+    linear(s, n, out, w.o, y, temp, false, a.profile.dense);
 }
 } // namespace nemo

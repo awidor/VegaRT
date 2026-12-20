@@ -79,6 +79,9 @@ struct Profile {
     cost_high_probe_period: Option<usize>,
     batch_mode: Option<u8>,
     quads: Option<bool>,
+    prefill_rows: Option<usize>,
+    q8_lds: Option<u8>,
+    mx_lds: Option<u8>,
     tiled_vision: Option<bool>,
     graphs: Option<bool>,
     timings: Option<bool>,
@@ -225,6 +228,15 @@ impl Profile {
         }
         if let Some(enabled) = self.quads {
             cfg.pipeline.nemo_prefill_quads = enabled;
+        }
+        if let Some(rows) = self.prefill_rows {
+            cfg.pipeline.nemo_prefill_rows = rows;
+        }
+        if let Some(level) = self.q8_lds {
+            cfg.pipeline.nemo_q8_lds = level;
+        }
+        if let Some(level) = self.mx_lds {
+            cfg.pipeline.nemo_mx_lds = level;
         }
         if let Some(mode) = self.batch_mode {
             cfg.speculative.nemo_batch_mode = mode;
@@ -445,6 +457,9 @@ mod tests {
             cost_high_probe_period: None,
             batch_mode: None,
             quads: None,
+            prefill_rows: None,
+            q8_lds: None,
+            mx_lds: None,
             tiled_vision: None,
             graphs: None,
             timings: None,

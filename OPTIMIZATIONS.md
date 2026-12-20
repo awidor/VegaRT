@@ -3883,6 +3883,58 @@ The [160 W baseline](#nano-baseline-at-160-w-per-board) suggests a small
 effect. For one target-only stream everything outside the kernels took 0.43
 of 12.1 ms per step, and this change can remove only part of that.
 
+### Activations in local memory
+
+The regular tiles read the packed activations from global memory again for
+every block of output rows. The local variants copy the activations of one
+token tile, or of the eight ranks sharing an expert, into LDS once per
+workgroup. The workgroup then walks several output rows and only streams
+weights. Block scaling, accumulator count and reduction order are those of the
+[regular kernels](kernels/include/nemo_projection.cuh), so results must match
+bit for bit.
+
+`pipeline.nemo_q8_lds` selects the dense Q8 shape from 16 rows,
+`pipeline.nemo_mx_lds` the routed MXFP4 shape from 64 rows:
+
+| Level | Q8, 3,072 columns | Q8, 4,096 | Q8, 1,536 | MXFP4 up | MXFP4 down |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 8 tokens, 2 outputs | 12, 2 | 8, 2 | 256 threads, 4 outputs | 64 lanes, 2 outputs |
+| 2 | 4, 4 | 4, 4 | 8, 2 | 128 threads, 4 outputs | 32 lanes, 1 output |
+| 3 | 4, 2 | 6, 2 | 16, 2 | 256 threads, 2 outputs | 64 lanes, 1 output |
+
+**Compiler results (Clang 17, gfx906, wave64).** The first version kept all
+LDS operands live and spilled in every shape. Three changes fixed that: a real
+loop over 64-block steps, an opaque LDS index per token and a scheduling
+barrier after a few tokens. All selectable shapes use 0 B scratch and 71 to
+129 VGPRs. Only level 1 at 3,072 columns exceeds 128, which leaves one wave
+per SIMD. Tiles of 12 or 16 tokens at 3,072 columns, 16 lanes at 1,536 columns
+and 16 lanes for the down projection still spilled and were dropped.
+
+### Wide prefill sweeps
+
+`pipeline.nemo_prefill_rows = 256` runs a lone prompt in sweeps of 256 rows and
+returns to 128 once fewer than 384 rows remain, because stage 1 processes the
+last sweep alone. Mixed sweeps, joint prefill and short prompts keep 128. The
+eight-rank expert groups now cover every batch from 128 rows instead of
+exactly 128. Stage buffers are sized for 256 rows even when the option is off.
+A short request can wait for one wide sweep longer before the prefill yields.
+
+**Status of both: opt-in, off by default, not measured on a GPU.** The
+[local tile benchmark](kernels/tests/bench_nemo_lds.cu) compares every shape
+with the regular kernel bit for bit before timing it and ends with `LDS PASS`.
+[bench_nemo_mx](kernels/tests/bench_nemo_mx.cu) covers 256 rows and the bound on
+group count. Run both on each board, then compare full requests:
+
+```bash
+python3 scripts/compare_nano_costs.py --config "$NANO_CONFIG" \
+  --binary target/release/examples/prefill_trials \
+  --probe kernels/build/bench_nemo_hardware \
+  --suite prefill --cases warm --rounds 2
+```
+
+Combine selected levels with `--arm NAME '{"q8_lds": 1, "mx_lds": 1}'` and
+include `arrival` and `mixed` to see the effect on short requests.
+
 ## Native Nano vision kernels
 
 Reference `0e9f6ed`, two gfx906 MI50s with a 180 W limit each,

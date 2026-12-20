@@ -49,14 +49,14 @@ inline void write(Stream s, int n, float *streams, const float *x, const Connect
 
 // Iterate the exact same layout for sizing and launching. A GDP without a
 // following E/- is a standalone mixer, not a layer with a missing FFN.
-template <bool run> size_t walk(Step p, Stream s, bool quad = false) {
+template <bool run> size_t walk(Step p, Stream s, Profile profile = {}) {
     int n = p.rows, g = 0, d = 0;
     Cursor c{p.weights};
     if constexpr (run) {
         if (!p.stage || p.mode)
             embed<<<dim3(H / 256, n), 256, 0, s>>>(p);
     }
-    Scratch a{p.work, n};
+    Scratch a{p.work, n, profile};
     float *x = a.take(H), *y = a.take(H), *shortcut = a.take(H);
     for (int i = p.stage ? 38 : 0; i < (p.stage ? 72 : 38); ++i) {
         if (PATTERN[i] != '*' && PATTERN[i] != 'M')
@@ -94,7 +94,7 @@ template <bool run> size_t walk(Step p, Stream s, bool quad = false) {
                     norm(s, n, shortcut, p.link, w.gain, nullptr, pre.read.f());
                     write(s, n, p.link, y, conn);
                     norm(s, n, x, p.link, after.gain, nullptr, ffn.read.f());
-                    moe(s, a, w, x, shortcut, y, quad && n >= 64);
+                    moe(s, a, w, x, shortcut, y, profile.quad && n >= 64);
                 }
         } else {
             Dense w{c};
@@ -104,7 +104,7 @@ template <bool run> size_t walk(Step p, Stream s, bool quad = false) {
                     norm(s, n, x, p.link, after.gain, nullptr, ffn.read.f());
                     Scratch b = a;
                     float *mid = b.take(12288), *temp = b.take(4096);
-                    linear(s, n, mid, w.up, x, temp, true);
+                    linear(s, n, mid, w.up, x, temp, true, profile.dense);
                     linear(s, n, y, w.down, mid, temp);
                 }
         }
@@ -171,7 +171,7 @@ extern "C" VegaStatus vegart_nemo_sizes(uint64_t sizes[6]) {
 extern "C" VegaStatus vegart_nemo_forward(const VegaNemoStep *p, VegaStreamHandle stream) {
     return vegart_nemo_forward_profile(p, 0, stream);
 }
-extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_t quad, VegaStreamHandle stream) {
+extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_t profile, VegaStreamHandle stream) {
     using namespace nemo;
     if (!p || p->stage > 1 || !p->rows || p->rows > BATCH || !p->sequences || p->sequences > p->rows ||
         p->mode > 2 || p->max_end > WINDOW || p->outputs > p->rows || !p->link || !p->work || !p->weights ||
@@ -183,6 +183,6 @@ extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_
 #if defined(VEGART_NEMO_Q8_TRACE) || defined(VEGART_NEMO_MX_TRACE)
     trace::StepTrace step(*p, reinterpret_cast<Stream>(stream));
 #endif
-    walk<true>(*p, reinterpret_cast<Stream>(stream), quad != 0);
+    walk<true>(*p, reinterpret_cast<Stream>(stream), Profile(profile));
     return hipGetLastError() == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
 }

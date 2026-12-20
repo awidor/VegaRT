@@ -45,23 +45,23 @@ template<bool up> void sweep() {
     Matrix m{weights.p, rows, cols, Mx};
     Buffer<int> ids(BATCH * 10), size(1);
     Buffer<Pair> pairs(BATCH * 10);
-    Buffer<Routes<8>> wide(MX_WIDE_JOBS);
+    Buffer<Routes<8>> wide(wide_jobs(BATCH * 10));
     Buffer<int> wide_size(1);
     int elements = (up ? BATCH : BATCH * 10) * cols;
     Buffer<float> x(elements), work(elements), out(BATCH * 10 * rows);
     x.put(signal(elements));
-    for (int n : {128, 127, 96, 65, 64, 63, 37, 32, 17, 16, 15, 8, 5, 4, 3, 2, 1}) {
+    for (int n : {256, 128, 127, 96, 65, 64, 63, 37, 32, 17, 16, 15, 8, 5, 4, 3, 2, 1}) {
         int count = n * 10;
         // The scale plane starts immediately after this shape's packed bytes.
         auto a = pack(nullptr, work.p, x.p, (up ? n : count) * cols, true);
         for (int active : {512, 64, 16, -1}) {
-            if (active == -1 && n != BATCH) continue;
+            if (active == -1 && n < 128) continue;
             if (n < 16 && active != 512) continue;
             std::vector<int> route(count);
             for (int i = 0; i < count; ++i)
-                // One rank per expert plus eight more for 96 experts
-                // reaches the bound of 608 groups of eight.
-                route[i] = active == -1 ? (i < 512 ? i : (i - 512) % 96)
+                // One rank per expert plus eight more for some of them
+                // reaches the bound on groups of eight.
+                route[i] = active == -1 ? (i < 512 ? i : (i - 512) % ((count - 512) / 8))
                                        : ((i / 10 * 79 + i % 10 * 73) % active * 53 + 511) % 512;
             ids.put(route);
             auto bench = [&]<int width>() {
@@ -80,17 +80,17 @@ template<bool up> void sweep() {
                 if (active == -1) {
                     int jobs_used = 0;
                     check(hipMemcpy(&jobs_used, wide_size.p, sizeof(int), hipMemcpyDeviceToHost));
-                    if (jobs_used != MX_WIDE_JOBS) std::exit(1);
+                    if (jobs_used != wide_jobs(count)) std::exit(1);
                 }
                 compare(up ? "mx-up" : "mx-down", n, active, grouped ? 11 : 7, out.p, count * rows, [&](int arm) {
                     if (arm == 0)
                         experts<false>(nullptr, count, out.p, m, x.p, work.p, ids.p,
                                        grouped ? pairs.p : nullptr, size.p, up, width == 4);
                     if (arm == (grouped ? 10 : 6)) {
-                        bool full = width == 4 && n == BATCH;
+                        bool full = width == 4 && n >= 128;
                         const Pair *routes = full ? reinterpret_cast<Pair *>(wide.p) : pairs.p;
                         experts(nullptr, count, out.p, m, x.p, work.p, ids.p,
-                                grouped ? routes : nullptr, full ? wide_size.p : size.p, up, width == 4);
+                                grouped ? routes : nullptr, full ? wide_size.p : size.p, up, width == 4, full);
                     }
                     if constexpr (grouped) {
                         if (arm == 6) {
@@ -137,7 +137,7 @@ template<bool up> void sweep() {
 int main(int argc, char **argv) {
     if (argc != 2 || (std::strcmp(argv[1], "0") && std::strcmp(argv[1], "1"))) return 2;
     check(hipSetDevice(std::atoi(argv[1])));
-    for (int n : {1, 2, 3, 4, 8, 16, 32, 64, 127, 128}) {
+    for (int n : {1, 2, 3, 4, 8, 16, 32, 64, 127, 128, 256}) {
         packing(n, 768);
         packing(n, 40960);
     }

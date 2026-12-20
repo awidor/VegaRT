@@ -35,7 +35,7 @@ struct Step {
 
 unsafe extern "C" {
     fn vegart_nemo_sizes(sizes: *mut u64) -> i32;
-    fn vegart_nemo_forward_profile(step: *const Step, quad: u32, stream: VegaStreamHandle) -> i32;
+    fn vegart_nemo_forward_profile(step: *const Step, profile: u32, stream: VegaStreamHandle) -> i32;
     fn vegart_nemo_vision_slice(
         weights: *const u8,
         staging: *mut u8,
@@ -72,6 +72,17 @@ unsafe extern "C" {
         stream: VegaStreamHandle,
     ) -> i32;
 }
+
+/// Kernel choices as documented for `vegart_nemo_forward_profile`.
+pub(super) fn profile(cfg: &vegart_core::config::PipelineConfig) -> u32 {
+    u32::from(cfg.nemo_prefill_quads)
+        | u32::from(cfg.nemo_q8_lds) << 4
+        | u32::from(cfg.nemo_mx_lds) << 6
+}
+
+/// Output rows the label, draw and greedy kernels accept. Wide sweeps belong to
+/// one prompt and produce a single output row.
+const OUTPUTS: usize = 128;
 
 #[derive(Debug)]
 struct MetaSlot {
@@ -150,7 +161,7 @@ pub(super) struct Stage {
     pub use_graphs: bool,
     warmup: NanoGraphWarmup,
     pub stream: HipStream,
-    pub quad: bool,
+    pub profile: u32,
     weights: DeviceBuf<u8>,
     embedding: Option<DeviceBuf<u8>>,
     meta: DeviceBuf<u8>,
@@ -408,7 +419,7 @@ pub(super) fn load(cfg: &RuntimeConfig) -> Result<([Stage; 2], Tower, u32)> {
             use_graphs: cfg.pipeline.nemo_decode_graphs,
             warmup: NanoGraphWarmup::default(),
             stream,
-            quad: cfg.pipeline.nemo_prefill_quads,
+            profile: profile(&cfg.pipeline),
             weights,
             embedding,
             meta: alloc(meta_bytes)?,
@@ -573,11 +584,11 @@ impl Stage {
         } else {
             None
         };
-        let quad = self.quad;
+        let profile = self.profile;
         // SAFETY: Batch::append validates bounds before any launch. All
         // tensor addresses are fixed for the lifetime of the stage.
         let launch = |stream: &HipStream| check_status("nemo_forward", unsafe {
-            vegart_nemo_forward_profile(&params, quad.into(), stream.raw())
+            vegart_nemo_forward_profile(&params, profile, stream.raw())
         });
         let kind = if mode != 0 {
             Kind::Draft
@@ -611,24 +622,24 @@ pub(super) struct Greedy {
 impl Greedy {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
-            zeros: DeviceBuf::alloc_zeroed(StageId::Stage1, BATCH)?,
-            params: DeviceBuf::alloc_uninit(StageId::Stage1, BATCH * 7 * 4)?,
-            staging: PinnedBuf::alloc_zeroed(BATCH * 7)?,
-            output: DeviceBuf::alloc_zeroed(StageId::Stage1, (BATCH + 1) * 4)?,
-            host: PinnedBuf::alloc_zeroed(BATCH + 1)?,
+            zeros: DeviceBuf::alloc_zeroed(StageId::Stage1, OUTPUTS)?,
+            params: DeviceBuf::alloc_uninit(StageId::Stage1, OUTPUTS * 7 * 4)?,
+            staging: PinnedBuf::alloc_zeroed(OUTPUTS * 7)?,
+            output: DeviceBuf::alloc_zeroed(StageId::Stage1, (OUTPUTS + 1) * 4)?,
+            host: PinnedBuf::alloc_zeroed(OUTPUTS + 1)?,
             masks: None,
         })
     }
 
     pub(super) fn labels(&mut self, stage: &mut Stage, ids: &[u32]) -> Result<Vec<f32>> {
-        if !(1..=BATCH).contains(&ids.len()) || ids.iter().any(|&i| i as usize >= VOCAB) {
+        if !(1..=OUTPUTS).contains(&ids.len()) || ids.iter().any(|&i| i as usize >= VOCAB) {
             return Err(VegaError::InvalidRequest("invalid Nano labels".into()));
         }
         region(&stage.logits, 0, VOCAB * 4)?;
         let src = &mut self.staging.as_mut_slice()[..ids.len()];
         src.copy_from_slice(ids);
         self.params.put(&stage.stream, 0, src)?;
-        // SAFETY: one complete row and at most BATCH IDs, reusing the draw
+        // SAFETY: one complete row and at most OUTPUTS IDs, reusing the draw
         // buffers and their zero status word on the same ordered stream.
         check_status("nemo_labels", unsafe {
             ffi::vegart_nemo_labels(
@@ -665,7 +676,7 @@ impl Greedy {
         requests: &[Option<&crate::GpuRowSampleRequest>],
     ) -> Result<Vec<u32>> {
         let n = requests.len();
-        if !(1..=BATCH).contains(&n) {
+        if !(1..=OUTPUTS).contains(&n) {
             return Err(VegaError::InvalidLayout("invalid Nano draw count".into()));
         }
         let src = &mut self.staging.as_mut_slice()[..7 * n];
@@ -740,7 +751,7 @@ impl Greedy {
         masks: &[Option<&[u32]>],
     ) -> Result<Vec<crate::GpuSampledRow>> {
         let rows = masks.len();
-        if stream.stage() != StageId::Stage1 || !(1..=BATCH).contains(&rows) {
+        if stream.stage() != StageId::Stage1 || !(1..=OUTPUTS).contains(&rows) {
             return Err(VegaError::InvalidLayout("invalid Nano greedy sweep".into()));
         }
         // Exactly 64 SamplePartEntry records (32 bytes each) per row select
@@ -755,8 +766,8 @@ impl Greedy {
             const WORDS: usize = VOCAB / 32;
             if self.masks.is_none() {
                 self.masks = Some((
-                    PinnedBuf::alloc_zeroed(BATCH * WORDS)?,
-                    DeviceBuf::alloc_uninit(StageId::Stage1, BATCH * WORDS * 4)?,
+                    PinnedBuf::alloc_zeroed(OUTPUTS * WORDS)?,
+                    DeviceBuf::alloc_uninit(StageId::Stage1, OUTPUTS * WORDS * 4)?,
                 ));
             }
             let (host, gpu) = self.masks.as_mut().unwrap();
@@ -857,7 +868,7 @@ mod tests {
         let buf = |len| DeviceBuf::alloc_uninit(id, len);
         Ok(Stage {
             ring: None, stream: HipStream::new(id, StreamKind::Compute)?,
-            graphs: GraphCache::new(), use_graphs: false, quad: false,
+            graphs: GraphCache::new(), use_graphs: false, profile: 0,
             timer: Timer::new(true), warmup: NanoGraphWarmup::default(),
             weights: buf(0)?, embedding: None, meta: buf(64)?,
             draft_tokens: buf(0)?, images: buf(0)?, state: buf(0)?,

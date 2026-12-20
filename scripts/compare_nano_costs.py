@@ -570,6 +570,12 @@ def arms(suite):
         return [('64',{}), ('32',{'async_link':True,'link_min_rows':32}), ('direct',{'async_link':False})]
     if suite == 'meta':
         return [('sync',{'async_meta':False}), ('ring',{'async_meta':True})]
+    if suite == 'prefill':
+        # One change at a time. Combine the selected levels with --arm.
+        off = dict(prefill_rows=128, q8_lds=0, mx_lds=0)
+        return [('reference', off), ('rows256', dict(off, prefill_rows=256)),
+                *((f'q8-{i}', dict(off, q8_lds=i)) for i in (1, 2, 3)),
+                *((f'mx-{i}', dict(off, mx_lds=i)) for i in (1, 2, 3))]
     if suite == 'graphs':
         return [('direct',{'graphs':False}), ('graphs',{'graphs':True})]
     raise ValueError(suite)
@@ -580,7 +586,7 @@ def main():
     cli.add_argument('--binary',type=Path,required=True)
     cli.add_argument('--config',type=Path,required=True)
     cli.add_argument('--probe',type=Path,required=True)
-    cli.add_argument('--suite',choices=('engine','stages','mtp','link','meta','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
+    cli.add_argument('--suite',choices=('engine','stages','mtp','link','meta','prefill','graphs','sampling','balance','load_mtp','cost_mtp','cost_load','cost_tools','mtp_startup','mtp_startup_energy','mtp_startup_tools','mtp_first_decode','mtp_stable_group'),required=True)
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')
@@ -588,6 +594,8 @@ def main():
                      help='required limit per board in watts; checked, never changed')
     cli.add_argument('--reverse', action='store_true')
     cli.add_argument('--only-arm', nargs='+', help='restrict a suite to named arms')
+    cli.add_argument('--arm', action='append', nargs=2, metavar=('NAME','FLAGS'),
+                     help='replace the arms of the suite, FLAGS is a JSON object of profile fields')
     cli.add_argument('--tool-control', action='append', nargs=3, metavar=('LABEL','BINARY','CONFIG'),
                      help='additional prior build and profile in a single tool comparison')
     cli.add_argument('--reference', type=Path, help='JSONL from a known-good engine run')
@@ -623,7 +631,7 @@ def main():
             if args.reference and case not in expected:
                 raise AssertionError(f'missing reference case {case}')
             for iteration in range(args.rounds):
-                options = arms(args.suite)
+                options = [(name, json.loads(flags)) for name, flags in args.arm] if args.arm else arms(args.suite)
                 if args.only_arm:
                     options = [arm for arm in options if arm[0] in args.only_arm]
                     if len(options) != len(set(args.only_arm)):

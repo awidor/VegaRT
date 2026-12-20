@@ -143,7 +143,7 @@ class NanoCostTrials(unittest.TestCase):
                 check_stable_trial(True, 'transition', {'by_width': {width: {'policy_windows': 1}}}, {})
 
     def test_mtp_and_graph_arms_preserve_capacity_controls(self):
-        for suite in ('mtp', 'load_mtp', 'graphs', 'balance', 'link', 'meta', 'cost_mtp', 'cost_load', 'mtp_startup', 'mtp_startup_energy', 'mtp_first_decode'):
+        for suite in ('mtp', 'load_mtp', 'graphs', 'balance', 'link', 'meta', 'prefill', 'cost_mtp', 'cost_load', 'mtp_startup', 'mtp_startup_energy', 'mtp_first_decode'):
             for _, flags in arms(suite):
                 profile = dict(PROFILE, **flags)
                 self.assertEqual((profile['idle'], profile['decoding'], profile['steps']), (2048, 128, 2))

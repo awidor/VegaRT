@@ -177,10 +177,131 @@ __global__ void __launch_bounds__(threads, 1)
         }
     }
 }
+// Dense Q8 tiles with their activations in LDS. A workgroup copies a few
+// tokens once and then walks many output rows, so only the weights stream
+// through the vector caches. Each lane keeps the accumulation order of
+// dense_tile, hence every output bit matches.
+// The activations do not change while a workgroup walks its output rows, so
+// the compiler would move every LDS load, or at least its address, out of
+// that loop and exhaust the register file. An opaque index keeps both local.
+__device__ __forceinline__ int local_index(int i) {
+    __asm__ volatile("" : "+v"(i));
+    return i;
+}
+
+template <int tokens, int lanes, int cols, int threads, int rows, int steps, int N>
+__global__ void __launch_bounds__(threads, 1)
+    dense_shared(Bundle<N> bundle, Act a, int n, bool activate) {
+    constexpr int blocks = cols / 32, groups = threads / lanes, per_step = groups * rows;
+    constexpr int parts = 64 / lanes, live = lanes == 64 ? 4 : 4 / rows;
+    // Consecutive lanes read consecutive 16-byte slots in distinct banks. Both
+    // halves of a token stay within the offset range of one paired load.
+    __shared__ int4 x[2 * tokens * blocks];
+    __shared__ float scale[tokens * blocks];
+    int first = blockIdx.x * tokens;
+    for (int i = threadIdx.x; i < tokens * blocks; i += threads) {
+        int k = min(first + i / blocks, n - 1) * blocks + i % blocks;
+        const auto *src = reinterpret_cast<const int4 *>(a.q + k);
+        int slot = (i / blocks) * blocks + i;
+        x[slot] = src[0];
+        x[slot + blocks] = src[1];
+        scale[i] = a.scale[k];
+    }
+    __syncthreads();
+    int lane = threadIdx.x % lanes;
+    for (int step = 0; step < steps; ++step) {
+        int row = (blockIdx.y * steps + step) * per_step + threadIdx.x / lanes;
+        Projection op = bundle.ops[0];
+#pragma unroll
+        for (int i = 1; i < N; ++i) {
+            if (row >= op.w.rows) {
+                row -= op.w.rows;
+                op = bundle.ops[i];
+            }
+        }
+        const auto *q = reinterpret_cast<const Group32 *>(op.w.data);
+        const auto *d = reinterpret_cast<const __half *>(op.w.data + op.w.rows * cols);
+        float sum[rows][tokens][parts] = {};
+#pragma unroll
+        for (int part = 0; part < parts; ++part) {
+// A real loop, as in dense_tile. Unrolled block steps would be
+            // interleaved and keep several sets of operands live.
+#pragma unroll 1
+            for (int j = lane + part * lanes; j < blocks; j += 64) {
+                Group32 weights[rows];
+                float scales[rows];
+#pragma unroll
+                for (int r = 0; r < rows; ++r) {
+                    int k = (row + r * groups) * blocks + j;
+                    weights[r] = q[k];
+                    scales[r] = __half2float(d[k]);
+                }
+#pragma unroll
+                for (int i = 0; i < tokens; ++i) {
+                    // Limit how many loaded tokens are live at once.
+                    if (i && i % live == 0)
+                        __builtin_amdgcn_sched_barrier(0);
+                    int k = local_index(2 * i * blocks + j);
+                    Group32 v{x[k], x[k + blocks]};
+                    float s = scale[i * blocks + j];
+#pragma unroll
+                    for (int r = 0; r < rows; ++r)
+                        sum[r][i][part] = fmaf(float(dot32(weights[r], v)), scales[r] * s, sum[r][i][part]);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+#pragma unroll
+            for (int i = 0; i < tokens; ++i) {
+                float v = folded_sum<lanes>(sum[r][i]);
+                if (!lane && first + i < n)
+                    op.out[(first + i) * op.w.rows + row + r * groups] = activate ? relu2(v) : v;
+            }
+        }
+    }
+}
+
+// Token tiles lie on the fast grid axis. Workgroups that need the same
+// weights are then dispatched together and share them in L2.
+template <int tokens, int lanes, int cols, int threads, int rows, int steps, int N>
+inline bool launch_shared(Stream s, int n, Act a, Bundle<N> b, int outputs, bool activate) {
+    constexpr int per_group = threads / lanes * rows * steps;
+    if (outputs % per_group)
+        return false;
+    dense_shared<tokens, lanes, cols, threads, rows, steps>
+        <<<dim3((n + tokens - 1) / tokens, outputs / per_group), threads, 0, s>>>(b, a, n, activate);
+    return true;
+}
+// Trial choices for 16 or more rows. Levels differ in tile shape, not in
+// arithmetic. Returns false for widths that keep the regular tiles.
+template <int cols, int N>
+inline bool dense_local(int level, Stream s, int n, Act a, Bundle<N> b, int outputs, bool activate) {
+    if constexpr (cols == H) {
+        if (level == 1)
+            return launch_shared<8, 32, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
+        if (level == 2)
+            return launch_shared<4, 32, cols, 256, 4, 8>(s, n, a, b, outputs, activate);
+        return launch_shared<4, 32, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
+    } else if constexpr (cols == 4096) {
+        if (level == 1)
+            return launch_shared<12, 64, cols, 512, 2, 16>(s, n, a, b, outputs, activate);
+        if (level == 2)
+            return launch_shared<4, 64, cols, 256, 4, 16>(s, n, a, b, outputs, activate);
+        return launch_shared<6, 64, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
+    } else if constexpr (cols == 1536) {
+        if (level == 3)
+            return launch_shared<16, 64, cols, 512, 2, 16>(s, n, a, b, outputs, activate);
+        return launch_shared<8, 64, cols, 256, 2, 16>(s, n, a, b, outputs, activate);
+    }
+    return false;
+}
+
 // The bundled GDP and attention projections all take H inputs. Single
 // matrices select their input width in linear() below.
 template <int N, int cols = H, bool tuned = true>
-inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, bool activate = false) {
+inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, bool activate = false,
+                  int lds = 0) {
     int rows = 0;
     for (auto op : b.ops)
         rows += op.w.rows;
@@ -192,6 +313,8 @@ inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, boo
 #ifdef VEGART_NEMO_Q8_TRACE
     sample.packed();
 #endif
+    if (lds && n >= 16 && dense_local<cols>(lds, s, n, a, b, rows, activate))
+        return;
     auto launch = [&]<int tokens, int lanes, int threads = 256, int outputs = 2, int unroll = 1>() {
         constexpr int per_cta = (threads / lanes) * outputs;
         constexpr bool stripe = tuned && tokens >= 8 && cols != 768;
@@ -339,21 +462,21 @@ inline void precise(Stream s, int n, float *out, Matrix w, const float *x) {
     }
 }
 inline void linear(Stream s, int n, float *out, Matrix w, const float *x, float *temp,
-                   bool activate = false) {
+                   bool activate = false, int lds = 0) {
     if (w.format == Bf16 || w.rows == VOCAB)
         precise(s, n, out, w, x);
     else if (w.cols == H)
-        dense<1, H>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, H>(s, n, x, temp, {{{out, w}}}, activate, lds);
     else if (w.cols == 768)
-        dense<1, 768>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 768>(s, n, x, temp, {{{out, w}}}, activate, lds);
     else if (w.cols == 1536)
-        dense<1, 1536>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 1536>(s, n, x, temp, {{{out, w}}}, activate, lds);
     else if (w.cols == 4096)
-        dense<1, 4096>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 4096>(s, n, x, temp, {{{out, w}}}, activate, lds);
     else if (w.cols == 12288)
-        dense<1, 12288>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 12288>(s, n, x, temp, {{{out, w}}}, activate, lds);
     else
-        dense<1, 0>(s, n, x, temp, {{{out, w}}}, activate);
+        dense<1, 0>(s, n, x, temp, {{{out, w}}}, activate, lds);
 }
 
 // A draft needs a greedy proposal, never a host vocabulary row. Compare
@@ -551,17 +674,89 @@ __global__ void __launch_bounds__(threads, 1)
         }
     }
 }
-// Even if every expert has an incomplete final group, a full batch
-// fits in the same route scratch as pairs (608 groups of eight).
-constexpr int MX_WIDE_JOBS = (BATCH * 10 + 7 * 512) / 8;
-static_assert(MX_WIDE_JOBS * sizeof(Routes<8>) <= BATCH * 10 * sizeof(Pair));
+// Routed experts with the same idea. One workgroup serves the ranks that
+// share an expert. Weight unpacking, scale products and the reduction tree
+// are those of expert_tile. Unused ranks are neither copied nor computed.
+template <bool up, int threads, int lanes, int rows, int steps, int width = 8>
+__global__ void __launch_bounds__(threads, 1)
+    expert_shared(float *__restrict__ out, Matrix w, Act a, const int *__restrict__ ids,
+                  const Routes<width> *pairs, const int *size, bool activate) {
+    static_assert(up ? lanes == 8 : (lanes == 16 || lanes == 32 || lanes == 64));
+    constexpr int blocks = up ? 24 : 128, parts = up ? 3 : 64 / lanes, groups = threads / lanes;
+    int job = blockIdx.y;
+    if (job >= *size)
+        return;
+    Routes<width> pair = pairs[job];
+    __shared__ int4 x[2 * width * blocks];
+    __shared__ float scale[width * blocks];
+    for (int i = threadIdx.x; i < width * blocks; i += threads) {
+        int rank = pairs[job].rank[i / blocks];
+        if (rank < 0)
+            continue;
+        int k = (up ? rank / 10 : rank) * blocks + i % blocks;
+        const auto *src = reinterpret_cast<const int4 *>(a.q + k);
+        int slot = (i / blocks) * blocks + i;
+        x[slot] = src[0];
+        x[slot + blocks] = src[1];
+        scale[i] = a.scale[k];
+    }
+    __syncthreads();
+    int lane = threadIdx.x % lanes;
+    auto *q = reinterpret_cast<const int4 *>(w.data);
+    auto *exponents = w.data + 512 * w.rows * (w.cols / 2);
+    for (int step = 0; step < steps; ++step) {
+        int row = (blockIdx.x * steps + step) * groups * rows + threadIdx.x / lanes;
+        int base = (ids[pair.rank[0]] * w.rows + row) * blocks;
+#pragma unroll
+        for (int r = 0; r < rows; ++r) {
+            float sums[width][parts] = {};
+#pragma unroll
+            for (int j = 0; j < blocks / lanes; ++j) {
+                int b = j * lanes + lane, k = base + r * groups * blocks + b;
+                Group32 weight = unpack(q[k]);
+                unsigned e = exponents[k];
+                float d = e ? __uint_as_float(e << 23) * .5f : 0x1p-128f;
+#pragma unroll
+                for (int i = 0; i < width; ++i) {
+                    if (pair.rank[i] < 0)
+                        continue;
+                    int at = local_index(2 * i * blocks + b);
+                    Group32 v{x[at], x[at + blocks]};
+                    float z = float(dot32(weight, v)), unit = d * scale[i * blocks + b];
+                    if constexpr (up)
+                        sums[i][j] = vegart::vega_fmul_rn(z, unit);
+                    else
+                        sums[i][j % parts] = fmaf(z, unit, sums[i][j % parts]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < width; ++i) {
+                if (pair.rank[i] < 0)
+                    continue;
+                float v;
+                if constexpr (up) {
+                    float s = vegart::vega_fadd_rn(sums[i][0], sums[i][2]);
+                    v = reduce<lanes>(vegart::vega_fadd_rn(s, sums[i][1]));
+                } else {
+                    v = folded_sum<lanes>(sums[i]);
+                }
+                if (!lane)
+                    out[pair.rank[i] * w.rows + row + r * groups] = activate ? relu2(v) : v;
+            }
+        }
+    }
+}
+
+// Groups of eight when every expert may leave one incomplete group.
+inline int wide_jobs(int count) { return std::min(count, (count + 7 * 512) / 8); }
 
 template<bool tuned = true>
 inline void experts(Stream s, int count, float *out, Matrix w, const float *x, float *work, const int *ids,
-                    const Pair *pairs, const int *size, bool activate, bool quad = false) {
+                    const Pair *pairs, const int *size, bool activate, bool quad = false, bool wide = false,
+                    int lds = 0) {
     bool up = w.cols == 768;
 #ifdef VEGART_NEMO_MX_TRACE
-    int width = tuned && count == BATCH * 10 ? 8 : 4;
+    int width = wide ? 8 : 4;
     trace::ProjectionTrace sample(s, w.cols, w.rows, pairs ? (quad ? width : 2) : 1);
 #endif
     int elements = (up ? count / 10 : count) * w.cols;
@@ -570,14 +765,32 @@ inline void experts(Stream s, int count, float *out, Matrix w, const float *x, f
 #ifdef VEGART_NEMO_MX_TRACE
     sample.packed();
 #endif
-    if (tuned && pairs && quad && count == BATCH * 10) {
-        auto *wide = reinterpret_cast<const Routes<8> *>(pairs);
-        if (up)
+    if (pairs && wide) {
+        auto *eight = reinterpret_cast<const Routes<8> *>(pairs);
+        int jobs = wide_jobs(count);
+        auto shared = [&]<bool out_up, int threads, int lanes, int rows, int steps>() {
+            expert_shared<out_up, threads, lanes, rows, steps>
+                <<<dim3(w.rows / (threads / lanes * rows * steps), jobs), threads, 0, s>>>(
+                    out, w, a, ids, eight, size, activate);
+        };
+        if (lds == 1 && up)
+            shared.template operator()<true, 256, 8, 4, 4>();
+        else if (lds == 1)
+            shared.template operator()<false, 512, 64, 2, 8>();
+        else if (lds == 2 && up)
+            shared.template operator()<true, 128, 8, 4, 4>();
+        else if (lds == 2)
+            shared.template operator()<false, 512, 32, 1, 8>();
+        else if (lds && up)
+            shared.template operator()<true, 256, 8, 2, 8>();
+        else if (lds)
+            shared.template operator()<false, 512, 64, 1, 16>();
+        else if (up)
             expert_tile<true, true, 128, 8, 8, 4>
-                <<<dim3(w.rows / 64, MX_WIDE_JOBS), 128, 0, s>>>(out, w, a, ids, wide, size, activate);
+                <<<dim3(w.rows / 64, jobs), 128, 0, s>>>(out, w, a, ids, eight, size, activate);
         else
             expert_tile<false, true, 128, 8, 16>
-                <<<dim3(w.rows / 8, MX_WIDE_JOBS), 128, 0, s>>>(out, w, a, ids, wide, size, activate);
+                <<<dim3(w.rows / 8, jobs), 128, 0, s>>>(out, w, a, ids, eight, size, activate);
     } else if (pairs && quad) {
         // At most 512 incomplete groups. Four ranks share each MXFP4
         // weight load and unpack, preserving each rank's reduction order.

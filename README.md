@@ -360,7 +360,10 @@ unchanged.
 | `scheduler` | `nemo_first_decode_immediate` | Optional single decode turn for a fresh one-to-three-decoder text group just after standalone prefill. Waiting requests, image work, grammar and cancellation keep the normal scheduling path. Off by default. |
 | `speculative` | `nemo_gpu_sampling` | Preview the sequence's ChaCha uniforms on the host. Stage 1 selects tokens using FP64 temperature, min-p and nucleus filtering in the top-k set, walking the resulting distribution by token ID. |
 | `speculative` | `nemo_batch_mode` | 0 uses serial groups, 1 combines drafting and verification, 2 combines drafting and overlaps independent verification groups across stages. Mode 3 selects the verification path automatically. The target-only cutoff takes precedence. |
-| `pipeline` | `nemo_prefill_quads` | Share MXFP4 weights across four assignments at 64–127 rows and eight at 128 rows. The down projection uses 16 lanes per output. Each result scatters to the original rank. |
+| `pipeline` | `nemo_prefill_quads` | Share MXFP4 weights across four assignments at 64–127 rows and eight from 128 rows. The down projection uses 16 lanes per output. Each result scatters to the original rank. |
+| `pipeline` | `nemo_prefill_rows` | Rows per sweep while one long prompt runs alone, 128 (default) or 256. Mixed and joint sweeps keep 128. |
+| `pipeline` | `nemo_q8_lds` | Keep dense Q8 activations in LDS from 16 rows. 0 (default) is off, 1–3 select a tile shape. |
+| `pipeline` | `nemo_mx_lds` | Keep routed MXFP4 activations in LDS from 64 rows. 0 (default) is off, 1–3 select a tile shape. Requires `nemo_prefill_quads`. |
 | `pipeline` | `nemo_tiled_vision` | Use 64×64 projection tiles and a separate transfer stream for Pixtral. Two 128 MiB pinned host buffers replace the single buffer during residency. The device reservation is unchanged. |
 | `pipeline` | `nemo_decode_graphs` | Capture single-sequence target passes after three warmups per shape. The [bounded graph cache](ARCHITECTURE.md#native-nano-backend) covers dense and sparse attention up to 1,048,576 positions. Images, drafts, multiple sequences and partial logits use direct launches. |
 
