@@ -427,13 +427,16 @@ pub struct NemoBackend {
     blocks: u32,
     inner: Mutex<Inner>,
     cross_step: AtomicBool,
+    vision_resident: Arc<AtomicU64>,
 }
 impl NemoBackend {
     pub fn new(cfg: &RuntimeConfig) -> Result<Self> {
         cfg.validate()?;
         let (stages, tower, blocks) = device::load(cfg)?;
         let bounce = PinnedBuf::alloc_zeroed(BATCH * 4 * H)?;
+        let vision_resident = tower.resident_bytes.clone();
         Ok(Self {
+            vision_resident,
             slots: cfg.pipeline.max_active_slots,
             blocks,
             vision_epoch: AtomicU64::default(),
@@ -466,7 +469,7 @@ impl NemoBackend {
         state.link_min_rows = cfg.pipeline.nemo_async_link_min_rows;
         // A fresh trial must measure the first image as a cold load.
         let mut lane = self.vision.lock().expect("vision lock");
-        lane.tower.scratch = None;
+        lane.tower.release();
         lane.tower.tiled = cfg.pipeline.nemo_tiled_vision;
         lane.tower.resident = cfg.pipeline.nemo_resident_vision;
         lane.stream = VisionLane::stream(cfg)?;
@@ -474,7 +477,6 @@ impl NemoBackend {
         state.last_vision = crate::NanoTimings::default();
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
-        state.stats.vision_resident_bytes = 0;
         for stage in &mut state.stages {
             stage.timer = Timer::new(cfg.pipeline.nemo_timings);
             stage.profile = device::profile(&cfg.pipeline);
@@ -1103,21 +1105,17 @@ impl StageBackend for NemoBackend {
         let mut lane = self.vision.lock().expect("vision lock");
         let n = lane.tower.bytes;
         if lane.tower.scratch.is_none() {
-            let resident = if lane.tower.resident { lane.tower.weight_bytes() } else { 0 };
-            lane.tower.scratch = Some(device::VisionScratch::new(n, lane.tower.tiled, resident)?);
+            lane.tower.scratch = Some(device::VisionScratch::new(n, lane.tower.tiled)?);
         }
-        state.stats.vision_resident_bytes =
-            lane.tower.scratch.as_ref().map_or(0, |s| s.resident_bytes() as u64);
         state.stats.vision_loaded = true;
         state.stats.vision_vram_bytes = n as u64;
         Ok(n as u64)
     }
     fn unload_elastic_vision(&self) -> Result<()> {
         let mut state = self.lock();
-        self.vision.lock().expect("vision lock").tower.scratch = None;
+        self.vision.lock().expect("vision lock").tower.release();
         state.stats.vision_loaded = false;
         state.stats.vision_vram_bytes = 0;
-        state.stats.vision_resident_bytes = 0;
         Ok(())
     }
     fn is_vision_loaded(&self) -> bool {
@@ -1187,6 +1185,7 @@ impl StageBackend for NemoBackend {
     fn stats(&self) -> BackendStats {
         let mut state = self.lock();
         let mut stats = state.stats.clone();
+        stats.vision_resident_bytes = self.vision_resident.load(Ordering::Acquire);
         if state.stages[0].timer.enabled() {
             let mut reports = [state.stages[0].timer.snapshot(), state.stages[1].timer.snapshot()];
             if let Ok(mut lane) = self.vision.try_lock() {

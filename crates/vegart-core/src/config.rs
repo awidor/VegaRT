@@ -86,7 +86,8 @@ pub struct PipelineConfig {
     /// Double-buffered Pixtral layers and 64x64 dense tiles.
     pub nemo_tiled_vision: bool,
     /// Keep a pinned host copy of the vision weights while the encoder is
-    /// loaded, filled by the first encode, so later images skip the CPU copy.
+    /// loaded. A background copy after the first image lets later images
+    /// skip the per-layer CPU copy.
     pub nemo_resident_vision: bool,
     /// Capture single-sequence Nano target graphs after warmup, including sparse attention.
     pub nemo_decode_graphs: bool,
