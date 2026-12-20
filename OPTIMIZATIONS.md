@@ -3468,6 +3468,24 @@ structured-output checks. Every matched trial retained its answer
 digest. The full selected series covered 96 profiles including the
 intermediate controls and additional fixed pairs.
 
+### Compile-time MXFP4 codebook
+
+A trial replaced the 16-byte constant MXFP4 table with four compile-time
+words, following the existing IQ4_NL lookup. Both versions were built from
+`8974cf9` with Clang 17 in the release configuration and their `gfx906` code
+was compared. No GPU timing was run.
+
+Only the eight `expert_tile` variants changed. In each of them the reference
+already loads the whole table with one scalar load per launch and keeps it in
+scalar registers, so the inner loops never read it. The trial removed that
+load and its address setup, added 4 to 23 scalar moves, and left the vector
+memory instructions unchanged. Total length changed by −1 to +18
+instructions out of 353 to 6,706. All 880 kernels kept zero scratch spill.
+
+**Decision: not adopted.** The expected saving in constant cache traffic does
+not exist in the generated code. Revisit only if a compiler change moves the
+table load into a loop.
+
 ## Dense Q8 after cache recency
 
 The reference is `5a6831a`. The previous 574–581 ms saving compares
