@@ -183,6 +183,8 @@ extern "C" VegaStatus vegart_nemo_forward_profile(const VegaNemoStep *p, uint32_
 #if defined(VEGART_NEMO_Q8_TRACE) || defined(VEGART_NEMO_MX_TRACE)
     trace::StepTrace step(*p, reinterpret_cast<Stream>(stream));
 #endif
+    decode_tiles = profile & 4;
     walk<true>(*p, reinterpret_cast<Stream>(stream), profile & 1, profile & 2);
+    decode_tiles = false;
     return hipGetLastError() == hipSuccess ? VEGA_OK : VEGA_ERR_HIP_RUNTIME;
 }

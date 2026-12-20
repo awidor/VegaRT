@@ -5,6 +5,10 @@
 #endif
 
 namespace nemo {
+// Bit-identical decode kernel choices for the calling thread's current step
+// (`vegart_nemo_forward_profile` bit 2): narrow one-row Q8 waves and wider
+// vocabulary head tiles. Every output keeps its lanes and summation order.
+inline thread_local bool decode_tiles = false;
 // Signed Q8 activations scaled independently per group of 32. MXFP4 pairs are
 // low-nibble first, so transpose only the activation bytes for the two dot4s.
 struct Group32 {
@@ -100,8 +104,9 @@ template <int N> struct Bundle {
 };
 // A single row needs no cross-token tile. Keep address arithmetic in
 // pointer width and one streaming wave per output, including wide FFNs.
-template <bool activate> __global__ void matvec(float *out, Matrix w, Act a) {
-    int row = blockIdx.x * 4 + threadIdx.x / 64, lane = threadIdx.x & 63;
+template <bool activate, int threads = 256>
+__global__ void __launch_bounds__(threads) matvec(float *out, Matrix w, Act a) {
+    int row = blockIdx.x * (threads / 64) + threadIdx.x / 64, lane = threadIdx.x & 63;
     int blocks = w.cols / 32;
     size_t base = size_t(row) * blocks;
     const auto *scales = reinterpret_cast<const __half *>(w.data + size_t(w.rows) * blocks * 32);
@@ -312,7 +317,13 @@ inline void dense(Stream s, int n, const float *x, float *work, Bundle<N> b, boo
             launch.template operator()<1, 16, 128, 1>();
         } else if constexpr (N == 1) {
             auto op = b.ops[0];
-            if (activate)
+            // One wave per CTA schedules 3,072-column rows more evenly.
+            if (decode_tiles && cols == H) {
+                if (activate)
+                    matvec<true, 64><<<rows, 64, 0, s>>>(op.out, op.w, a);
+                else
+                    matvec<false, 64><<<rows, 64, 0, s>>>(op.out, op.w, a);
+            } else if (activate)
                 matvec<true><<<rows / 4, 256, 0, s>>>(op.out, op.w, a);
             else
                 matvec<false><<<rows / 4, 256, 0, s>>>(op.out, op.w, a);
@@ -427,6 +438,13 @@ inline void precise(Stream s, int n, float *out, Matrix w, const float *x) {
             project<true, 4, 1, 4, 1, 64><<<w.rows, 64, 0, s>>>(out, w, x, n);
         else
             project<true, 8, 1, 4, 2, 64><<<dim3(w.rows / 2, (n + 7) / 8), 64, 0, s>>>(out, w, x, n);
+    } else if (decode_tiles && w.rows == VOCAB && n >= 4) {
+        // Four rows per lane group share each input load. From five tokens
+        // a single pass replaces two passes over the 855 MB head.
+        if (n == 4)
+            project<false, 4, 4, 1, 4, 128><<<w.rows / 32, 128, 0, s>>>(out, w, x, n);
+        else
+            project<false, 8, 4, 1, 4, 128><<<dim3(w.rows / 32, (n + 7) / 8), 128, 0, s>>>(out, w, x, n);
     } else if (n == 1) {
         project<false, 1, 4, 4, 1, 128><<<w.rows / 8, 128, 0, s>>>(out, w, x, n);
     } else if (n == 2) {

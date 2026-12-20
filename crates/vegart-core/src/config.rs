@@ -79,6 +79,8 @@ pub struct PipelineConfig {
     /// Keep packed activations in LDS for large prefill projections. Routed
     /// experts also need `nemo_prefill_quads`.
     pub nemo_local_tiles: bool,
+    /// One-wave Q8 rows and four-row vocabulary head tiles in decode. Bit-identical.
+    pub nemo_decode_tiles: bool,
     /// Double-buffered Pixtral layers and 64x64 dense tiles.
     pub nemo_tiled_vision: bool,
     /// Capture single-sequence Nano target graphs after warmup, including sparse attention.
@@ -492,6 +494,7 @@ impl Default for PipelineConfig {
             enable_hip_graphs: true,
             nemo_prefill_quads: false,
             nemo_local_tiles: false,
+            nemo_decode_tiles: false,
             nemo_tiled_vision: false,
             nemo_decode_graphs: false,
             nemo_timings: false,
@@ -948,7 +951,7 @@ mod tests {
     fn native_hardware_options_are_opt_in_and_checked() {
         let mut cfg = RuntimeConfig::default();
         cfg.configure_nemo("nemo.pack".into());
-        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link && !cfg.pipeline.nemo_async_meta && !cfg.pipeline.nemo_local_tiles);
+        assert!(!cfg.pipeline.nemo_timings && !cfg.pipeline.nemo_async_link && !cfg.pipeline.nemo_async_meta && !cfg.pipeline.nemo_local_tiles && !cfg.pipeline.nemo_decode_tiles);
         assert!(!cfg.pipeline.nemo_parallel_vision);
         cfg.pipeline.nemo_vision_cus = 48;
         assert!(cfg.validate().is_err());

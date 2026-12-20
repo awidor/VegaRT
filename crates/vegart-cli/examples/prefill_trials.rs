@@ -81,6 +81,7 @@ struct Profile {
     batch_mode: Option<u8>,
     quads: Option<bool>,
     local_tiles: Option<bool>,
+    decode_tiles: Option<bool>,
     tiled_vision: Option<bool>,
     graphs: Option<bool>,
     timings: Option<bool>,
@@ -233,6 +234,9 @@ impl Profile {
         }
         if let Some(enabled) = self.local_tiles {
             cfg.pipeline.nemo_local_tiles = enabled;
+        }
+        if let Some(enabled) = self.decode_tiles {
+            cfg.pipeline.nemo_decode_tiles = enabled;
         }
         if let Some(mode) = self.batch_mode {
             cfg.speculative.nemo_batch_mode = mode;
@@ -455,6 +459,7 @@ mod tests {
             batch_mode: None,
             quads: None,
             local_tiles: None,
+            decode_tiles: None,
             tiled_vision: None,
             graphs: None,
             timings: None,
