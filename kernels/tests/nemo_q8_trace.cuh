@@ -4,13 +4,18 @@
 #include <cstdlib>
 #include <memory>
 
-// Diagnostic builds only. Enclose each forward in StepTrace and each dense()
+// Diagnostic builds only. Enclose each forward in StepTrace and each traced projection
 // in ProjectionTrace, calling packed() immediately after pack(). Synchronizes
 // at step boundaries, so never use this build for wall-clock comparisons.
 namespace nemo::trace {
+#ifdef VEGART_NEMO_MX_TRACE
+inline constexpr char label[] = "MX";
+#else
+inline constexpr char label[] = "Q8";
+#endif
 inline void check(hipError_t result) {
     if (result != hipSuccess) {
-        std::fprintf(stderr, "Q8 events: %s\n", hipGetErrorString(result));
+        std::fprintf(stderr, "Projection events: %s\n", hipGetErrorString(result));
         std::abort();
     }
 }
@@ -58,12 +63,12 @@ struct StepTrace {
         check(hipEventSynchronize(events.done.handle));
         for (int i = 0; i < events.count; ++i) {
             const Sample &op = events.ops[i];
-            std::fprintf(stderr, "Q8_OP %u %u %u %d %d %d %.3f %.3f\n",
-                         p.stage, p.mode, p.rows, op.k, op.rows, op.matrices,
+            std::fprintf(stderr, "%s_OP %u %u %u %d %d %d %.3f %.3f\n",
+                         label, p.stage, p.mode, p.rows, op.k, op.rows, op.matrices,
                          op.packed.since(op.start), op.done.since(op.packed));
         }
-        std::fprintf(stderr, "Q8_STEP %u %u %u %d %.3f\n",
-                     p.stage, p.mode, p.rows, events.count, events.done.since(events.start));
+        std::fprintf(stderr, "%s_STEP %u %u %u %d %.3f\n",
+                     label, p.stage, p.mode, p.rows, events.count, events.done.since(events.start));
         current = nullptr;
     }
 };
