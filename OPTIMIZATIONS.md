@@ -762,6 +762,147 @@ the cost controller. Its general tool workload performance and the
 incremental energy-feedback policy still warrant a separate deployment
 comparison before using either as a general default.
 
+### Repeated cost and energy feedback with immediate first decode
+
+Native Nano at `40ce6d1`, two gfx906 MI50 boards at 180 W each, fixed
+high DPM, eight shared slots, full 1,048,576-token context, private
+64 GiB L3. All arms use immediate first decode, text L3 arrival and ready
+yield, vision yield mode 5, mode 3 verification and the pause at four
+decoders. Compare the [cost_mtp arms](scripts/compare_nano_costs.py)
+with startup 8 and high-acceptance probe period 64. A uses the existing
+per-request policy, B uses commit-inclusive time, C adds energy feedback.
+Order ABC, BCA, CAB per case, three repeats per arm. Seeds and requests
+are fixed. Each profile starts with empty caches, with reuse only within
+the indicated pairs and dialogs. Times and energies are arithmetic means
+per whole task unless otherwise indicated.
+
+For measurement only, a private build logged both power readings of the
+[board energy worker](crates/vegart-runtime/src/board_energy.rs) to RAM.
+It continued sampling outside eligible windows at the same nominal 50 ms
+period, including a measurement-only worker for A and B. Only C consumed
+energy estimates, subject to the normal validity checks. This avoids
+concurrent fast sensor readers. Integrate both boards by trapezoids
+clipped to the request interval, including prefill and local HTTP, excluding
+host power. Busy and memory sampling every 500 ms can miss short peaks.
+CPU comparisons include the common sampler and cannot isolate its full
+cost relative to serving without measurement. A separate uninstrumented
+trial binary checked the three policies for output parity.
+
+#### Two-turn tool calls
+
+Use the [detailed tool fixture](scripts/compare_nano_q8.py) with thinking
+high, temperature 1, top-p 0.95, top-k 20 and seeds 7100/7101. The first
+turn generated 84 tokens from 17,657 input tokens. The next generated
+290 from 19,018 with 17,656 cached. All nine signatures matched, including
+reasoning and tool argument bytes. Decode figures cover the interval
+from the first visible event through completion. Accepted/drafted and
+rollbacks are totals across the three runs per arm.
+
+| Arm | Wall ms | CPU ms | Board J | J/output token | Decode tok/s, turns 1 / 2 | Decode J, turns 1 / 2 | Accepted/drafted, turns 1 / 2 | Rollbacks 1 / 2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 29,879 | 12,803 | 8,981 | 24.01 | 89.32 / 90.56 | 201 / 686 | 116/178, 378/540 | 33 / 102 |
+| B | 30,218 | 13,260 | 9,213 | 24.64 | 86.34 / 83.64 | 210 / 755 | 105/177, 258/384 | 45 / 72 |
+| C | 30,003 | 12,937 | 9,011 | 24.09 | 84.15 / 89.79 | 219 / 712 | 102/183, 360/513 | 51 / 126 |
+
+Second-turn rates ranged from 90.31–90.70, 83.64–83.65 and
+89.71–89.85 tok/s respectively. B reduced rollback time from 31.3 to
+22.2 µs per confirmed decode token while its total decode cost rose
+from 11.06 to 11.97 ms/token. C made 45 extended probe windows and 12
+energy-preference selections in turn two, none in turn one. C recovered
+most of B's second-turn loss. Whole-dialog energy ranged from 8,811 to
+9,137 J for A and 8,957 to 9,108 J for C. The 0.3% mean difference was
+smaller than the spread. The earlier single high second-turn result for
+energy feedback did not repeat.
+
+#### Longer inputs and immediate prefix reuse
+
+Run [prose-16384 and code-8192](scripts/compare_nano_costs.py) twice
+within each fresh profile, 384 output tokens each, thinking off, seeds
+852/853, temperature 1, top-p 0.95, top-k 20, min-p 0.005. Every one
+of the 18 pairs matched across policies and between cold and warm runs.
+The second request reused 16,416/16,418 or 8,232/8,234 prompt tokens.
+Cells show mean wall ms / board J / decode tok/s.
+
+| Task | A | B | C |
+| --- | ---: | ---: | ---: |
+| Prose, cold | 27,133 / 8,037 / 72.17 | 27,232 / 8,159 / 70.94 | 27,125 / 8,060 / 72.32 |
+| Prose, warm | 5,369 / 1,132 / 72.00 | 5,460 / 1,147 / 70.79 | 5,339 / 1,138 / 72.44 |
+| Code, cold | 15,747 / 4,496 / 77.92 | 15,460 / 4,414 / 82.66 | 15,443 / 4,436 / 82.91 |
+| Code, warm | 4,960 / 1,047 / 77.79 | 4,683 / 1,009 / 82.47 | 4,672 / 1,007 / 82.61 |
+
+C's warm prose runs took 5,330–5,346 ms against A's 5,356–5,377 ms.
+The small time reduction coincided with slightly higher mean energy.
+For warm code B and C both reduced time and energy in all three pairs
+against A. CPU fell from 5,263 to 4,863/4,860 ms. However, the mean of
+the largest stream gaps rose from 29.8 to 41.4/42.3 ms. In C, 224/98
+cold/warm prose windows selected a depth based on energy, compared with
+0/2 on code. Most of the code benefit was already present with B. Each
+fixture has a different input length and continuation task, so this
+experiment does not isolate a causal length threshold.
+
+#### Concurrent work and decision
+
+For the [mixed workloads](scripts/compare_nano_costs.py), cells report
+mean wall ms / board J / process CPU ms. Use `mixed`, `vision-decode`,
+`transition`, `blend-long-3`, `count-long-3` and `blend-8` with the
+fixture seeds, thinking off. All 54 signatures matched.
+
+| Workload | A | B | C |
+| --- | ---: | ---: | ---: |
+| Three streams, prefill, short question and reuse | 6,975 / 1,772 / 5,010 | 6,690 / 1,708 / 4,860 | 6,702 / 1,689 / 4,863 |
+| Two streams, image and short question | 8,485 / 1,984 / 9,390 | 7,479 / 1,725 / 8,563 | 7,493 / 1,737 / 8,513 |
+| Transition to six streams | 8,241 / 1,895 / 8,780 | 8,251 / 1,894 / 8,813 | 8,244 / 1,906 / 8,770 |
+| Three blended streams × 384 | 9,560 / 2,211 / 9,350 | 7,875 / 1,774 / 8,327 | 7,859 / 1,771 / 8,293 |
+| Three predictable streams × 384 | 5,509 / 1,443 / 5,223 | 5,550 / 1,443 / 5,277 | 5,534 / 1,423 / 5,277 |
+| Eight blended streams × 96 | 3,958 / 914 / 4,163 | 3,941 / 915 / 4,140 | 3,965 / 915 / 4,163 |
+
+The largest gains were repeatable on the long blended triples. Aggregate
+throughput rose from 120.5 to 146.3/146.6 tok/s and board energy fell from
+1.919 to 1.540/1.537 J per generated token. The ranges were 2,194–2,231,
+1,758–1,803 and 1,763–1,782 J. C selected an energy-preferred depth in
+100 windows with 36 extended probes. Its incremental energy change versus
+B was small and changed sign across repeats. Rollback cost fell from
+41.3 to 14.7/14.7 µs per confirmed decode token. The mean largest stream
+gap fell from 137 to 59/76 ms. On predictable triples, B had a single
+222.5 ms gap against 54–55 ms on its other runs. C had no energy-based
+depth selections on this workload despite lower average board joules.
+
+The short question in the text mix had 363/364/364 ms mean TTFT. With
+vision the image took 1,974/2,011/1,987 ms even though the entire job
+finished earlier. Sampled busy times on the two devices for vision were
+3.20/5.02, 3.82/3.35 and 4.10/3.58 seconds. All arms reported 255
+target-only steps on the transition and 95 at eight streams. Small
+differences there give no reason to change the four-decoder pause.
+
+Keep A as default. The added energy feedback improves the second tool
+turn relative to B, with no repeatable general advantage over A. The
+more promising follow-up is time feedback limited to sustained small
+decode groups, with an explicit return to per-request selection during
+group changes. Recheck mixed arrivals, isolated tools and stream tails
+before considering deployment.
+
+#### Measurement limits and checks
+
+Across matched tasks, KV, GDN and full-logit device-to-host bytes,
+published L3 volume and process writes agreed to 0.01 MiB between arms.
+For each tool dialog these were 117.45, 633.94, 2.00, 177.88 and
+178.39 MiB. The largest observed power sample interval was 57.4 ms.
+Mean per-run peak RSS ranged from 52.5 to 56.0 GiB including mapped
+weights. Text VRAM was about 30,595/30,797 MiB and concurrent vision
+32,003/30,797 MiB. The first six-stream transition after vision still
+showed a 32,003 MiB peak on device 0 without encoder work. The eight
+remaining transitions were at the lower level. This one observation
+cannot establish a memory saving from either policy.
+
+Both Clippy configurations, 274 Rust tests, 43 Python tests, all 13 GPU
+tests and the zero-spill audit of 876 kernels passed. The initial cache
+test stopped because the copied fixture lacked its source file. After
+restoring the fixture layout, both candidates matched all 22 reference
+cases including L3 reopen. All arms passed the five live paths, decision
+checks and eight-seed sampling checks, with zero measured logprob
+difference in the long/cached probe. The nine approved two-turn trials
+were run once, before the fixture retry.
+
 ## Verification across two stages
 
 Mode 1 combines verification. Mode 2 overlaps two groups on separate
