@@ -122,6 +122,18 @@ and the HD image (+11.7 %) slowed most at 125 W. The second board averaged
 1–14 W above each limit under load, and single one-second samples of
 `power1_input` exceeded every limit.
 
+| Limit | 17.7k prefill | Tool first token, turn 1 / 2 | Cold decision | One stream | Three streams |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 180 W | 877 tok/s | 20.13 / 1.86 s | 2,680 ms | 81.5 tok/s | 145.3 tok/s |
+| 160 W | 843 tok/s | 20.94 / 1.94 s | 2,777 ms | 81.9 tok/s | 145.0 tok/s |
+| 140 W | 800 tok/s | 22.08 / 2.05 s | 2,929 ms | 81.2 tok/s | 141.9 tok/s |
+| 125 W | 758 tok/s | 23.29 / 2.15 s | 3,085 ms | 79.9 tok/s | 137.6 tok/s |
+
+Prefill follows the core clock, which averaged 1,440, 1,366 and 1,293 MHz
+at 160, 140 and 125 W. The memory clock stayed at 1,000 MHz at every
+limit, and decode barely moved: one stream used 2.69 J per token at 160 W
+and 2.56 J at 140 W.
+
 **Stage time by decode width.** Target-only decode with a constant number of
 rows, two runs per width, 120 or more launches per run. The final column is
 the ideal throughput ratio of two half groups that alternate between the
