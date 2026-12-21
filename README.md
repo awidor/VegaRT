@@ -779,7 +779,7 @@ modes, stage copies and long-context graph reuse. It records process CPU
 and I/O, sampled peak RSS and per-board power, utilization and VRAM.
 Use a private `TMPDIR` on a Linux host with two MI50s and the full
 native eight-slot configuration. `--power-limit` names the required limit
-per board and defaults to 160 W. The driver checks both boards before and
+per board and defaults to 140 W. The driver checks both boards before and
 after each trial, never changes the limit, and records it in every row.
 The [cache driver](scripts/compare_nano_cache_costs.py) has the same
 option. The `tools` case explicitly requests

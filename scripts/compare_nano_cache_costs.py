@@ -540,7 +540,7 @@ if __name__ == "__main__":
     parser.add_argument("--hardware", type=Path, required=True)
     parser.add_argument("--profile", type=json.loads, required=True)
     parser.add_argument("--rounds", type=int, default=2)
-    parser.add_argument("--power-limit", type=float, default=160,
+    parser.add_argument("--power-limit", type=float, default=140,
                         help="required limit per board in watts; checked, never changed")
     parser.add_argument("--lengths", nargs="+", type=int, default=[128, 256, 448, 2048])
     parser.add_argument("--gains", nargs="+", type=int, default=[64, 236, 2048])

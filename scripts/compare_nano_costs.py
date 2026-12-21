@@ -62,7 +62,7 @@ def integral(times, values, start, end):
 
 
 @contextmanager
-def sample(cards, capture_clocks=False, power_limit=160):
+def sample(cards, capture_clocks=False, power_limit=140):
     files = paths(cards, power_limit)
     pid, = Path("/proc/thread-self/children").read_text().split()
     proc = Path("/proc") / pid
@@ -455,7 +455,7 @@ def workload(url, before, case):
     raise ValueError(case)
 
 
-def trial(start, advance, cards, profile, case, power_limit=160):
+def trial(start, advance, cards, profile, case, power_limit=140):
     url = start(profile)
     before = check_server(url)
     with sample(cards, capture_clocks=case == 'tools', power_limit=power_limit) as costs:
@@ -607,7 +607,7 @@ def main():
     cli.add_argument('--cases',nargs='+',required=True)
     cli.add_argument('--rounds',type=int,default=2)
     cli.add_argument('--label',default='reference')
-    cli.add_argument('--power-limit', type=float, default=160,
+    cli.add_argument('--power-limit', type=float, default=140,
                      help='required limit per board in watts; checked, never changed')
     cli.add_argument('--reverse', action='store_true')
     cli.add_argument('--only-arm', nargs='+', help='restrict a suite to named arms')
