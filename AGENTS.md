@@ -22,6 +22,30 @@ documentation changes, whether working here alone or across repositories.
 
 Never force-push or discard changes to resolve divergence.
 
+## Server-side development
+
+Use the designated separate development server or build VM by default for
+general CPU compilation, builds, lint, automated tests and resource-intensive
+analysis.
+Use the workstation for editing and lightweight checks. Keep build artifacts,
+toolchain caches and temporary files on the development server. Limit CPU,
+memory, I/O usage and parallel jobs so production services retain priority.
+
+Use a separate server-side working copy of the exact source revision under
+review, including relevant uncommitted changes and new files. Transfer only
+permitted sources and data. Record the revision, any relevant diff, execution
+environment, command and result. If the development server is unavailable or
+unsuitable, investigate the cause and choose a suitable execution environment.
+Use the workstation for platform-specific requirements, direct device access
+or justified technical necessity, documenting the reason and limiting load.
+
+Run toolchain-specific gfx906/HIP builds, kernel audits and device-dependent
+GPU tests on suitable infrastructure under the applicable operating, access
+and resource agreements. Coordinate use of shared GPU capacity and production
+services under those agreements, including power-limit checks, approved test
+windows and recovery procedures. Quality, parity, package and data security
+requirements apply in every execution environment.
+
 ## Required optimization documentation
 
 Maintain [OPTIMIZATIONS.md](OPTIMIZATIONS.md) in this repository. This
@@ -46,7 +70,7 @@ variants. Commit and push the update using the [required Git workflow](#required
 
 ## Output Quality & Parity Gate
 
-Output quality outranks speed and VRAM savings. Any change that can affect prompts, tokens, logits, sampling, or cache state (kernels, runtime/scheduler, cache tiers, loaders/quantization, sampling, chat templates, tokenization, grammar constraints, API sampling defaults) must pass parity before shipping. UI, status/metrics/health, docs, tooling, and test-only changes only need lint, tests, and a smoke check.
+Output quality outranks speed and VRAM savings. Any change that can affect prompts, tokens, logits, sampling, or cache state (kernels, runtime/scheduler, cache tiers, loaders/quantization, sampling, chat templates, tokenization, grammar constraints, API sampling defaults) must pass parity before shipping. UI, status/metrics/health, tooling, and test-only changes only need lint, tests, and a smoke check. For prose-only documentation changes, review the text and run applicable documentation checks.
 
 - **Kernel & unit parity:** Bitwise exact (`0` diffs) for indexing, routing, packing, radix-tree, CoW page-table, and state-copy ops; `rel_l2 < 1e-3` and `0` NaN/Inf for FP16/BF16 math.
 - **End-to-end parity** against a known-good baseline across every affected path:
@@ -61,10 +85,10 @@ Output quality outranks speed and VRAM savings. Any change that can affect promp
 
 - Confine `unsafe` to `vegart-hip`; keep all other crates `#![forbid(unsafe_code)]` with strong newtypes (`BlockId`, `PageId`, `SlotId`, `NodeId`, `StageId`, `SeqId`).
 - Expose HIP kernels via a thin `extern "C"` C ABI in `kernels/include/vegart_ffi.h` returning `int32_t` status codes.
-- Verify `0 B` scratch spill on every new or edited `gfx906` kernel (`cmake --build kernels/build --target audit_zero_spill`).
-- Pass `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` before GPU verification.
+- Verify `0 B` scratch spill on every new or edited `gfx906` kernel on a suitable HIP toolchain host (`cmake --build kernels/build --target audit_zero_spill`).
+- Pass `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` before GPU verification. Run the general CPU checks on the designated build server and hardware-dependent checks in a suitable environment.
 
 ## Benchmarking
 
 - Benchmark realistic multi-turn workloads at recommended sampling defaults (`temperature = 1.0`, `top_p = 0.95`, `top_k = 20`, thinking + tools, context `> 16k` tokens), tracking decode `tok/s`, speculative acceptance, ITL, KV/GDN D2H volume, and L3 health.
-- Run latency/throughput benchmarks against an isolated `127.0.0.1` server with uncontested GPU VRAM and clocks.
+- Run latency/throughput benchmarks against an isolated `127.0.0.1` server on a suitable GPU test host with uncontested GPU VRAM and clocks, under the applicable resource and operating agreements.
